@@ -11,8 +11,13 @@ from reconcile.gql_definitions.ldap_groups.roles import RoleV1
 from reconcile.gql_definitions.ldap_groups.roles import query as roles_query
 from reconcile.gql_definitions.ldap_groups.settings import LdapGroupsSettingsV1
 from reconcile.gql_definitions.ldap_groups.settings import query as settings_query
+<<<<<<< HEAD
 from reconcile.utils import expiration, gql
 from reconcile.utils.aws_helper import unique_sso_aws_accounts
+=======
+from reconcile.utils import gql
+from reconcile.utils.aws_helper import unique_sso_aws_accounts_for_ldap_groups
+>>>>>>> 31552b7a (test(reconcile): expand ldap-groups-api coverage and AWS disable parity)
 from reconcile.utils.defer import defer
 from reconcile.utils.exceptions import (
     AppInterfaceLdapGroupsSettingsError,
@@ -230,8 +235,7 @@ class LdapGroupsIntegration(QontractReconcileIntegration[LdapGroupsIntegrationPa
                 continue
             user_policies = role.user_policies or []
             aws_groups = role.aws_groups or []
-            for account in unique_sso_aws_accounts(
-                integration=self.name,
+            for account in unique_sso_aws_accounts_for_ldap_groups(
                 accounts=[i.account for i in user_policies + aws_groups],
             ):
                 group_name = (
