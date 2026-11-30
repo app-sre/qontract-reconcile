@@ -344,7 +344,11 @@ class TerraformRepoIntegration(
         for changes in diff.change.values():
             c = changes.current
             d = changes.desired
-            if c.account != d.account or c.name != d.name:
+            if (
+                c.account.model_dump(exclude={"automation_token": {"version"}})
+                != d.account.model_dump(exclude={"automation_token": {"version"}})
+                or c.name != d.name
+            ):
                 raise ParameterError(
                     f'You cannot change the account or name after a repo has been created! Repo name: "{d.name}"'
                 )
