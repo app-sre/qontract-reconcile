@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
@@ -66,7 +67,6 @@ class HcpTerraformVariableSetUpdate:
     channel: str
     target: HcpTerraformVariableSetTarget
     url: str
-    change: HcpTerraformVariableSetChange
 
 
 Target = VaultTarget | HcpTerraformVariableSetTarget
@@ -89,6 +89,7 @@ class SlackWebhookSyncCommand:
         self._query_func = query_func
         self._vault_address = vault_address
         self._command_runner = command_runner or self._run_command
+        self._hcp_project_ids: dict[str, str] = {}
 
     def execute(self, dump_file: Path, dry_run: bool = True) -> None:
         inventory = self._fetch_inventory()
@@ -106,20 +107,31 @@ class SlackWebhookSyncCommand:
         vault_updates = self._collect_vault_updates(inventory, webhooks)
         hcp_updates = self._collect_hcp_updates(inventory, webhooks)
 
-        vault_changes: dict[str, VaultChange] = {}
         for path, fields in sorted(vault_updates.items()):
             if change := self._vault_changes(path, fields):
-                vault_changes[path] = change
-
-        if dry_run:
-            self._print_dry_run(vault_updates, vault_changes, hcp_updates)
-            return
-
-        for path, change in sorted(vault_changes.items()):
-            self._sync_vault_secret(path, change)
+                if dry_run:
+                    print(
+                        f"[dry-run] would update vault-secret {path}: "
+                        f"{', '.join(sorted(change.changed))}"
+                    )
+                else:
+                    self._sync_vault_secret(path, change)
+            elif dry_run:
+                print(
+                    f"[dry-run] unchanged vault-secret {path}: "
+                    f"{', '.join(sorted(fields))}"
+                )
 
         for update in hcp_updates:
-            self._sync_hcp_terraform_target(update)
+            hcp_change = self._hcp_terraform_change(update.target)
+            if dry_run:
+                action = "create" if hcp_change.method == "POST" else "update"
+                print(
+                    f"[dry-run] would {action} {update.channel}: {update.target} "
+                    f"({hcp_change.method} {hcp_change.path})"
+                )
+            else:
+                self._sync_hcp_terraform_target(update, hcp_change)
 
     def _fetch_inventory(self) -> dict[str, list[Target]]:
         workspaces = get_slack_webhooks(query_func=self._query_func)
@@ -152,19 +164,19 @@ class SlackWebhookSyncCommand:
         inventory: dict[str, list[Target]],
         webhooks: dict[str, str],
     ) -> dict[str, dict[str, str]]:
-        updates: dict[str, dict[str, str]] = {}
+        updates: defaultdict[str, dict[str, str]] = defaultdict(dict)
         for channel, targets in inventory.items():
             url = webhooks[channel]
             for target in targets:
                 if isinstance(target, VaultTarget):
-                    fields = updates.setdefault(target.path, {})
+                    fields = updates[target.path]
                     if target.field in fields and fields[target.field] != url:
                         raise SlackWebhookSyncError(
                             f"vault target has conflicting webhook URLs: "
                             f"{target.path}/{target.field}"
                         )
                     fields[target.field] = url
-        return updates
+        return dict(updates)
 
     @staticmethod
     def _has_vault_target(targets: list[Target]) -> bool:
@@ -194,38 +206,12 @@ class SlackWebhookSyncCommand:
                     channel=channel,
                     target=target,
                     url=url,
-                    change=self._hcp_terraform_change(target),
                 )
 
         return sorted(
             updates.values(),
             key=lambda update: (update.channel, str(update.target)),
         )
-
-    def _print_dry_run(
-        self,
-        vault_updates: dict[str, dict[str, str]],
-        vault_changes: dict[str, VaultChange],
-        hcp_updates: list[HcpTerraformVariableSetUpdate],
-    ) -> None:
-        for path, fields in sorted(vault_updates.items()):
-            if (change := vault_changes.get(path)) is None:
-                print(
-                    f"[dry-run] unchanged vault-secret {path}: "
-                    f"{', '.join(sorted(fields))}"
-                )
-            else:
-                print(
-                    f"[dry-run] would update vault-secret {path}: "
-                    f"{', '.join(sorted(change.changed))}"
-                )
-
-        for update in hcp_updates:
-            action = "create" if update.change.method == "POST" else "update"
-            print(
-                f"[dry-run] would {action} {update.channel}: {update.target} "
-                f"({update.change.method} {update.change.path})"
-            )
 
     @staticmethod
     def _parse_target(target: SlackWorkspaceIncomingWebhookTargetV1) -> Target:
@@ -355,15 +341,19 @@ class SlackWebhookSyncCommand:
             )
         return VaultSecretState(data=data, engine_version=1, revision=0)
 
-    def _sync_hcp_terraform_target(self, update: HcpTerraformVariableSetUpdate) -> None:
-        body = self._hcp_terraform_body(update.target, update.url, update.change)
+    def _sync_hcp_terraform_target(
+        self,
+        update: HcpTerraformVariableSetUpdate,
+        change: HcpTerraformVariableSetChange,
+    ) -> None:
+        body = self._hcp_terraform_body(update.target, update.url, change)
         self._command_runner(
             [
                 "tfctl",
                 "api",
-                update.change.path,
+                change.path,
                 "-X",
-                update.change.method,
+                change.method,
                 "-i",
                 "-",
             ],
@@ -422,6 +412,9 @@ class SlackWebhookSyncCommand:
         })
 
     def _hcp_project_id(self, project: str) -> str:
+        if project_id := self._hcp_project_ids.get(project):
+            return project_id
+
         data = self._tfctl([
             "/projects/{project}",  # ruff: ignore[missing-f-string-syntax]
             "-p",
@@ -429,12 +422,20 @@ class SlackWebhookSyncCommand:
         ])
         if not (project_id := (data.get("data") or {}).get("id")):
             raise SlackWebhookSyncError(f"could not resolve HCP project: {project}")
+        self._hcp_project_ids[project] = project_id
         return project_id
 
     def _hcp_varset(
         self, target: HcpTerraformVariableSetTarget, project_id: str
     ) -> dict[str, Any]:
-        data = self._tfctl(["/organizations/{organization}/varsets", "--all"])
+        data = self._tfctl([
+            f"/projects/{project_id}/varsets",
+            "-f",
+            f"q={target.name}",
+            "-f",
+            "scope=owned",
+            "--all",
+        ])
         matches = [
             item
             for item in data.get("data") or []

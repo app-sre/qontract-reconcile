@@ -146,7 +146,7 @@ class FakeRunner:
         path = args[2]
         if path == "/projects/{project}":
             return json.dumps({"data": {"id": "prj-test"}})
-        if path == "/organizations/{organization}/varsets":
+        if path == "/projects/prj-test/varsets":
             return json.dumps({
                 "data": [
                     {
@@ -204,6 +204,19 @@ def test_sync_dry_run_shows_planned_writes_without_mutating(
     )
     assert "https://hooks.example/test" not in output
     assert "unchanged vault-secret" not in output
+    assert runner.calls[0][0][:3] == ["vault", "kv", "get"]
+
+    varset_call = next(
+        call for call in runner.calls if call[0][2] == "/projects/prj-test/varsets"
+    )
+    assert varset_call[0][3:] == [
+        "-f",
+        "q=app-sre-notification-url",
+        "-f",
+        "scope=owned",
+        "--all",
+        "--json",
+    ]
 
     assert runner.vault_patches == []
     assert runner.vault_puts == []
@@ -289,7 +302,7 @@ def test_rejects_conflicting_hcp_destination_before_vault_update(
     assert runner.vault_puts == []
 
 
-def test_rejects_invalid_hcp_variable_before_vault_update(tmp_path: Any) -> None:
+def test_rejects_invalid_hcp_variable_after_vault_update(tmp_path: Any) -> None:
     dump_file = write_dump(tmp_path, webhook_dump())
     runner = FakeRunner(hcl=True)
     command = SlackWebhookSyncCommand(
@@ -304,8 +317,13 @@ def test_rejects_invalid_hcp_variable_before_vault_update(tmp_path: Any) -> None
     ):
         command.execute(dump_file, dry_run=False)
 
-    assert runner.vault_patches == []
-    assert runner.vault_puts == []
+    assert runner.vault_puts == [
+        (
+            "app-sre/integrations-input/slack-webhooks",
+            webhook_dump(),
+            {"VAULT_ADDR": "https://vault.example.com"},
+        )
+    ]
 
 
 def test_sync_skips_unchanged_vault_secret(tmp_path: Any) -> None:
@@ -437,6 +455,84 @@ def test_sync_reads_vault_once_before_writing(tmp_path: Any) -> None:
             {"VAULT_ADDR": "https://vault.example.com"},
         )
     ]
+
+
+def test_sync_writes_each_vault_secret_after_reading_it(tmp_path: Any) -> None:
+    dump_file = write_dump(tmp_path, webhook_dump())
+    path_a = "app-sre/integrations-input/slack-webhooks-a"
+    path_b = "app-sre/integrations-input/slack-webhooks-b"
+    secrets = {
+        path_a: {
+            "sd-app-sre-alert": "https://hooks.example/old",
+            "sd-app-sre-alert-stg": "https://hooks.example/old",
+        },
+        path_b: {},
+    }
+    operations: list[str] = []
+
+    def interleaved_query(_query: str) -> dict[str, Any]:
+        payload = inventory()
+        payload["slack_workspaces"][0]["incomingWebhooks"][0]["targets"] = [
+            {
+                "type": "vault-secret",
+                "path": path_a,
+                "field": "sd-app-sre-alert",
+                "project": None,
+                "name": None,
+                "variable": None,
+            },
+            {
+                "type": "vault-secret",
+                "path": path_b,
+                "field": "sd-app-sre-alert",
+                "project": None,
+                "name": None,
+                "variable": None,
+            },
+        ]
+        payload["slack_workspaces"][0]["incomingWebhooks"][1]["targets"][0]["path"] = (
+            path_a
+        )
+        return payload
+
+    def runner(
+        args: Sequence[str],
+        input_text: str | None = None,
+        _env: Mapping[str, str] | None = None,
+    ) -> str:
+        if args[0] != "vault":
+            raise AssertionError("expected only vault commands")
+
+        if args[2] == "get":
+            path = args[4]
+            operations.append(f"get {path}")
+            return json.dumps({"data": secrets[path]})
+
+        if args[2] == "put":
+            path = args[3]
+            operations.append(f"put {path}")
+            secrets[path].update(json.loads(input_text or "{}"))
+            return ""
+
+        raise AssertionError(f"unexpected vault command: {args}")
+
+    command = SlackWebhookSyncCommand(
+        workspace="redhat-internal",
+        query_func=interleaved_query,
+        vault_address="https://vault.example.com",
+        command_runner=runner,
+    )
+
+    command.execute(dump_file, dry_run=False)
+
+    assert operations == [
+        f"get {path_a}",
+        f"put {path_a}",
+        f"get {path_b}",
+        f"put {path_b}",
+    ]
+    assert secrets[path_a] == webhook_dump()
+    assert secrets[path_b] == {"sd-app-sre-alert": webhook_dump()["sd-app-sre-alert"]}
 
 
 def test_rejects_duplicate_dump_channel(tmp_path: Any) -> None:
