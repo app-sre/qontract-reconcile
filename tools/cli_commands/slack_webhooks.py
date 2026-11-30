@@ -58,6 +58,7 @@ class HcpTerraformVariableSetTarget:
 class HcpTerraformVariableSetChange:
     method: str
     path: str
+    variable_id: str
 
 
 @dataclass(frozen=True)
@@ -383,11 +384,13 @@ class SlackWebhookSyncCommand:
             return HcpTerraformVariableSetChange(
                 method="POST",
                 path=f"/varsets/{varset_id}/relationships/vars",
+                variable_id="",
             )
 
         return HcpTerraformVariableSetChange(
             method="PATCH",
-            path=f"/vars/{variable['id']}",
+            path=f"/varsets/{varset_id}/relationships/vars/{variable['id']}",
+            variable_id=variable["id"],
         )
 
     @staticmethod
@@ -412,7 +415,7 @@ class SlackWebhookSyncCommand:
 
         return json.dumps({
             "data": {
-                "id": change.path.removeprefix("/vars/"),
+                "id": change.variable_id,
                 "type": "vars",
                 "attributes": {"value": url},
             },
