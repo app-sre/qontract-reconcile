@@ -826,3 +826,106 @@ def test_get_raw_file() -> None:
         file_path="README.md",
         ref="main",
     )
+
+
+def test_create_branch_adds_prefix(
+    mocked_gitlab_api: GitLabApi,
+    mocked_gl: Mock,
+) -> None:
+    project = mocked_gl.projects.get.return_value
+
+    mocked_gitlab_api.create_branch(
+        new_branch="app-interface-reporter-abc123", source_branch="master"
+    )
+
+    project.branches.create.assert_called_once_with({
+        "branch": "qontract-reconcile-app-interface-reporter-abc123",
+        "ref": "master",
+    })
+
+
+def test_create_branch_prefix_is_idempotent(
+    mocked_gitlab_api: GitLabApi,
+    mocked_gl: Mock,
+) -> None:
+    project = mocked_gl.projects.get.return_value
+
+    mocked_gitlab_api.create_branch(
+        new_branch="qontract-reconcile-app-interface-reporter-abc123",
+        source_branch="master",
+    )
+
+    project.branches.create.assert_called_once_with({
+        "branch": "qontract-reconcile-app-interface-reporter-abc123",
+        "ref": "master",
+    })
+
+
+def test_delete_branch_keeps_name_unchanged(
+    mocked_gitlab_api: GitLabApi,
+    mocked_gl: Mock,
+) -> None:
+    """deletion must target the exact branch name, including legacy
+    MRs that were opened before the prefix was introduced"""
+    project = mocked_gl.projects.get.return_value
+
+    mocked_gitlab_api.delete_branch(branch="app-interface-reporter-abc123")
+
+    project.branches.delete.assert_called_once_with("app-interface-reporter-abc123")
+
+
+@pytest.mark.parametrize(
+    ("method", "kwargs"),
+    [
+        (
+            "create_commit",
+            {
+                "branch_name": "app-interface-reporter-abc123",
+                "commit_message": "msg",
+                "actions": [{"action": "create", "file_path": "a", "content": "b"}],
+            },
+        ),
+        (
+            "create_file",
+            {
+                "branch_name": "app-interface-reporter-abc123",
+                "file_path": "/data/x.yml",
+                "commit_message": "msg",
+                "content": "content",
+            },
+        ),
+        (
+            "update_file",
+            {
+                "branch_name": "app-interface-reporter-abc123",
+                "file_path": "/data/x.yml",
+                "commit_message": "msg",
+                "content": "content",
+            },
+        ),
+        (
+            "delete_file",
+            {
+                "branch_name": "app-interface-reporter-abc123",
+                "file_path": "/data/x.yml",
+                "commit_message": "msg",
+            },
+        ),
+    ],
+)
+def test_commit_methods_add_branch_prefix(
+    mocked_gitlab_api: GitLabApi,
+    mocked_gl: Mock,
+    method: str,
+    kwargs: dict[str, Any],
+) -> None:
+    """all commit-creating methods target the prefixed branch so any
+    caller passing an un-prefixed name still lands on the branch that
+    create_branch() created"""
+    project = mocked_gl.projects.get.return_value
+
+    getattr(mocked_gitlab_api, method)(**kwargs)
+
+    assert project.commits.create.call_args.args[0]["branch"] == (
+        "qontract-reconcile-app-interface-reporter-abc123"
+    )

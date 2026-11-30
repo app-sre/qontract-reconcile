@@ -70,6 +70,18 @@ MR_DESCRIPTION_COMMENT_ID = 0
 
 DEFAULT_MAIN_BRANCH = "master"
 MAX_PER_PAGE = 100
+BRANCH_NAME_PREFIX = "qontract-reconcile-"
+
+
+def ensure_branch_prefix(branch_name: str) -> str:
+    """Ensure the fixed qontract-reconcile prefix on a branch name.
+
+    Idempotent: branch names that already carry the prefix are
+    returned unchanged.
+    """
+    if branch_name.startswith(BRANCH_NAME_PREFIX):
+        return branch_name
+    return f"{BRANCH_NAME_PREFIX}{branch_name}"
 
 
 class MRState:
@@ -190,7 +202,10 @@ class GitLabApi:
         self.gl.auth()
 
     def create_branch(self, new_branch: str, source_branch: str) -> None:
-        data = {"branch": new_branch, "ref": source_branch}
+        data = {
+            "branch": ensure_branch_prefix(new_branch),
+            "ref": source_branch,
+        }
         self.project.branches.create(data)
 
     def delete_branch(self, branch: str) -> None:
@@ -206,7 +221,7 @@ class GitLabApi:
         """
 
         self.project.commits.create({
-            "branch": branch_name,
+            "branch": ensure_branch_prefix(branch_name),
             "commit_message": commit_message,
             "actions": actions,
         })
@@ -215,7 +230,7 @@ class GitLabApi:
         self, branch_name: str, file_path: str, commit_message: str, content: str
     ) -> None:
         data = {
-            "branch": branch_name,
+            "branch": ensure_branch_prefix(branch_name),
             "commit_message": commit_message,
             "actions": [
                 {"action": "create", "file_path": file_path, "content": content}
@@ -227,7 +242,7 @@ class GitLabApi:
         self, branch_name: str, file_path: str, commit_message: str
     ) -> None:
         data = {
-            "branch": branch_name,
+            "branch": ensure_branch_prefix(branch_name),
             "commit_message": commit_message,
             "actions": [{"action": "delete", "file_path": file_path}],
         }
@@ -237,7 +252,7 @@ class GitLabApi:
         self, branch_name: str, file_path: str, commit_message: str, content: str
     ) -> None:
         data = {
-            "branch": branch_name,
+            "branch": ensure_branch_prefix(branch_name),
             "commit_message": commit_message,
             "actions": [
                 {"action": "update", "file_path": file_path, "content": content}
