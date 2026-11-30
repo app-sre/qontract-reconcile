@@ -105,15 +105,12 @@ class FakeRunner:
         hcl: bool = False,
         vault_secret: dict[str, str] | None = None,
         vault_version: int = 1,
-        vault_secret_after_read: dict[str, str] | None = None,
     ) -> None:
         self.calls: list[tuple[list[str], str | None, Mapping[str, str] | None]] = []
         self.existing_variable = existing_variable
         self.hcl = hcl
         self.vault_secret = vault_secret if vault_secret is not None else {}
         self.vault_version = vault_version
-        self.vault_secret_after_read = vault_secret_after_read
-        self.vault_read_count = 0
         self.vault_patches: list[
             tuple[str, dict[str, str], Mapping[str, str] | None]
         ] = []
@@ -128,12 +125,6 @@ class FakeRunner:
         self.calls.append((list(args), input_text, env))
         if args[0] == "vault":
             if args[1] == "kv" and args[2] == "get":
-                self.vault_read_count += 1
-                if (
-                    self.vault_read_count > 1
-                    and self.vault_secret_after_read is not None
-                ):
-                    return json.dumps({"data": self.vault_secret_after_read})
                 if self.vault_version == 1:
                     return json.dumps({"data": self.vault_secret})
                 return json.dumps({
@@ -414,21 +405,14 @@ def test_sync_patches_v2_vault_secret(tmp_path: Any) -> None:
     assert patch_call[0][3:5] == ["-cas", "1"]
 
 
-def test_rejects_v1_vault_secret_changed_between_plan_and_write(
-    tmp_path: Any,
-) -> None:
+def test_sync_reads_vault_once_before_writing(tmp_path: Any) -> None:
     dump_file = write_dump(tmp_path, webhook_dump())
     runner = FakeRunner(
         vault_secret={
             "unrelated": "old",
             "sd-app-sre-alert": "https://hooks.example/old",
             "sd-app-sre-alert-stg": "https://hooks.example/test-stg",
-        },
-        vault_secret_after_read={
-            "unrelated": "new",
-            "sd-app-sre-alert": "https://hooks.example/old",
-            "sd-app-sre-alert-stg": "https://hooks.example/test-stg",
-        },
+        }
     )
     command = SlackWebhookSyncCommand(
         workspace="redhat-internal",
@@ -437,10 +421,22 @@ def test_rejects_v1_vault_secret_changed_between_plan_and_write(
         command_runner=runner,
     )
 
-    with pytest.raises(SlackWebhookSyncError, match="vault secret changed during sync"):
-        command.execute(dump_file, dry_run=False)
+    command.execute(dump_file, dry_run=False)
 
-    assert runner.vault_puts == []
+    vault_reads = [
+        call for call in runner.calls if call[0][0] == "vault" and call[0][2] == "get"
+    ]
+    assert len(vault_reads) == 1
+    assert runner.vault_puts == [
+        (
+            "app-sre/integrations-input/slack-webhooks",
+            {
+                "unrelated": "old",
+                **webhook_dump(),
+            },
+            {"VAULT_ADDR": "https://vault.example.com"},
+        )
+    ]
 
 
 def test_rejects_duplicate_dump_channel(tmp_path: Any) -> None:

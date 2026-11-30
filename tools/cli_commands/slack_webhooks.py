@@ -289,24 +289,7 @@ class SlackWebhookSyncCommand:
 
     def _sync_vault_secret(self, path: str, change: VaultChange) -> None:
         if change.state.engine_version == 1:
-            current = self._read_vault_secret(path)
-            if current.engine_version != 1:
-                raise SlackWebhookSyncError(
-                    f"vault secret changed KV engine during sync: {path}"
-                )
-            unchanged_before = {
-                field: value
-                for field, value in change.state.data.items()
-                if field not in change.changed
-            }
-            unchanged_current = {
-                field: value
-                for field, value in current.data.items()
-                if field not in change.changed
-            }
-            if unchanged_before != unchanged_current:
-                raise SlackWebhookSyncError(f"vault secret changed during sync: {path}")
-            data = {**current.data, **change.changed}
+            data = {**change.state.data, **change.changed}
             args = ["vault", "kv", "put", path, "-"]
         else:
             data = change.changed
