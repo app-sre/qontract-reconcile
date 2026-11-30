@@ -648,6 +648,11 @@ def test_job_spec() -> None:
     assert spec.template.spec is not None
     pod_spec = spec.template.spec
     assert pod_spec.automount_service_account_token is False
+    # a replaced pod must be SIGKILLed immediately: psql as PID 1 does
+    # not stop on SIGTERM within the default 30s grace period and
+    # could still commit its open transaction after the replacement
+    # was enqueued (the replacement-revert race)
+    assert pod_spec.termination_grace_period_seconds == 0
     assert spec.backoff_limit == 1
     assert spec.ttl_seconds_after_finished is not None
     assert pod_spec.containers
@@ -2745,13 +2750,29 @@ def test_process_provision_entry_waits_for_in_flight_job(
     oc: MagicMock,
     oc_map: MagicMock,
 ) -> None:
-    """A provisioning entry waits for its in-flight job
-    unconditionally, even when the job already runs the current
-    configuration's script."""
+    """A provisioning entry waits for its in-flight job even when the
+    job's script digest does not match the current configuration (a
+    stale provision script): replacing a mismatched in-flight job is a
+    delete-entry-only behavior."""
+    # the in-flight job runs a provision script of an older
+    # configuration (different grants): its digest differs from the
+    # current configuration's digest
+    stale_config = db_access_role.model_copy(deep=True)
+    assert stale_config.access is not None
+    stale_config.access[0].grants = ["ALL"]
+    stale_script = _build_script(
+        stale_config, None, _resolve_username(stale_config, STATE_KEY), "admin"
+    )
+    # sanity: the stale script really carries a different
+    # configuration digest, otherwise the test would not exercise the
+    # mismatch
+    assert _script_configuration_digest(stale_script) != _script_configuration_digest(
+        _desired_script(db_access_role)
+    )
     oc.get.side_effect = lambda ns, kind, name, allow_not_found=True: (
         ADMIN_SECRET
         if name == ADMIN_SECRET_NAME
-        else _job_secret_with_script(_desired_script(db_access_role))
+        else _job_secret_with_script(stale_script)
     )
     dbam_controller.get_job_status.side_effect = _status_side_effect(
         JobStatus.IN_PROGRESS

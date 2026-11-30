@@ -159,6 +159,20 @@ class DatabaseAccessJob(K8sJob, BaseModel, frozen=True):
                 metadata=V1ObjectMeta(labels=self.labels()),
                 spec=V1PodSpec(
                     automount_service_account_token=False,
+                    # a replaced job must not survive its deletion: psql
+                    # as PID 1 does not stop on SIGTERM within the
+                    # default 30s grace period, so the old pod could
+                    # still COMMIT its open transaction after the
+                    # replacement was already enqueued (e.g. a retired
+                    # role's provision script committing its
+                    # ALTER SCHEMA ... OWNER TO and reverting a schema
+                    # handoff the replacement's delete script relies
+                    # on). A grace period of 0 SIGKILLs the replaced
+                    # pod immediately, which rolls its open transaction
+                    # back -- exactly the wanted semantics. A pod that
+                    # completes normally exits on its own, so the
+                    # grace period is irrelevant there.
+                    termination_grace_period_seconds=0,
                     restart_policy="Never",
                     image_pull_secrets=(
                         [V1LocalObjectReference(name=self.pull_secret_name)]

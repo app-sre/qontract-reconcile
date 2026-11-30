@@ -208,39 +208,68 @@ SELECT 'dbname=' ||
        AS dam_admin_conninfo \gset
 \c -reuse-previous=on :dam_app_conninfo
 -- the observation: PostgreSQL's own resolution of the login's
--- effective search_path AND of the identity its session actually
--- acts as ($user resolves CURRENT_USER, not the login name: a DBA
--- startup role default like SET role = tenant makes the session act
--- as that role), as psql variables (they survive the hop back; a
--- session GUC would not). Nothing DAM writes exists yet: this is the
--- login's genuine pre-migration behavior. The probe is
--- pg_catalog-qualified: pg_catalog is only prepended IMPLICITLY while
--- the path does not name it, so a writable same-named function in a
--- schema the login's path lists BEFORE an explicit pg_catalog could
--- otherwise feed the capture a fabricated value. The bare current_user
+-- effective search_path AND the usable, "$user"-resolved,
+-- order-preserved schema list of that very session, as psql
+-- variables (they survive the hop back; a session GUC would not).
+-- Nothing DAM writes exists yet: this is the login's genuine
+-- pre-migration behavior. The probes are pg_catalog-qualified:
+-- pg_catalog is only prepended IMPLICITLY while the path does not
+-- name it, so a writable same-named function in a schema the
+-- login's path lists BEFORE an explicit pg_catalog could otherwise
+-- feed the capture a fabricated value (the unnest of the snapshot
+-- list is qualified for the same reason). The bare current_user
 -- keyword is reservation syntax and cannot be shadowed at all.
+-- current_schemas(true) is PostgreSQL's OWN effective-path
+-- computation, evaluated for the identity the capture session
+-- actually acts as (a DBA startup role default like SET role =
+-- tenant makes current_user that role): it resolves "$user"
+-- against the ACTING identity, silently DROPS every path schema
+-- that does not exist (verified on a real instance: a nonexistent
+-- name never appears in the output), preserves the path order and
+-- deduplicates. The explicit has_schema_privilege filter keeps
+-- only schemas the ACTING identity holds USAGE on (verified on a
+-- real instance: PostgreSQL itself also excludes no-USAGE schemas
+-- from current_schemas -- the filter states the contract instead
+-- of relying on that implementation detail). pg_catalog survives
+-- the filter unconditionally (a role that could not use pg_catalog
+-- could not run this probe at all): the settlement drops it again
+-- unless the RAW value named it EXPLICITLY -- an explicit listing
+-- can DEMOTE pg_catalog behind another schema, and that demotion
+-- is resolution behavior worth preserving. pg_temp (present only
+-- when the session created temporary objects -- a fresh capture
+-- connection never does) is excluded: a session-local temp schema
+-- is never legacy behavior to preserve. The list is serialized as
+-- a PostgreSQL ARRAY LITERAL (::text quotes elements containing
+-- commas, quotes or whitespace) and cast back to text[] by the
+-- settlement -- a lossless round-trip for every schema name.
 SELECT pg_catalog.current_setting('search_path') AS dam_observed_sp,
-       current_user AS dam_observed_user,
-       CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_namespace
-                         WHERE nspname = current_user)
-            THEN pg_catalog.has_schema_privilege(current_user, current_user, 'USAGE')
-            ELSE false END AS dam_user_resolved \gset
+       ARRAY(SELECT s FROM pg_catalog.unnest(pg_catalog.current_schemas(true)) AS s
+             WHERE s = 'pg_catalog'
+                OR (s <> 'pg_temp'
+                    AND pg_catalog.has_schema_privilege(current_user, s, 'USAGE')))::text
+           AS dam_observed_usable \gset
 \c -reuse-previous=on :dam_admin_conninfo
 -- hand the observations to the settlement block inside the
 -- transaction below: session GUCs in THIS executor session (set
 -- after every reconnect, so no hop can lose them, and read by the
 -- settlement DO block on the same backend). pg_catalog-qualified for
--- the same shadowing reason as the probe. dam_user_resolved records
--- whether "$user" actually RESOLVED in the capture session: the
--- observed identity held USAGE on its same-named schema. PostgreSQL
--- silently SKIPS a search-path schema the acting role has no USAGE
--- on during unqualified resolution, so a schema that merely EXISTS
--- must not enter the stored prefix first -- provisioning later
--- grants the owner role USAGE there and would silently flip the
--- resolution to that schema.
+-- the same shadowing reason as the probes. dam.observed_usable
+-- carries the CAPTURE-TIME usable schema list: the settlement
+-- builds the legacy prefix from it directly, and the per-token
+-- re-judging of the captured tokens (the "$user" substitution, the
+-- exists-filter, the per-token USAGE probe) is GONE, deliberately:
+-- those probes evaluated the SETTLEMENT-time catalog state, AFTER
+-- section 3 had made the login an INHERIT member of the owner role
+-- and 5a-bis/5h had granted that role USAGE on every access-list
+-- schema -- a token the capture identity could not use at capture
+-- time passed the settlement-time probe through the INHERITED
+-- USAGE and silently flipped the resolution DAM exists to preserve
+-- (regression: the login-identity corner, a literal token the
+-- login itself held no USAGE on). The capture session holds none
+-- of those grants: its usable list is the only faithful record of
+-- what the login's pre-migration resolution could actually reach.
 SELECT pg_catalog.set_config('dam.observed_sp', :'dam_observed_sp', false);
-SELECT pg_catalog.set_config('dam.observed_user', :'dam_observed_user', false);
-SELECT pg_catalog.set_config('dam.observed_user_resolved', :'dam_user_resolved', false);
+SELECT pg_catalog.set_config('dam.observed_usable', :'dam_observed_usable', false);
 \else
 -- not a capture run (a fresh login, a login an earlier role-mode
 -- run already manages, or a store that already governs the role):
@@ -940,8 +969,11 @@ END $$;
 --    already happened (section 0, PRE-transaction, on a real
 --    application-login connection -- PostgreSQL itself resolved
 --    every level there), and it is carried in the dam.observed_sp
---    session setting that the section-0 hop back set on this
---    backend.
+--    session setting (the RAW effective value, still needed for the
+--    explicitly-empty detection and the parser) and the
+--    dam.observed_usable setting (the capture-time usable schema
+--    list, the source of the legacy prefix) that the section-0 hop
+--    back set on this backend.
 --
 --    WHY AN APPLICATION CONNECTION (section 0): the login's
 --    effective search_path is the resolution of every level (the
@@ -990,20 +1022,19 @@ DECLARE
     sp_elems text[] := ARRAY[]::text[];
     revoked text[] := ARRAY[]::text[];
     observed text;
-    observed_user text;
-    user_resolved text;
+    -- the capture-time usable schema list (the dam.observed_usable
+    -- session GUC, cast back from its array-literal serialization)
+    usable text[];
     captured boolean;
     store_raw text;
     raw_value text;
     path_empty boolean := false;
-    -- whether the captured-token loop below dropped EVERY token of a
-    -- nonempty captured path as unusable (the acting identity could
-    -- not use it): the all-unusable rule treats such a capture like
+    -- whether the capture-time usable snapshot of a nonempty
+    -- captured path came out EMPTY (the acting identity could use
+    -- no token of it: an unresolved "$user", a blocked schema, an
+    -- absent one): the all-unusable rule treats such a capture like
     -- an explicitly empty one
     all_unusable boolean := false;
-    -- how many tokens that loop dropped as unusable (an unresolved
-    -- $user, or a token failing the per-token USAGE check)
-    unusable_drops int := 0;
     cands text[];
     cand text;
     tokens text[];
@@ -1019,15 +1050,17 @@ DECLARE
     store_sp text;
 BEGIN
     -- the observations of the capture run (the session GUCs set in
-    -- the section-0 \if branch; NULL on every other run). The search
-    -- path and the identity the login's session acted as
-    -- (current_user there -- a DBA startup role default like SET
-    -- role = tenant makes the session act as that role). The reads
-    -- are pg_catalog-qualified: the settlement must not be
-    -- shadowable by a hostile function in the executor's path.
+    -- the section-0 \if branch; NULL on every other run): the RAW
+    -- effective search-path value and the CAPTURE-TIME usable
+    -- schema list (the usable, "$user"-resolved, order-preserved
+    -- names the capture connection itself computed -- see the
+    -- section-0 observation comment). The reads are
+    -- pg_catalog-qualified: the settlement must not be shadowable
+    -- by a hostile function in the executor's path. The array
+    -- literal the capture serialized (::text, which quotes elements
+    -- containing commas, quotes or whitespace) casts back losslessly.
     observed := pg_catalog.current_setting('dam.observed_sp', true);
-    observed_user := pg_catalog.current_setting('dam.observed_user', true);
-    user_resolved := pg_catalog.current_setting('dam.observed_user_resolved', true);
+    usable := pg_catalog.current_setting('dam.observed_usable', true)::text[];
     captured := observed IS NOT NULL;
 
     -- the persistent LEGACY-PATH STORE: the owner role's per-database
@@ -1278,87 +1311,52 @@ BEGIN
         -- gated off too)
         legacy := ARRAY[]::text[];
     ELSE
-        -- the capture run: preserve the login's effective current
-        -- resolution, parsed as names above. $user expands to the
-        -- identity OBSERVED during the capture (current_user in the
-        -- capture session -- a DBA startup role default like SET
-        -- role = tenant makes the session act as that role, and
-        -- PostgreSQL resolves $user against it), NOT the login name:
-        -- the login-name substitution used to drop the tenant schema
-        -- off the path and silently flip the unqualified resolution.
-        -- The exists-filter applies to the substituted identity's
-        -- token and to the login name alike: the token only stays
-        -- while a schema of that name exists. When the login had no
-        -- setting at all, the observation IS the built-in "$user",
-        -- public -- this branch preserves it exactly like a DBA-set
-        -- value.
-        FOREACH t IN ARRAY tokens LOOP
-            IF t = '$user' THEN
-                -- an UNRESOLVED $user (the observed identity held no
-                -- USAGE on its same-named schema, so PostgreSQL
-                -- skipped it during resolution) must not enter the
-                -- prefix: provisioning grants the owner role USAGE
-                -- later, and a stored tenant-first path would then
-                -- silently flip the unqualified resolution to that
-                -- schema. Omit the token; the configured order
-                -- decides.
-                IF COALESCE(user_resolved, 'f') NOT IN ('t', 'true') THEN
-                    unusable_drops := unusable_drops + 1;
-                    CONTINUE;
-                END IF;
-                t := COALESCE(observed_user, user_name);
-            END IF;
-            IF t IN (user_name, observed_user)
-               AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace n
-                               WHERE n.nspname = t) THEN
-                CONTINUE;
-            END IF;
-            -- every remaining token must also be USABLE by the
-            -- ACTING identity (the observed one -- the identity
-            -- PostgreSQL resolved the path with during the capture):
-            -- a LITERAL token the identity holds no USAGE on was
-            -- skipped by the pre-migration unqualified resolution
-            -- exactly like an unresolved $user, and the same flip
-            -- awaits it -- provisioning grants the owner role USAGE
-            -- on every access-list schema (5h; the ownership
-            -- transfers of 5a hand it the managed ones), and the
-            -- post-migration sessions act as the owner role, so a
-            -- stored unusable-first prefix would flip the resolution
-            -- the moment the role is added. The settlement runs as
-            -- the executor, but this catalog probe evaluates the
-            -- OBSERVED identity's privileges and reflects the
-            -- capture-time state: the transaction's only USAGE
-            -- grants target the owner role (5a-bis, 5h) and, through
-            -- section 3's INHERIT membership, the login -- a
-            -- third-party observed identity (a DBA startup role
-            -- default) receives nothing. A token whose schema does
-            -- not exist is not judged here (has_schema_privilege
-            -- errors on a nonexistent schema, and such a token
-            -- resolves for no role before or after the migration);
-            -- the exists-filter above already governs the
-            -- identity-named ones.
-            IF EXISTS (SELECT 1 FROM pg_catalog.pg_namespace n
-                       WHERE n.nspname = t)
-               AND NOT pg_catalog.has_schema_privilege(
-                       COALESCE(observed_user, user_name), t, 'USAGE') THEN
-                unusable_drops := unusable_drops + 1;
-                CONTINUE;
-            END IF;
-            IF t <> '' AND NOT legacy @> ARRAY[t] THEN
-                legacy := array_append(legacy, t);
-            END IF;
-        END LOOP;
+        -- the capture run: the legacy names are the CAPTURE-TIME
+        -- usable snapshot itself -- the usable, "$user"-resolved,
+        -- order-preserved schema list the section-0 observation
+        -- computed on the application connection, BEFORE any grant
+        -- of this script existed. No per-token re-judging runs
+        -- here, deliberately: the probes this replaces (the
+        -- "$user" substitution, the exists-filter, the per-token
+        -- USAGE check) evaluated the SETTLEMENT-time catalog
+        -- state -- after section 3's INHERIT membership and
+        -- 5a-bis/5h's USAGE grants -- so a token the capture
+        -- identity could not use passed them through the INHERITED
+        -- USAGE and flipped the resolution (the login-identity
+        -- corner). The snapshot needs none of them: a nonexistent
+        -- schema never appears in current_schemas output (verified
+        -- on a real instance), so the captured tokens need no
+        -- exists-filter; "$user" is already resolved (against the
+        -- identity the capture session acted as); a quoted comma-
+        -- or quote-containing name survives as ONE element (the
+        -- array literal round-trips it); and a schema the ACTING
+        -- identity held no USAGE on never entered the list at all.
+        legacy := COALESCE(usable, ARRAY[]::text[]);
+        -- an IMPLICIT pg_catalog never enters the store:
+        -- current_schemas(true) always lists pg_catalog (first,
+        -- when the raw value does not name it), and it is dropped
+        -- again unless the RAW value named it EXPLICITLY -- an
+        -- explicit listing can DEMOTE pg_catalog behind another
+        -- schema, and that demotion is resolution behavior worth
+        -- preserving.
+        IF 'pg_catalog' <> ALL(tokens) THEN
+            legacy := array_remove(legacy, 'pg_catalog');
+        END IF;
         -- the all-unusable rule: a captured path with at least one
-        -- token where EVERY token was dropped as unusable (e.g. a
-        -- "$user"-only path whose schema the observed identity held
-        -- no USAGE on) was not EXPLICITLY emptied by the tenant --
-        -- but its pre-migration unqualified resolution reached
-        -- nothing beyond pg_catalog. Dropping every token and still
-        -- appending the configured in-scope schemas would WIDEN that
-        -- resolution; treat the capture like the explicitly empty
-        -- one instead (empty applied path, canonical empty store).
-        IF cardinality(tokens) > 0
-           AND unusable_drops = cardinality(tokens) THEN
+        -- token (the parser's token count of the RAW value) whose
+        -- capture-time usable snapshot came out EMPTY lost every
+        -- token -- an UNRESOLVED "$user", a schema the acting
+        -- identity held no USAGE on, or an ABSENT schema (which
+        -- never appears in current_schemas output and therefore
+        -- counts as unusable exactly like a blocked one). Such a
+        -- capture was not EXPLICITLY emptied by the tenant, but its
+        -- pre-migration unqualified resolution reached nothing
+        -- beyond pg_catalog. Dropping every token and still
+        -- appending the configured in-scope schemas would WIDEN
+        -- that resolution; treat the capture like the explicitly
+        -- empty one instead (empty applied path, canonical empty
+        -- store).
+        IF cardinality(tokens) > 0 AND cardinality(legacy) = 0 THEN
             all_unusable := true;
         END IF;
     END IF;
