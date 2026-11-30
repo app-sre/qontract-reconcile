@@ -200,7 +200,7 @@ def test_sync_dry_run_shows_planned_writes_without_mutating(
         "[dry-run] would update sd-app-sre-alert: "
         "hcp-terraform-variable-set "
         "meta-app-sre/app-sre-notification-url/notification_url "
-        "(PATCH /varsets/varset-test/relationships/vars/var-test)" in output
+        "(PATCH /vars/var-test)" in output
     )
     assert "https://hooks.example/test" not in output
     assert "unchanged vault-secret" not in output
@@ -250,7 +250,7 @@ def test_sync_updates_vault_and_hcp_variable(tmp_path: Any) -> None:
         call for call in runner.calls if call[0][0] == "tfctl" and "-i" in call[0]
     )
     assert "https://hooks.example/test" not in hcp_call[0]
-    assert hcp_call[0][2] == "/varsets/varset-test/relationships/vars/var-test"
+    assert hcp_call[0][2] == "/vars/var-test"
     assert json.loads(hcp_call[1] or "") == {
         "data": {
             "id": "var-test",
