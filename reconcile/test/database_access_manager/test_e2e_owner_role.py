@@ -1569,7 +1569,7 @@ def test_single_element_search_path_keeps_original_marker(
 
 
 @pytest.mark.e2e
-@pytest.mark.parametrize("postgres_server_search_path", ["16"], indirect=True)
+@pytest.mark.parametrize("postgres_server_search_path", PG_VERSIONS, indirect=True)
 def test_server_wide_search_path_default_is_captured(
     postgres_server_search_path: PostgresContainer,
 ) -> None:
