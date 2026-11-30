@@ -122,8 +122,12 @@ if TYPE_CHECKING:
 # | P17 | A LITERAL path token the acting identity cannot use | The token is omitted from the stored prefix (a per-token USAGE check for the acting identity): the public twin keeps winning after the migration and reruns, although the access list contains the token's schema.                                                                                                                                                                                                                           | `test_literal_token_without_usage_keeps_resolution`                                                                                                                                                                         |
 # | P18 | A "$user"-only path whose token was unusable | Every token dropped as unusable empties the applied path like an explicitly empty capture: the unqualified query keeps failing after the migration, reruns and rotation, never resolving to a configured schema's table.                                                                                                                                                                                                                     | `test_all_unusable_search_path_preserves_empty_resolution`                                                                                                                                                                 |
 # | O21 | A LOGIN role occupying the owner-role name, capture-eligible login                                                                                               | The pre-transaction owner-role check aborts BEFORE the CONNECT pre-grant and the password pre-set: no direct CONNECT ACL entry for the login, no password change, nothing persists.                                                                                                                                                                                           | `test_login_role_clash_aborts_before_pregrant`                                                                                                                                                                              |
-# | P19 | The acting identity IS the login itself (no startup role default), a literal token without USAGE for it                                                             | The legacy prefix comes from the CAPTURE-TIME usable snapshot (current_schemas + USAGE, computed on the capture connection BEFORE any grant): the unusable tenant token stays out although the settlement-time probe would admit it through the INHERITED owner-role USAGE; the public twin keeps winning after the migration and reruns.                                      | `test_login_identity_usable_snapshot_keeps_resolution`                                                                                                                                                                      |
-# | P20 | A captured path whose tokens are ALL unusable, one of them NONEXISTENT                                                                                             | Absent schemas never appear in current_schemas output (verified on a real instance), so they count as unusable exactly like blocked ones: the capture ``missing_schema, blocked_schema`` keeps the unqualified query failing after the migration, reruns and rotation, never resolving to a configured schema's table.                                                          | `test_absent_schemas_count_as_unusable`                                                                                                                                                                                     |
+# | P19 | The acting identity IS the login itself (no startup role default), a literal token without USAGE for it                                                             | The legacy prefix is judged against the CAPTURE-TIME usable schema set (USAGE of the acting identity, computed on the capture connection BEFORE any grant): the unusable tenant token stays out although the settlement-time probe would admit it through the INHERITED owner-role USAGE; the public twin keeps winning after the migration and reruns.                                      | `test_login_identity_usable_snapshot_keeps_resolution`                                                                                                                                                                      |
+# | P20 | A captured path whose tokens are ALL unusable, one of them NONEXISTENT                                                                                             | Absent schemas are never in the capture-time usable schema set, so they count as unusable exactly like blocked ones: the capture ``missing_schema, blocked_schema`` keeps the unqualified query failing after the migration, reruns and rotation, never resolving to a configured schema's table.                                                          | `test_absent_schemas_count_as_unusable`                                                                                                                                                                                     |
+# | P21 | A TEMP-less legacy login whose path names pg_temp first | The capture never initializes a temporary namespace (no current_schemas, no TEMP grant): the migration succeeds, pg_temp keeps its stored position and the unqualified query keeps reading public.orders after the migration and a rerun. | `test_templess_login_captures_pg_temp_first_path` |
+# | P22 | An explicit pg_temp in the legacy path (last or first) | The pg_temp alias keeps its relative position in the stored prefix (never a physical pg_temp_N): a session's temporary orders table never shadows public.orders behind public, pg_temp, and still wins for pg_temp, public. | `test_explicit_pg_temp_keeps_its_position` |
+# | P23 | A whitespace-only raw search path (server-wide unquoted ' ') | A raw value parsing to zero tokens is explicitly empty: the unqualified query keeps failing after the migration and a rerun, the store holds the canonical empty value; a quoted " " stays a one-schema path. | `test_whitespace_only_search_path_is_explicitly_empty` |
+# | P24 | A legacy path whose only usable token is an explicit pg_catalog (alone, or with an absent or no-USAGE schema) | The capture counts as all-unusable: the applied path stays empty and the store holds the canonical empty value (resolution-equivalent to pg_catalog for reads); the unqualified query keeps failing after the migration, a rerun and for a rotation login, never resolving the configured schema's table. | `test_pg_catalog_only_search_path_preserves_empty_resolution` |
 
 
 # test passwords (annotated for the secret scanner; not secrets)
@@ -135,6 +139,7 @@ O14_PROBE_PASSWORD = "O14ProbePw2"  # notsecret
 O21_OLD_LOGIN_PASSWORD = "O21OldPw2"  # notsecret
 P18_ROTATION_PASSWORD = "P18Rotation2"  # notsecret
 P20_ROTATION_PASSWORD = "P20Rotation2"  # notsecret
+P24_ROTATION_PASSWORD = "P24Rotation2"  # notsecret
 
 
 # ─── helpers ──────────────────────────────────────────────────────────────
@@ -9191,12 +9196,12 @@ def test_login_identity_usable_snapshot_keeps_resolution(
     now holds USAGE -- read the tenant twin, silently CHANGING the
     resolution although only a role was added (regression).
 
-    Required behavior: the capture computes the usable,
-    ``$user``-resolved, order-preserved schema list ON THE CAPTURE
-    CONNECTION ITSELF, before any grant of this script exists, and
-    the settlement builds the legacy prefix from THAT snapshot -- a
-    token unusable at capture time stays out no matter what the
-    settlement-time privileges look like.
+    Required behavior: the capture records the acting identity and
+    the set of schemas it can use ON THE CAPTURE CONNECTION ITSELF,
+    before any grant of this script exists, and the settlement judges
+    every captured token against THAT set -- a token unusable at
+    capture time stays out no matter what the settlement-time
+    privileges look like.
     """
     pg = postgres
     db = "login_identity_usable_db"
@@ -9329,8 +9334,7 @@ def test_absent_schemas_count_as_unusable(
     cannot use: ``missing_schema`` (a schema that does not EXIST) and
     ``blocked_schema`` (a schema that exists but a third party owns
     -- the login holds no USAGE on it). PostgreSQL's own resolution
-    skips both -- a nonexistent schema never appears in
-    ``current_schemas`` output (verified on a real instance), and a
+    skips both -- a nonexistent schema cannot be searched, and a
     schema without USAGE is passed over -- so the pre-migration
     unqualified query reaches nothing beyond pg_catalog and FAILS.
 
@@ -9344,9 +9348,9 @@ def test_absent_schemas_count_as_unusable(
     and the previously-failing unqualified query silently returned
     the blocked schema's table (regression).
 
-    Required behavior: the capture-time usable snapshot contains
-    NEITHER token (an absent schema never appears in current_schemas
-    output; a blocked one fails the capture-time USAGE check), so
+    Required behavior: the capture-time usable schema set contains
+    NEITHER token (an absent schema is not in the catalog; a blocked
+    one fails the capture-time USAGE check), so
     every token of the capture is unusable -- the all-unusable rule
     treats the capture like an explicitly empty one: the applied path
     stays EMPTY, the unqualified query keeps failing after the
@@ -9492,3 +9496,566 @@ def test_absent_schemas_count_as_unusable(
         "name for the rotation login"
     )
     assert 'relation "orders" does not exist' in result.stderr
+
+
+# ─── 22. review round 9: temp-free capture, pg_temp, whitespace ────────────
+
+
+def _stored_search_path(pg: PostgresContainer, db: str, role: str) -> str:
+    """The owner role's per-database search_path store entry."""
+    return pg.query(
+        EXECUTOR,
+        db,
+        "SELECT cfg FROM pg_db_role_setting s "
+        "JOIN pg_roles r ON r.oid = s.setrole "
+        "JOIN pg_database d ON d.oid = s.setdatabase "
+        "CROSS JOIN LATERAL unnest(s.setconfig) AS cfg "
+        f"WHERE r.rolname = '{role}' AND d.datname = '{db}' "
+        "AND cfg LIKE 'search_path=%'",
+    )
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("postgres", PG_VERSIONS, indirect=True)
+def test_templess_login_captures_pg_temp_first_path(
+    postgres: PostgresContainer,
+) -> None:
+    """P21 — A TEMP-less legacy login with a pg_temp-first path migrates.
+
+    Legacy provisioning revokes every PUBLIC privilege on the database,
+    so a legacy login holds CONNECT but no TEMP. With a DBA-set
+    ``pg_temp, public`` path, PostgreSQL must create the session's
+    temporary namespace as soon as the effective path is COMPUTED
+    (``fetch_search_path`` with an explicit pg_temp first) -- and that
+    applies to ``current_schemas(true)`` and ``current_schemas(false)``
+    alike (verified on a real instance, pinned below). Ordinary
+    unqualified queries never compute it: the login reads
+    ``public.orders`` fine. The capture probe used
+    ``current_schemas(true)`` and failed with "permission denied to
+    create temporary tables" AFTER the password pre-set, and every
+    retry hit the same failure: the job could never converge.
+
+    Required behavior: the capture records the acting identity and its
+    usable permanent schemas without initializing a temporary
+    namespace (no TEMP grant to make the probe succeed); the migration
+    succeeds, the explicit pg_temp keeps its position in the stored
+    path, and the unqualified query keeps reading ``public.orders``
+    after the migration and an unchanged rerun -- never the configured
+    schema listed first in the access list.
+    """
+    pg = postgres
+    db = "templess_capture_db"
+    _create_database(pg, db)
+
+    # the configured schema's twin (listed FIRST in the access list: it
+    # wins if the captured path is lost) and the public marker the
+    # login reads before the migration
+    result = pg.exec_psql(
+        EXECUTOR,
+        db,
+        "CREATE SCHEMA tc_sales; "
+        "CREATE TABLE tc_sales.orders (id int, note text); "
+        "INSERT INTO tc_sales.orders VALUES (1, 'tc-sales'); "
+        "CREATE TABLE public.orders (id int, note text); "
+        "INSERT INTO public.orders VALUES (1, 'tc-public');",
+    )
+    assert result.returncode == 0, result.stderr
+
+    access: list[tuple[str, tuple[str, ...]]] = [
+        ("tc_sales", ("SELECT", "INSERT")),
+        ("public", ("SELECT", "INSERT")),
+    ]
+    legacy_config = make_db_access(database=db, username="tc_app", access=access)
+    _run_provision(pg, build_script(legacy_config))
+
+    result = pg.exec_psql(
+        EXECUTOR,
+        db,
+        f"ALTER ROLE tc_app IN DATABASE {db} SET search_path TO pg_temp, public;",
+    )
+    assert result.returncode == 0, result.stderr
+
+    # the premises pinned: the login holds no TEMP (legacy revoked
+    # PUBLIC), and computing the effective path fails for BOTH
+    # current_schemas variants -- switching the argument is no fix
+    assert (
+        pg.query(
+            EXECUTOR, db, f"SELECT has_database_privilege('tc_app', '{db}', 'TEMP')"
+        )
+        == "f"
+    ), "the legacy login already holds TEMP"
+    for include_implicit in ("true", "false"):
+        result = pg.login(
+            "tc_app",
+            DB_PASSWORD,
+            db,
+            f"SELECT pg_catalog.current_schemas({include_implicit});",
+        )
+        assert result.returncode != 0, (
+            f"current_schemas({include_implicit}) did not initialize a temp namespace"
+        )
+        assert "permission denied to create temporary tables" in result.stderr
+
+    # BEFORE the switch: ordinary unqualified resolution works
+    _assert_unqualified_marker(
+        pg,
+        db,
+        "tc_app",
+        DB_PASSWORD,
+        "tc-public",
+        forbidden=("tc-sales",),
+        where="before the switch",
+    )
+
+    # migrate by ONLY adding role, through the production renderer
+    role_config = make_db_access(
+        database=db, username="tc_app", role="tc_own", access=access
+    )
+    _run_provision(pg, build_script(role_config, legacy_config))
+
+    # AFTER the switch: the public marker, never the configured twin
+    _assert_unqualified_marker(
+        pg,
+        db,
+        "tc_app",
+        DB_PASSWORD,
+        "tc-public",
+        forbidden=("tc-sales",),
+        where="after the switch",
+    )
+
+    # no TEMP was granted to make the capture succeed: neither the
+    # login nor PUBLIC carries a TEMP entry in the database ACL (the
+    # owner role holds TEMP only as the new database OWNER -- section
+    # 4 runs after the transaction, long after the capture)
+    assert (
+        pg.query(
+            EXECUTOR,
+            db,
+            "SELECT count(*) FROM pg_database d "
+            "CROSS JOIN LATERAL aclexplode(d.datacl) AS a "
+            f"WHERE d.datname = '{db}' AND a.privilege_type = 'TEMPORARY' "
+            "AND a.grantee IN (0, 'tc_app'::regrole)",
+        )
+        == "0"
+    ), "the migration granted TEMP to the login or PUBLIC"
+
+    # the explicit pg_temp keeps its position in the stored prefix
+    assert _stored_search_path(pg, db, "tc_own") == "search_path=pg_temp, public"
+
+    # an unchanged rerun keeps the resolution (the store governs)
+    _run_provision(pg, build_script(role_config))
+    _assert_unqualified_marker(
+        pg,
+        db,
+        "tc_app",
+        DB_PASSWORD,
+        "tc-public",
+        forbidden=("tc-sales",),
+        where="after an unchanged rerun",
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class _PgTempPositionSpec:
+    """One explicit pg_temp position of the temp-shadowing matrix (P22)."""
+
+    variant: str
+    setting_value: str
+    expected: str
+    forbidden: str
+    expected_store: str
+
+
+_PG_TEMP_POSITION_SPECS = [
+    pytest.param(
+        _PgTempPositionSpec(
+            variant="last",
+            setting_value="public, pg_temp",
+            expected="pt-public",
+            forbidden="pt-temp",
+            expected_store="search_path=public, pg_temp",
+        ),
+        id="pg-temp-last",
+    ),
+    pytest.param(
+        _PgTempPositionSpec(
+            variant="first",
+            setting_value="pg_temp, public",
+            expected="pt-temp",
+            forbidden="pt-public",
+            expected_store="search_path=pg_temp, public",
+        ),
+        id="pg-temp-first",
+    ),
+]
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("postgres", PG_VERSIONS, indirect=True)
+@pytest.mark.parametrize("spec", _PG_TEMP_POSITION_SPECS)
+def test_explicit_pg_temp_keeps_its_position(
+    postgres: PostgresContainer, spec: _PgTempPositionSpec
+) -> None:
+    """P22 — An explicit pg_temp keeps its position in the stored path.
+
+    PostgreSQL searches the session's temporary schema FIRST for
+    relations unless the path names ``pg_temp`` explicitly -- then it
+    is searched at exactly that position. With ``public, pg_temp`` a
+    session that creates a temporary ``orders`` table keeps reading
+    ``public.orders`` unqualified. The capture dropped the alias, the
+    stored path became ``public`` and PostgreSQL's implicit temp-first
+    rule made the same unqualified query read the TEMPORARY table
+    after the migration (regression). An explicit ``pg_temp`` first
+    must keep its position too, and the capture must never persist the
+    physical ``pg_temp_N`` name of its own session's temporary schema.
+
+    TEMP is granted back to PUBLIC (legacy provisioning revoked it):
+    after the switch the login's sessions act as the owner role, which
+    must be able to create the temporary table of the oracle.
+    """
+    pg = postgres
+    db = f"pg_temp_{spec.variant}_db"
+    login = f"pt{spec.variant}_app"
+    role = f"pt{spec.variant}_own"
+    _create_database(pg, db)
+
+    result = pg.exec_psql(
+        EXECUTOR,
+        db,
+        "CREATE TABLE public.orders (id int, note text); "
+        "INSERT INTO public.orders VALUES (1, 'pt-public');",
+    )
+    assert result.returncode == 0, result.stderr
+
+    access: list[tuple[str, tuple[str, ...]]] = [("public", ("SELECT", "INSERT"))]
+    legacy_config = make_db_access(database=db, username=login, access=access)
+    _run_provision(pg, build_script(legacy_config))
+
+    result = pg.exec_psql(
+        EXECUTOR,
+        db,
+        f"GRANT TEMP ON DATABASE {db} TO PUBLIC; "
+        f"ALTER ROLE {login} IN DATABASE {db} "
+        f"SET search_path TO {spec.setting_value};",
+    )
+    assert result.returncode == 0, result.stderr
+
+    # the oracle: a session creates a temporary twin, then reads the
+    # unqualified name -- the explicit pg_temp position decides
+    oracle_sql = (
+        "CREATE TEMP TABLE orders (id int, note text); "
+        "INSERT INTO pg_temp.orders VALUES (1, 'pt-temp'); "
+        "SELECT note FROM orders WHERE id = 1;"
+    )
+
+    def assert_temp_oracle(where: str) -> None:
+        result = pg.login(login, DB_PASSWORD, db, oracle_sql)
+        assert result.returncode == 0, f"{where}: {result.stderr}"
+        assert spec.expected in result.stdout, f"{where}: {result.stdout}"
+        assert spec.forbidden not in result.stdout, f"{where}: {result.stdout}"
+
+    assert_temp_oracle("before the switch")
+
+    role_config = make_db_access(database=db, username=login, role=role, access=access)
+    _run_provision(pg, build_script(role_config, legacy_config))
+    assert_temp_oracle("after the switch")
+
+    # the alias is stored at its position, never a physical pg_temp_N
+    assert _stored_search_path(pg, db, role) == spec.expected_store
+
+    _run_provision(pg, build_script(role_config))
+    assert_temp_oracle("after an unchanged rerun")
+
+
+@pytest.fixture
+def postgres_whitespace_search_path(
+    request: pytest.FixtureRequest,
+    container_engine: str,
+    _pg_hba_conf: Path,
+) -> Generator[PostgresContainer]:
+    """A container whose server-wide search_path is a single space.
+
+    Only a raw configuration source (postgresql.conf, the server
+    command line, an RDS parameter group) yields an UNQUOTED
+    whitespace-only value: every SQL-level setter (ALTER ROLE,
+    ALTER DATABASE, ALTER SYSTEM, SET) flattens the string literal
+    ``' '`` to the quoted one-schema value ``" "`` (verified on a real
+    instance). ``current_setting('search_path')`` then returns ``' '``
+    and ``current_schemas(true)`` only ``{pg_catalog}``.
+    """
+    version = getattr(request, "param", "16")
+    yield from _start_postgres(
+        container_engine,
+        version,
+        _container_test_suffix(request.node.name),
+        _pg_hba_conf,
+        ["-c", "search_path= "],
+    )
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("postgres_whitespace_search_path", PG_VERSIONS, indirect=True)
+def test_whitespace_only_search_path_is_explicitly_empty(
+    postgres_whitespace_search_path: PostgresContainer,
+) -> None:
+    """P23 — A whitespace-only raw search path is explicitly empty.
+
+    PostgreSQL parses the raw value ``' '`` to ZERO list elements: the
+    login's unqualified queries resolve nothing beyond pg_catalog and
+    fail. The capture only recognized the two canonical empty literals
+    (``''`` and ``""``), so the whitespace value parsed to no tokens,
+    counted as neither empty nor all-unusable, and the configured
+    schemas were appended -- the previously failing unqualified query
+    silently started returning the configured schema's table.
+
+    Required behavior: a raw value that parses to zero tokens is
+    explicitly empty -- the applied path stays empty, the store holds
+    the canonical empty value, and the query keeps failing after the
+    migration and an unchanged rerun. Whitespace inside a QUOTED name
+    stays part of the name: a second login on the same instance whose
+    DBA-set path is the one-schema value ``" "`` keeps resolving that
+    schema's marker.
+    """
+    pg = postgres_whitespace_search_path
+    db = "whitespace_path_db"
+    _create_database(pg, db)
+
+    result = pg.exec_psql(
+        EXECUTOR,
+        db,
+        "CREATE SCHEMA ws_sales; "
+        "CREATE TABLE ws_sales.orders (id int, note text); "
+        "INSERT INTO ws_sales.orders VALUES (1, 'ws-sales'); "
+        "CREATE TABLE public.orders (id int, note text); "
+        "INSERT INTO public.orders VALUES (1, 'ws-public'); "
+        'CREATE SCHEMA " "; '
+        'CREATE TABLE " ".orders (id int, note text); '
+        "INSERT INTO \" \".orders VALUES (1, 'ws-space');",
+    )
+    assert result.returncode == 0, result.stderr
+
+    access: list[tuple[str, tuple[str, ...]]] = [
+        ("ws_sales", ("SELECT", "INSERT")),
+        ("public", ("SELECT", "INSERT")),
+    ]
+    space_access: list[tuple[str, tuple[str, ...]]] = [
+        ("public", ("SELECT", "INSERT")),
+    ]
+    legacy_config = make_db_access(database=db, username="ws_app", access=access)
+    space_legacy_config = make_db_access(
+        database=db, username="wsq_app", access=space_access
+    )
+    _run_provision(pg, build_script(legacy_config))
+    _run_provision(pg, build_script(space_legacy_config))
+
+    # the quoted one-schema contrast: an SQL-level setter quotes ' '.
+    # PUBLIC grants keep the space schema's marker readable before AND
+    # after the switch (the owner role is not in the access list's
+    # scope for it)
+    result = pg.exec_psql(
+        EXECUTOR,
+        db,
+        'GRANT USAGE ON SCHEMA " " TO PUBLIC; '
+        'GRANT SELECT ON " ".orders TO PUBLIC; '
+        f"ALTER ROLE wsq_app IN DATABASE {db} SET search_path = ' ';",
+    )
+    assert result.returncode == 0, result.stderr
+
+    # the premises pinned: the raw values the capture observes
+    result = pg.login(
+        "ws_app",
+        DB_PASSWORD,
+        db,
+        "SELECT '[' || pg_catalog.current_setting('search_path') || ']';",
+    )
+    assert result.returncode == 0, result.stderr
+    assert "[ ]" in result.stdout, result.stdout
+    result = pg.login(
+        "wsq_app",
+        DB_PASSWORD,
+        db,
+        "SELECT '[' || pg_catalog.current_setting('search_path') || ']';",
+    )
+    assert result.returncode == 0, result.stderr
+    assert '[" "]' in result.stdout, result.stdout
+
+    def assert_unqualified_fails(where: str) -> None:
+        result = pg.login(
+            "ws_app", DB_PASSWORD, db, "SELECT note FROM orders WHERE id = 1;"
+        )
+        assert result.returncode != 0, (
+            f"{where}: the whitespace-only path resolved an unqualified name: "
+            f"{result.stdout}"
+        )
+        assert 'relation "orders" does not exist' in result.stderr
+
+    assert_unqualified_fails("before the switch")
+    _assert_unqualified_marker(
+        pg,
+        db,
+        "wsq_app",
+        DB_PASSWORD,
+        "ws-space",
+        forbidden=("ws-public", "ws-sales"),
+        where="quoted space before the switch",
+    )
+
+    role_config = make_db_access(
+        database=db, username="ws_app", role="ws_own", access=access
+    )
+    space_role_config = make_db_access(
+        database=db, username="wsq_app", role="wsq_own", access=space_access
+    )
+    _run_provision(pg, build_script(role_config, legacy_config))
+    _run_provision(pg, build_script(space_role_config, space_legacy_config))
+
+    assert_unqualified_fails("after the switch")
+    assert _stored_search_path(pg, db, "ws_own") == 'search_path=""'
+    _assert_unqualified_marker(
+        pg,
+        db,
+        "wsq_app",
+        DB_PASSWORD,
+        "ws-space",
+        forbidden=("ws-public", "ws-sales"),
+        where="quoted space after the switch",
+    )
+    assert _stored_search_path(pg, db, "wsq_own") == 'search_path=" "'
+
+    _run_provision(pg, build_script(role_config))
+    _run_provision(pg, build_script(space_role_config))
+    assert_unqualified_fails("after an unchanged rerun")
+    _assert_unqualified_marker(
+        pg,
+        db,
+        "wsq_app",
+        DB_PASSWORD,
+        "ws-space",
+        forbidden=("ws-public", "ws-sales"),
+        where="quoted space after an unchanged rerun",
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class _PgCatalogOnlySpec:
+    """One pg_catalog-only legacy path of the widening matrix (P24)."""
+
+    variant: str
+    setting_value: str
+
+
+_PG_CATALOG_ONLY_SPECS = [
+    pytest.param(
+        _PgCatalogOnlySpec(variant="only", setting_value="pg_catalog"),
+        id="pg-catalog-only",
+    ),
+    pytest.param(
+        _PgCatalogOnlySpec(variant="missing", setting_value="pg_catalog, pc_missing"),
+        id="pg-catalog-missing-schema",
+    ),
+    pytest.param(
+        _PgCatalogOnlySpec(variant="blocked", setting_value="pg_catalog, pc_sales"),
+        id="pg-catalog-blocked-schema",
+    ),
+]
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("postgres", PG_VERSIONS, indirect=True)
+@pytest.mark.parametrize("spec", _PG_CATALOG_ONLY_SPECS)
+def test_pg_catalog_only_search_path_preserves_empty_resolution(
+    postgres: PostgresContainer, spec: _PgCatalogOnlySpec
+) -> None:
+    """P24 — A path whose only usable token is pg_catalog stays empty.
+
+    A legacy login whose path keeps nothing but an explicit
+    ``pg_catalog`` -- ``pg_catalog`` alone, or followed by a schema
+    that does not exist or that the login holds no USAGE on --
+    resolves no user table unqualified: the query FAILS before the
+    migration. The kept ``pg_catalog`` made the capture count as
+    usable, so the settlement appended the configured schemas and the
+    unqualified query silently resolved the configured schema's
+    ``orders`` twin after the migration (regression).
+
+    Required behavior: like the all-unusable rule, a capture that kept
+    no token besides ``pg_catalog`` (and an explicit ``pg_temp``)
+    applies the empty path and stores the canonical empty value --
+    resolution-equivalent to ``pg_catalog`` for every read (verified
+    on a real instance: both search the session's temporary schema,
+    then pg_catalog). The query keeps failing after the migration, an
+    unchanged rerun and for a rotation login of the same role.
+    """
+    pg = postgres
+    db = f"pg_catalog_{spec.variant}_db"
+    login = f"pc{spec.variant}_app"
+    role = f"pc{spec.variant}_own"
+    _create_database(pg, db)
+
+    # the configured schema's twin (first in the access list, so it
+    # wins if the configured schemas are appended) and a public decoy
+    result = pg.exec_psql(
+        EXECUTOR,
+        db,
+        "CREATE SCHEMA pc_sales; "
+        "CREATE TABLE pc_sales.orders (id int, note text); "
+        "INSERT INTO pc_sales.orders VALUES (1, 'pc-sales'); "
+        "CREATE TABLE public.orders (id int, note text); "
+        "INSERT INTO public.orders VALUES (1, 'pc-public');",
+    )
+    assert result.returncode == 0, result.stderr
+
+    access: list[tuple[str, tuple[str, ...]]] = [
+        ("pc_sales", ("SELECT", "INSERT")),
+        ("public", ("SELECT", "INSERT")),
+    ]
+    legacy_config = make_db_access(database=db, username=login, access=access)
+    _run_provision(pg, build_script(legacy_config))
+
+    result = pg.exec_psql(
+        EXECUTOR,
+        db,
+        f"ALTER ROLE {login} IN DATABASE {db} SET search_path TO {spec.setting_value};",
+    )
+    assert result.returncode == 0, result.stderr
+
+    # the premise pinned: legacy mode grants no schema USAGE, so the
+    # executor-owned configured schema is unusable for the login
+    assert (
+        pg.query(
+            EXECUTOR, db, f"SELECT has_schema_privilege('{login}', 'pc_sales', 'USAGE')"
+        )
+        == "f"
+    ), "the login already had USAGE on the configured schema"
+
+    def assert_unqualified_fails(user: str, password: str, where: str) -> None:
+        result = pg.login(user, password, db, "SELECT note FROM orders WHERE id = 1;")
+        assert result.returncode != 0, (
+            f"{where}: the pg_catalog-only path resolved an unqualified name: "
+            f"{result.stdout}"
+        )
+        assert 'relation "orders" does not exist' in result.stderr
+
+    assert_unqualified_fails(login, DB_PASSWORD, "before the switch")
+
+    role_config = make_db_access(database=db, username=login, role=role, access=access)
+    _run_provision(pg, build_script(role_config, legacy_config))
+    assert_unqualified_fails(login, DB_PASSWORD, "after the switch")
+
+    # qualified access keeps working through the owner role
+    result = pg.login(
+        login, DB_PASSWORD, db, "SELECT note FROM pc_sales.orders WHERE id = 1;"
+    )
+    assert result.returncode == 0, result.stderr
+    assert "pc-sales" in result.stdout
+
+    assert _stored_search_path(pg, db, role) == 'search_path=""'
+
+    _run_provision(pg, build_script(role_config))
+    assert_unqualified_fails(login, DB_PASSWORD, "after an unchanged rerun")
+
+    rotation_config = make_db_access(
+        database=db, username=f"{login}2", role=role, access=access
+    )
+    _run_provision(pg, build_script(rotation_config), password=P24_ROTATION_PASSWORD)
+    assert_unqualified_fails(f"{login}2", P24_ROTATION_PASSWORD, "rotation login")

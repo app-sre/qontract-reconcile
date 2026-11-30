@@ -424,6 +424,12 @@ def _job_connection(
     return _connection_from_data(job_secret)
 
 
+def _same_endpoint(
+    a: DatabaseConnectionParameters, b: DatabaseConnectionParameters
+) -> bool:
+    return a.host == b.host and a.port == b.port
+
+
 def _current_user_connection(
     password: str,
     admin_connection: DatabaseConnectionParameters,
@@ -784,10 +790,13 @@ def _process_db_access(
                     # another role's job has completed in the meantime
                     # (the retired role no longer claims the schema in the
                     # preflight, so the handoff was accepted). Replace the
-                    # job instead: killing the psql job rolls back its
-                    # open transaction, and the delete script below is
-                    # enqueued as the replacement (the REPLACE_IN_PROGRESS
-                    # policy applies). An in-flight job that already runs
+                    # job instead: a pod killed before its COMMIT reaches
+                    # the server rolls back its open transaction (pod
+                    # termination is asynchronous, so a late commit is
+                    # narrowed, not excluded -- see the grace period in
+                    # jobs.py), and the delete script below is enqueued
+                    # as the replacement (the REPLACE_IN_PROGRESS policy
+                    # applies). An in-flight job that already runs
                     # the delete configuration keeps the wait below: it is
                     # doing the right work.
                     if dry_run:
@@ -835,11 +844,9 @@ def _process_db_access(
                     # another endpoint would otherwise settle and
                     # publish the current endpoint's address with the
                     # password that was set on the old one
-                    if (
-                        job_digest == _configuration_digest(db_access)
-                        and job_connection.host == admin_connection.host
-                        and job_connection.port == admin_connection.port
-                    ):
+                    if job_digest == _configuration_digest(
+                        db_access
+                    ) and _same_endpoint(job_connection, admin_connection):
                         # the job ran the current configuration: settle.
                         # The confirmed application supersedes the
                         # pending marker -- what was applied is known,
@@ -1011,6 +1018,22 @@ def _process_db_access(
                 )
             case JobStatus.SUCCESS:
                 pass
+
+        # the job ran on the endpoint read at the start of this
+        # reconcile (its bound secret snapshots it). If the admin secret
+        # moved in the meantime, neither publish nor settle: the pending
+        # marker stays, and the next reconcile treats the settled job as
+        # stale (endpoint mismatch) and replaces it on the current
+        # endpoint with a full revoke
+        if not _same_endpoint(
+            user_connection, _admin_connection(oc, namespace_name, admin_secret_name)
+        ):
+            logging.warning(
+                f"admin endpoint of {state_key} changed while job {job.name()} "
+                "ran, not settling it -- it will be replaced on the next "
+                "reconciliation"
+            )
+            return
 
         if not db_access.delete:
             _write_vault_secret(

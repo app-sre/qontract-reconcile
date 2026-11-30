@@ -36,6 +36,7 @@ from reconcile.gql_definitions.terraform_resources.database_access_manager impor
     DatabaseAccessV1,
     NamespaceV1,
 )
+from reconcile.test.database_access_manager.conftest import FakeDamState
 from reconcile.utils.jobcontroller.models import JobStatus
 from reconcile.utils.vault import SecretVersionNotFoundError
 
@@ -44,6 +45,8 @@ if TYPE_CHECKING:
 
     from kubernetes.client import V1EnvVar
     from pytest_mock import MockerFixture
+
+    from reconcile.utils.state import State
 
 
 STATE_KEY = "test-provisioner/test-db/test"
@@ -218,7 +221,7 @@ def oc_map(mocker: MockerFixture, oc: MagicMock) -> MagicMock:
 
 def run_process(
     db_access: DatabaseAccessV1,
-    state: MagicMock,
+    state: State,
     secret_reader: MagicMock,
     vault_mock: MagicMock,
     namespace: NamespaceV1,
@@ -648,10 +651,10 @@ def test_job_spec() -> None:
     assert spec.template.spec is not None
     pod_spec = spec.template.spec
     assert pod_spec.automount_service_account_token is False
-    # a replaced pod must be SIGKILLed immediately: psql as PID 1 does
-    # not stop on SIGTERM within the default 30s grace period and
-    # could still commit its open transaction after the replacement
-    # was enqueued (the replacement-revert race)
+    # a replaced pod is killed as soon as the kubelet acts instead of
+    # after the default 30s grace period (psql as PID 1 ignores
+    # SIGTERM): this narrows the replacement-revert race, termination
+    # is asynchronous and does not exclude a late commit
     assert pod_spec.termination_grace_period_seconds == 0
     assert spec.backoff_limit == 1
     assert spec.ttl_seconds_after_finished is not None
@@ -2096,8 +2099,6 @@ def test_process_settled_job_with_persistent_pending_marker_skips_full_revoke(
     confirmed application supersedes the marker: the convergence
     re-enqueue must re-apply the desired grants without the full
     revoke the stale local marker flag would trigger."""
-    from reconcile.test.database_access_manager.conftest import FakeDamState
-
     state = FakeDamState()
     job_secrets: dict[str, dict[str, dict[str, str]]] = {}
 
@@ -2681,8 +2682,9 @@ def test_process_delete_entry_replaces_in_flight_provision_job(
     the preflight, so another role's job may have completed a schema
     handoff in the meantime -- the in-flight provision job's
     ALTER SCHEMA ... OWNER TO would revert that handoff. The job is
-    deleted instead (killing the psql job rolls back its open
-    transaction) and the delete script is enqueued as the replacement."""
+    deleted instead (a pod killed before its COMMIT reaches the server
+    rolls back its open transaction) and the delete script is enqueued
+    as the replacement."""
     deleted = db_access_role.model_copy(deep=True)
     deleted.delete = True
     # the in-flight job runs the provision script of the not-yet-retired
@@ -2769,11 +2771,15 @@ def test_process_provision_entry_waits_for_in_flight_job(
     assert _script_configuration_digest(stale_script) != _script_configuration_digest(
         _desired_script(db_access_role)
     )
-    oc.get.side_effect = lambda ns, kind, name, allow_not_found=True: (
-        ADMIN_SECRET
-        if name == ADMIN_SECRET_NAME
-        else _job_secret_with_script(stale_script)
-    )
+    # only the in-flight job's bound secret carries the stale script: a
+    # lookup of any other name finds nothing, so reading the wrong
+    # secret cannot make the test pass
+    in_flight_job_name = _job_name(STATE_KEY, JOB_IMAGE, ADMIN_SECRET_NAME, None)
+    secrets = {
+        ADMIN_SECRET_NAME: ADMIN_SECRET,
+        in_flight_job_name: _job_secret_with_script(stale_script),
+    }
+    oc.get.side_effect = lambda ns, kind, name, allow_not_found=True: secrets.get(name)
     dbam_controller.get_job_status.side_effect = _status_side_effect(
         JobStatus.IN_PROGRESS
     )
@@ -2781,5 +2787,127 @@ def test_process_provision_entry_waits_for_in_flight_job(
         db_access_role, dbam_state, secret_reader, vault_mock, db_access_namespace
     )
 
+    oc.get.assert_any_call(
+        db_access_namespace.name, "Secret", in_flight_job_name, allow_not_found=True
+    )
     dbam_controller.delete_job.assert_not_called()
     dbam_controller.enqueue_job.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# PR feedback round 9 -- reread the admin endpoint before publishing an
+# immediately successful job
+# ---------------------------------------------------------------------------
+
+
+MOVED_ADMIN_SECRET = {
+    "data": {**ADMIN_SECRET["data"], "db.host": _b64("moved.example.com")}
+}
+
+
+@pytest.mark.parametrize("delete", [False, True])
+def test_process_immediate_success_on_moved_endpoint_is_not_settled(
+    db_access_role: DatabaseAccessV1,
+    dbam_controller: MagicMock,
+    db_access_namespace: NamespaceV1,
+    secret_reader: MagicMock,
+    vault_mock: MagicMock,
+    oc: MagicMock,
+    oc_map: MagicMock,
+    delete: bool,
+) -> None:
+    """The admin secret moves to another endpoint after DAM read it and
+    the job (bound to the endpoint read first) succeeds immediately.
+    Publishing would announce the old endpoint while the admin secret
+    names the new one, and settling would let matching state skip the
+    repair once the job expired. Nothing is published or settled: the
+    pending marker stays, so the next reconcile replaces the job on the
+    current endpoint with a full revoke. A delete entry is not settled
+    either: its delete script ran on the old endpoint, not the current
+    one."""
+    db_access = db_access_role.model_copy(deep=True)
+    db_access.delete = delete
+    state = FakeDamState()
+    # the first admin secret read returns the old endpoint, every later
+    # read the moved one
+    admin_secret_reads = iter([ADMIN_SECRET])
+    job_secrets: dict[str, dict[str, dict[str, str]]] = {}
+
+    def oc_get(
+        namespace: str, kind: str, name: str, allow_not_found: bool = True
+    ) -> dict | None:
+        if name == ADMIN_SECRET_NAME:
+            return next(admin_secret_reads, MOVED_ADMIN_SECRET)
+        return job_secrets.get(name)
+
+    def enqueue(job: DatabaseAccessJob, **_kwargs: object) -> None:
+        job_secrets[job.name()] = _job_secret_from_job(job)
+
+    oc.get.side_effect = oc_get
+    dbam_controller.enqueue_job.side_effect = enqueue
+
+    # reconcile 1: the job runs on the old endpoint and reports
+    # SUCCESS right after the enqueue
+    dbam_controller.get_job_status.side_effect = [
+        JobStatus.NOT_EXISTS,  # legacy-format job: not found
+        JobStatus.NOT_EXISTS,  # new-format job: not found
+        JobStatus.SUCCESS,  # after the enqueue
+    ]
+    run_process(db_access, state, secret_reader, vault_mock, db_access_namespace)
+
+    assert enqueued_job(dbam_controller).user_connection.host == "localhost"
+    vault_mock.write.assert_not_called()
+    assert not state.exists(STATE_KEY)
+    assert state.exists(f"{STATE_KEY}#pending")
+
+    # reconcile 2: the settled job ran on the old endpoint -- it is
+    # replaced on the current endpoint, still without publication
+    dbam_controller.get_job_status.side_effect = [
+        JobStatus.NOT_EXISTS,  # legacy-format job: not found
+        JobStatus.SUCCESS,  # new-format job: ran on the old endpoint
+        JobStatus.IN_PROGRESS,  # the replacement is still running
+    ]
+    run_process(db_access, state, secret_reader, vault_mock, db_access_namespace)
+
+    assert dbam_controller.enqueue_job.call_count == 2
+    replacement = enqueued_job(dbam_controller)
+    assert replacement.user_connection.host == "moved.example.com"
+    if not delete:
+        assert "foo|ALL" in replacement.script
+    vault_mock.write.assert_not_called()
+    assert not state.exists(STATE_KEY)
+
+
+@pytest.mark.parametrize("delete", [False, True])
+def test_process_immediate_success_on_unchanged_endpoint_is_settled(
+    db_access_role: DatabaseAccessV1,
+    dbam_controller: MagicMock,
+    db_access_namespace: NamespaceV1,
+    secret_reader: MagicMock,
+    vault_mock: MagicMock,
+    oc: MagicMock,
+    oc_map: MagicMock,
+    delete: bool,
+) -> None:
+    """Control: with an unchanged admin endpoint an immediately
+    successful job is published (provision entries only) and settled
+    as before."""
+    db_access = db_access_role.model_copy(deep=True)
+    db_access.delete = delete
+    state = FakeDamState()
+    dbam_controller.get_job_status.side_effect = [
+        JobStatus.NOT_EXISTS,  # legacy-format job: not found
+        JobStatus.NOT_EXISTS,  # new-format job: not found
+        JobStatus.SUCCESS,  # after the enqueue
+    ]
+    run_process(db_access, state, secret_reader, vault_mock, db_access_namespace)
+
+    if delete:
+        vault_mock.write.assert_not_called()
+    else:
+        vault_mock.write.assert_called_once()
+        published = vault_mock.write.call_args[0][0]["data"]
+        assert published["db.host"] == "localhost"
+        assert published["db.port"] == "5432"
+    assert state.get(STATE_KEY) == db_access.model_dump(by_alias=True)
+    assert not state.exists(f"{STATE_KEY}#pending")

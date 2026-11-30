@@ -159,18 +159,21 @@ class DatabaseAccessJob(K8sJob, BaseModel, frozen=True):
                 metadata=V1ObjectMeta(labels=self.labels()),
                 spec=V1PodSpec(
                     automount_service_account_token=False,
-                    # a replaced job must not survive its deletion: psql
-                    # as PID 1 does not stop on SIGTERM within the
-                    # default 30s grace period, so the old pod could
-                    # still COMMIT its open transaction after the
-                    # replacement was already enqueued (e.g. a retired
-                    # role's provision script committing its
-                    # ALTER SCHEMA ... OWNER TO and reverting a schema
-                    # handoff the replacement's delete script relies
-                    # on). A grace period of 0 SIGKILLs the replaced
-                    # pod immediately, which rolls its open transaction
-                    # back -- exactly the wanted semantics. A pod that
-                    # completes normally exits on its own, so the
+                    # psql as PID 1 does not stop on SIGTERM, so with the
+                    # default 30s grace period a replaced pod could still
+                    # COMMIT after its replacement was enqueued (e.g. a
+                    # retired role's provision script reverting a schema
+                    # handoff with ALTER SCHEMA ... OWNER TO). A grace
+                    # period of 0 removes that delay: the pod is killed
+                    # as soon as the kubelet acts. This narrows the late
+                    # commit, it does not exclude it: termination is
+                    # asynchronous (the delete returns before the
+                    # container has stopped), a COMMIT the server already
+                    # received completes regardless, and jobs created
+                    # before this change keep their old grace period. A
+                    # revert that lands is repaired by convergence while
+                    # the configuration's jobs are re-enqueued. A pod
+                    # that completes normally exits on its own, so the
                     # grace period is irrelevant there.
                     termination_grace_period_seconds=0,
                     restart_policy="Never",
