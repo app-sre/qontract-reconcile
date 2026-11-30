@@ -19,7 +19,7 @@ from qontract_utils.keycloak_api import (
 if TYPE_CHECKING:
     from qontract_api.cache.base import CacheBackend
 
-DEFAULT_CLIENT_SCOPES = ["web-origins", "acr", "profile", "roles", "email"]
+DEFAULT_CLIENT_SCOPES = ["web-origins", "acr", "profile", "roles", "email", "basic"]
 
 
 class KeycloakWorkspaceClient:
