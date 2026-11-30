@@ -64,6 +64,7 @@ def test_register_client_acquires_lock_per_client_name(
         "profile",
         "roles",
         "email",
+        "basic",
     ]
     assert sent.extra_attributes == {}
 
