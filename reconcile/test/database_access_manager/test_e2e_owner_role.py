@@ -119,6 +119,8 @@ if TYPE_CHECKING:
 # | M15 | The capture probe vs a shadowing search path                                                                                                                     | pg_catalog-qualified probes: a writable same-named function earlier in the login's (pg_catalog-demoting) path cannot feed the capture a fake value; the true raw path is captured.                                                                                                                                                                                            | `test_capture_probe_cannot_be_shadowed`                                                                                                                                                                                     |
 # | P15 | Unquoted non-ASCII path tokens                                                                                                                                   | The parser folds unquoted tokens ASCII-only, like PostgreSQL's own identifier downcasing: an unquoted TENÄNTX keeps resolving the exact-case tenÄntx schema after migration and reruns.                                                                                                                                                                                       | `test_parser_folds_unquoted_tokens_ascii_only`                                                                                                                                                                              |
 # | P16 | $user under a DBA startup role default; an UNRESOLVED $user (no USAGE on its schema) is omitted from the prefix so the resolution keeps reading the public twin. | $user expands to the identity OBSERVED during capture (current_user, e.g. the startup role), not the login name: the tenant schema stays first on the path after migration and reruns.                                                                                                                                                                                        | `test_dollar_user_resolves_observed_identity`, `test_dollar_user_without_usage_keeps_resolution`                                                                                                                            |
+# | P17 | A LITERAL path token the acting identity cannot use | The token is omitted from the stored prefix (a per-token USAGE check for the acting identity): the public twin keeps winning after the migration and reruns, although the access list contains the token's schema.                                                                                                                                                                                                                           | `test_literal_token_without_usage_keeps_resolution`                                                                                                                                                                         |
+# | P18 | A "$user"-only path whose token was unusable | Every token dropped as unusable empties the applied path like an explicitly empty capture: the unqualified query keeps failing after the migration, reruns and rotation, never resolving to a configured schema's table.                                                                                                                                                                                                                     | `test_all_unusable_search_path_preserves_empty_resolution`                                                                                                                                                                 |
 # | O21 | A LOGIN role occupying the owner-role name, capture-eligible login                                                                                               | The pre-transaction owner-role check aborts BEFORE the CONNECT pre-grant and the password pre-set: no direct CONNECT ACL entry for the login, no password change, nothing persists.                                                                                                                                                                                           | `test_login_role_clash_aborts_before_pregrant`                                                                                                                                                                              |
 
 
@@ -129,6 +131,7 @@ M6_SECOND_PASSWORD = "M6SecondPw2"  # notsecret
 MIGRATED_V2_PASSWORD = "MigratedPw2"  # notsecret
 O14_PROBE_PASSWORD = "O14ProbePw2"  # notsecret
 O21_OLD_LOGIN_PASSWORD = "O21OldPw2"  # notsecret
+P18_ROTATION_PASSWORD = "P18Rotation2"  # notsecret
 
 
 # ─── helpers ──────────────────────────────────────────────────────────────
@@ -2970,8 +2973,16 @@ def test_open_legacy_session_late_objects_managed(
     _run_provision(pg, build_script(legacy_config))
 
     # the login's explicit pre-migration path (the captured setting
-    # of the explicit-path variant)
+    # of the explicit-path variant). The path member carries a USAGE
+    # grant for the acting identity: the settlement's per-token USAGE
+    # rule drops a captured token the acting identity cannot use, and
+    # this member must stay ON the stored path (the order-only
+    # guarantee this variant pins)
     if spec.explicit_setting:
+        result = pg.exec_psql(
+            EXECUTOR, db, "GRANT USAGE ON SCHEMA reporting TO billing;"
+        )
+        assert result.returncode == 0, result.stderr
         result = pg.exec_psql(EXECUTOR, db, spec.explicit_setting)
         assert result.returncode == 0, result.stderr
 
@@ -7218,8 +7229,10 @@ def test_role_login_keeps_connect_after_legacy_public_revoke(
     ``_validate_role_sharing`` preflight rejects, because the two jobs
     would transfer that schema's ownership away from each other on
     every reconciliation). Rendering the scripts directly bypasses the
-    preflight, so the test pins its own configuration against drifting
-    into invalid layouts again.
+    preflight, so the test builds the entry objects ONCE, validates
+    them against ``_validate_role_sharing`` and renders the very same
+    objects into the scripts -- the validated and the executed
+    configuration cannot drift apart.
     """
     pg = postgres
     db = "rm_shared_connect_db"
@@ -7228,8 +7241,12 @@ def test_role_login_keeps_connect_after_legacy_public_revoke(
     # the layout passes the production preflight DAM would run for a
     # real reconciliation of these three entries; the layout this test
     # used to have -- both owner roles managing public -- is exactly
-    # what it rejects
-    _validate_role_sharing(_o14_entries(db, "rm"))
+    # what it rejects. The SAME entry objects are validated here and
+    # rendered into the scripts below, so the validated and the
+    # executed configuration cannot drift apart
+    entries = _o14_entries(db, "rm")
+    _validate_role_sharing(entries)
+    first_entry, keep_entry, legacy_entry = [config for config, _ in entries]
     with pytest.raises(ValueError, match="is managed by both role"):
         _validate_role_sharing([
             (
@@ -7260,21 +7277,13 @@ def test_role_login_keeps_connect_after_legacy_public_revoke(
     # role manages its own schema, distinct from the entry under test
     result = pg.exec_psql(EXECUTOR, db, "CREATE SCHEMA rm_first_schema;")
     assert result.returncode == 0, result.stderr
-    first_script = _render_provision(
-        db,
-        "rm_first_app",
-        role="rm_first_own",
-        access_list="rm_first_schema|SELECT",
-        schemas_csv="rm_first_schema",
-    )
+    first_script = build_script(first_entry)
     _run_provision(pg, first_script)
     assert _database_owner(pg, db) == "rm_first_own"
 
     # the role-mode entry under test provisions while PUBLIC still has
     # CONNECT
-    role_script = _render_provision(
-        db, "rm_keep_app", role="rm_keep_own", access_list="public|SELECT"
-    )
+    role_script = build_script(keep_entry)
     _run_provision(pg, role_script)
     result = pg.login("rm_keep_app", DB_PASSWORD, db)
     assert result.returncode == 0, result.stderr
@@ -7298,7 +7307,7 @@ def test_role_login_keeps_connect_after_legacy_public_revoke(
     # template revokes everything from PUBLIC (the executor may revoke:
     # it is a member of the first entry's owner role, which owns the
     # database)
-    legacy_script = _render_provision(db, "rm_leg_app", access_list="public|SELECT")
+    legacy_script = build_script(legacy_entry)
     _run_provision(pg, legacy_script)
     result = pg.login("rm_leg_app", DB_PASSWORD, db)
     assert result.returncode == 0, result.stderr
@@ -7349,14 +7358,20 @@ def test_role_login_connects_when_legacy_job_ran_first(
     entry's owner role manages its OWN schema (not public), so the
     configuration passes ``_validate_role_sharing`` -- the preflight a
     real reconciliation runs and the direct rendering here bypasses.
+    Like in the mirror test, the entry objects are built ONCE and the
+    very same objects are validated and rendered, so the validated and
+    the executed configuration cannot drift apart.
     """
     pg = postgres
     db = "rm_shared_connect_lf_db"
     _create_database(pg, db)
 
     # the layout passes the production preflight DAM would run for a
-    # real reconciliation of these three entries
-    _validate_role_sharing(_o14_entries(db, "rm2"))
+    # real reconciliation of these three entries; the SAME entry
+    # objects are rendered into the scripts below
+    entries = _o14_entries(db, "rm2")
+    _validate_role_sharing(entries)
+    first_entry, keep_entry, legacy_entry = [config for config, _ in entries]
 
     # a first role-mode entry takes over the shared database (section
     # 4), so the later role entry's login cannot inherit the database
@@ -7365,13 +7380,7 @@ def test_role_login_connects_when_legacy_job_ran_first(
     # schema, distinct from the entry under test
     result = pg.exec_psql(EXECUTOR, db, "CREATE SCHEMA rm2_first_schema;")
     assert result.returncode == 0, result.stderr
-    first_script = _render_provision(
-        db,
-        "rm2_first_app",
-        role="rm2_first_own",
-        access_list="rm2_first_schema|SELECT",
-        schemas_csv="rm2_first_schema",
-    )
+    first_script = build_script(first_entry)
     _run_provision(pg, first_script)
     assert _database_owner(pg, db) == "rm2_first_own"
 
@@ -7390,7 +7399,7 @@ def test_role_login_connects_when_legacy_job_ran_first(
 
     # another entry's LEGACY job runs FIRST: it revokes everything from
     # PUBLIC and its own login connects through its direct grant
-    legacy_script = _render_provision(db, "rm2_leg_app", access_list="public|SELECT")
+    legacy_script = build_script(legacy_entry)
     _run_provision(pg, legacy_script)
     result = pg.login("rm2_leg_app", DB_PASSWORD, db)
     assert result.returncode == 0, result.stderr
@@ -7405,9 +7414,7 @@ def test_role_login_connects_when_legacy_job_ran_first(
     # the role-mode entry provisions only NOW, with PUBLIC already
     # revoked: the unconditional direct CONNECT grant of section 3 is
     # the only thing that can make its login connect
-    role_script = _render_provision(
-        db, "rm2_keep_app", role="rm2_keep_own", access_list="public|SELECT"
-    )
+    role_script = build_script(keep_entry)
     _run_provision(pg, role_script)
     result = pg.login("rm2_keep_app", DB_PASSWORD, db)
     assert result.returncode == 0, (
@@ -8602,6 +8609,324 @@ def test_dollar_user_without_usage_keeps_resolution(
 
 @pytest.mark.e2e
 @pytest.mark.parametrize("postgres", ["16"], indirect=True)
+def test_literal_token_without_usage_keeps_resolution(
+    postgres: PostgresContainer,
+) -> None:
+    """P17 — A literal path token without USAGE keeps the resolution.
+
+    The companion of ``test_dollar_user_without_usage_keeps_resolution``
+    for a LITERAL token: the DBA-set path names the tenant schema
+    explicitly (``tenant, public``), and the login's sessions act as
+    the tenant role through a DBA startup role default. The tenant
+    schema EXISTS but the acting identity holds no USAGE on it (a
+    third party owns it), and PostgreSQL SKIPS a search-path schema
+    the acting role has no USAGE on during unqualified name
+    resolution -- the login's unqualified queries read the public
+    twin.
+
+    The entry's access list contains the tenant schema, so
+    provisioning grants the owner role USAGE on it and takes over the
+    executor-owned schema. The settlement used to admit a literal
+    token on schema EXISTENCE alone (the exists-filter): after the
+    migration the stored path kept the tenant schema FIRST, and the
+    next session -- acting as the owner role, which now holds USAGE
+    -- read the tenant twin, silently CHANGING the resolution
+    although only a role was added.
+
+    Required behavior: EVERY captured token must additionally pass a
+    USAGE check for the ACTING identity (the observed one) before it
+    enters the stored prefix; an unusable literal token is omitted
+    exactly like an unresolved ``$user``, the configured order
+    decides, and the public marker keeps winning.
+    """
+    pg = postgres
+    db = "literal_usage_db"
+    _create_database(pg, db)
+
+    # the public marker: what the login's unqualified queries read
+    # before the migration
+    result = pg.exec_psql(
+        EXECUTOR,
+        db,
+        "CREATE TABLE public.orders (id int, note text); "
+        "INSERT INTO public.orders VALUES (1, 'lt-public');",
+    )
+    assert result.returncode == 0, result.stderr
+
+    access: list[tuple[str, tuple[str, ...]]] = [
+        ("lt_tenant", ("SELECT", "INSERT")),
+        ("public", ("SELECT", "INSERT")),
+    ]
+    legacy_config = make_db_access(database=db, username="lt_app", access=access)
+
+    # the tenant role and its marker schema: the schema EXISTS (so an
+    # exists-filter alone keeps the literal token) but a third party
+    # owns it -- the executor here -- and the tenant role holds no
+    # USAGE on it. The schema must exist before the legacy provision
+    # below (the legacy template grants table privileges in it)
+    result = pg.exec_psql(
+        EXECUTOR,
+        db,
+        "CREATE ROLE lt_tenant NOLOGIN; "
+        "CREATE SCHEMA lt_tenant; "
+        "CREATE TABLE lt_tenant.orders (id int, note text); "
+        "INSERT INTO lt_tenant.orders VALUES (1, 'lt-tenant');",
+    )
+    assert result.returncode == 0, result.stderr
+
+    _run_provision(pg, build_script(legacy_config))
+
+    # the DBA gives the login a startup role default (its sessions
+    # act as the tenant role, which can read the public marker table
+    # -- a session's privileges are the ACTING role's) and a path
+    # with the tenant schema as a LITERAL token
+    result = pg.exec_psql(
+        "postgres",
+        db,
+        "GRANT lt_tenant TO lt_app; "
+        "GRANT SELECT ON public.orders TO lt_tenant; "
+        f"ALTER ROLE lt_app IN DATABASE {db} SET role = lt_tenant; "
+        f"ALTER ROLE lt_app IN DATABASE {db} "
+        "SET search_path TO lt_tenant, public;",
+    )
+    assert result.returncode == 0, result.stderr
+
+    # the premise pinned: the acting identity has NO USAGE on the
+    # literal token's schema
+    assert (
+        pg.query(
+            EXECUTOR,
+            db,
+            "SELECT has_schema_privilege('lt_tenant', 'lt_tenant', 'USAGE')",
+        )
+        == "f"
+    ), "the tenant role already had USAGE on its schema"
+
+    # BEFORE the switch: the tenant schema is skipped (no USAGE), the
+    # PUBLIC marker wins
+    _assert_unqualified_marker(
+        pg,
+        db,
+        "lt_app",
+        DB_PASSWORD,
+        "lt-public",
+        forbidden=("lt-tenant",),
+        where="before the switch",
+    )
+
+    # migrate by ONLY adding role, through the production renderer
+    role_config = make_db_access(
+        database=db, username="lt_app", role="lt_own", access=access
+    )
+    _run_provision(pg, build_script(role_config, legacy_config))
+
+    # AFTER the switch: the unusable literal token must not sit first
+    # on the stored path -- the owner role now holds USAGE on the
+    # tenant schema (provisioning granted it), so a tenant-first path
+    # would CHANGE the resolution to the tenant marker
+    _assert_unqualified_marker(
+        pg,
+        db,
+        "lt_app",
+        DB_PASSWORD,
+        "lt-public",
+        forbidden=("lt-tenant",),
+        where="after the switch",
+    )
+
+    # the store holds only the usable prefix
+    assert (
+        pg.query(
+            EXECUTOR,
+            db,
+            "SELECT cfg FROM pg_db_role_setting s "
+            "JOIN pg_roles r ON r.oid = s.setrole "
+            "JOIN pg_database d ON d.oid = s.setdatabase "
+            "CROSS JOIN LATERAL unnest(s.setconfig) AS cfg "
+            "WHERE r.rolname = 'lt_own' AND d.datname = "
+            f"'{db}' AND cfg LIKE 'search_path=%'",
+        )
+        == "search_path=public"
+    ), "the unusable literal token entered the stored prefix"
+
+    # an unchanged rerun keeps the resolution (the store governs)
+    _run_provision(pg, build_script(role_config))
+    _assert_unqualified_marker(
+        pg,
+        db,
+        "lt_app",
+        DB_PASSWORD,
+        "lt-public",
+        forbidden=("lt-tenant",),
+        where="after an unchanged rerun",
+    )
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("postgres", ["16"], indirect=True)
+def test_all_unusable_search_path_preserves_empty_resolution(
+    postgres: PostgresContainer,
+) -> None:
+    """P18 — An all-unusable captured path keeps the empty resolution.
+
+    A ``"$user"``-ONLY DBA-set path under a startup role default
+    whose observed identity holds no USAGE on its same-named schema:
+    the pre-migration unqualified resolution skips that one token and
+    reaches NOTHING beyond pg_catalog -- the unqualified query fails.
+    The token loop drops the token as unusable, and a path whose
+    tokens were ALL dropped is not an explicitly empty setting: the
+    configured in-scope schemas used to be appended anyway, WIDENING
+    the resolution -- after the migration the previously-failing
+    unqualified query silently returned a configured schema's table
+    (CodeRabbit: the PR exempts only the explicitly empty path).
+
+    Required behavior: a captured path with at least one token where
+    EVERY token was dropped as unusable is treated like the
+    explicitly-empty capture -- the applied path stays EMPTY and the
+    canonical empty store preserves that state for rotation logins.
+    Qualified access keeps working through the owner role.
+    """
+    pg = postgres
+    db = "all_unusable_db"
+    _create_database(pg, db)
+
+    # the configured schema's twin and the public decoy: either would
+    # win the unqualified query if the configured schemas were
+    # applied to a path that resolved nothing before
+    result = pg.exec_psql(
+        EXECUTOR,
+        db,
+        "CREATE SCHEMA au_cfg; "
+        "CREATE TABLE au_cfg.orders (id int, note text); "
+        "INSERT INTO au_cfg.orders VALUES (1, 'au-configured'); "
+        "CREATE TABLE public.orders (id int, note text); "
+        "INSERT INTO public.orders VALUES (1, 'au-public');",
+    )
+    assert result.returncode == 0, result.stderr
+
+    access: list[tuple[str, tuple[str, ...]]] = [("au_cfg", ("SELECT", "INSERT"))]
+    legacy_config = make_db_access(database=db, username="au_app", access=access)
+    _run_provision(pg, build_script(legacy_config))
+
+    # the DBA startup role and its same-named schema: the schema
+    # EXISTS but the role holds no USAGE on it (a third party owns
+    # it), so the "$user" token of the DBA-set path does not resolve
+    result = pg.exec_psql(
+        EXECUTOR,
+        db,
+        "CREATE ROLE au_tenant NOLOGIN; "
+        "CREATE SCHEMA au_tenant; "
+        "CREATE TABLE au_tenant.orders (id int, note text); "
+        "INSERT INTO au_tenant.orders VALUES (1, 'au-tenant');",
+    )
+    assert result.returncode == 0, result.stderr
+
+    # the DBA gives the login a startup role default and a
+    # "$user"-ONLY path
+    result = pg.exec_psql(
+        "postgres",
+        db,
+        "GRANT au_tenant TO au_app; "
+        f"ALTER ROLE au_app IN DATABASE {db} SET role = au_tenant; "
+        f"ALTER ROLE au_app IN DATABASE {db} SET search_path TO '$user';",
+    )
+    assert result.returncode == 0, result.stderr
+
+    # the premise pinned: the observed identity has NO USAGE on its
+    # same-named schema -- the one token of the path is unusable
+    assert (
+        pg.query(
+            EXECUTOR,
+            db,
+            "SELECT has_schema_privilege('au_tenant', 'au_tenant', 'USAGE')",
+        )
+        == "f"
+    ), "the tenant role already had USAGE on its schema"
+
+    # BEFORE the switch: "$user" expands to the tenant role, the
+    # tenant schema is skipped (no USAGE), and the unqualified query
+    # reaches nothing beyond pg_catalog -- it FAILS
+    result = pg.login(
+        "au_app", DB_PASSWORD, db, "SELECT note FROM orders WHERE id = 1;"
+    )
+    assert result.returncode != 0, "the $user-only path resolved an unqualified name"
+    assert 'relation "orders" does not exist' in result.stderr
+
+    # migrate by ONLY adding role, through the production renderer
+    role_config = make_db_access(
+        database=db, username="au_app", role="au_own", access=access
+    )
+    _run_provision(pg, build_script(role_config, legacy_config))
+
+    # AFTER the switch: with every token dropped as unusable the
+    # applied path stays EMPTY -- the previously-failing unqualified
+    # query keeps failing, never resolving to the configured
+    # schema's twin (regression: the configured in-scope schemas were
+    # applied and the query silently returned 'au-configured')
+    result = pg.login(
+        "au_app", DB_PASSWORD, db, "SELECT note FROM orders WHERE id = 1;"
+    )
+    assert result.returncode != 0, (
+        "the all-unusable path silently resolved the unqualified name"
+    )
+    assert 'relation "orders" does not exist' in result.stderr
+
+    # qualified access keeps working through the owner role
+    result = pg.login(
+        "au_app",
+        DB_PASSWORD,
+        db,
+        "SELECT note FROM au_cfg.orders WHERE id = 1;",
+    )
+    assert result.returncode == 0, result.stderr
+    assert "au-configured" in result.stdout
+
+    # the store holds the canonical empty value (the preserved-
+    # emptiness case of the resolution contract), not a reset: a
+    # later run of the role reads it back as explicitly empty
+    assert (
+        pg.query(
+            EXECUTOR,
+            db,
+            "SELECT cfg FROM pg_db_role_setting s "
+            "JOIN pg_roles r ON r.oid = s.setrole "
+            "JOIN pg_database d ON d.oid = s.setdatabase "
+            "CROSS JOIN LATERAL unnest(s.setconfig) AS cfg "
+            "WHERE r.rolname = 'au_own' AND d.datname = "
+            f"'{db}' AND cfg LIKE 'search_path=%'",
+        )
+        == 'search_path=""'
+    ), "the all-unusable capture did not preserve the empty resolution"
+
+    # an unchanged rerun keeps the empty resolution (the store governs)
+    _run_provision(pg, build_script(role_config))
+    result = pg.login(
+        "au_app", DB_PASSWORD, db, "SELECT note FROM orders WHERE id = 1;"
+    )
+    assert result.returncode != 0, (
+        "the all-unusable path silently resolved the unqualified name after a rerun"
+    )
+    assert 'relation "orders" does not exist' in result.stderr
+
+    # a rotation login of the same role inherits the empty resolution
+    # from the role's store: its unqualified query keeps failing too,
+    # never resolving to the configured schema's table
+    rotation_config = make_db_access(
+        database=db, username="au_app2", role="au_own", access=access
+    )
+    _run_provision(pg, build_script(rotation_config), password=P18_ROTATION_PASSWORD)
+    result = pg.login(
+        "au_app2", P18_ROTATION_PASSWORD, db, "SELECT note FROM orders WHERE id = 1;"
+    )
+    assert result.returncode != 0, (
+        "the all-unusable path silently resolved the unqualified name "
+        "for the rotation login"
+    )
+    assert 'relation "orders" does not exist' in result.stderr
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("postgres", ["16"], indirect=True)
 def test_capture_probe_cannot_be_shadowed(
     postgres: PostgresContainer,
 ) -> None:
@@ -8769,10 +9094,14 @@ def test_login_role_clash_aborts_before_pregrant(
     )
     assert result.returncode == 0, result.stderr
 
-    password_before = pg.query(
+    # the stored verifier, captured BEFORE the run: pg_roles.rolpassword
+    # is masked ('********') and could not detect a change -- read the
+    # real verifier from pg_authid instead (visible only to superusers,
+    # which the postgres session is). The value is never printed.
+    verifier_before = pg.query(
         "postgres",
         "postgres",
-        "SELECT rolpassword FROM pg_roles WHERE rolname = 'o21_app'",
+        "SELECT rolpassword FROM pg_catalog.pg_authid WHERE rolname = 'o21_app'",
     )
 
     script = _render_provision(
@@ -8809,13 +9138,15 @@ def test_login_role_clash_aborts_before_pregrant(
 
     # the password pre-set did not run: the stored verifier is
     # unchanged (a scram verifier encodes a random salt, so any
-    # ALTER ROLE PASSWORD -- even with the same password -- changes it)
-    password_after = pg.query(
+    # ALTER ROLE PASSWORD -- even with the same password -- changes it).
+    # Compared through pg_authid, not the masked pg_roles view; the
+    # value itself is deliberately not part of the failure message
+    verifier_after = pg.query(
         "postgres",
         "postgres",
-        "SELECT rolpassword FROM pg_roles WHERE rolname = 'o21_app'",
+        "SELECT rolpassword FROM pg_catalog.pg_authid WHERE rolname = 'o21_app'",
     )
-    assert password_after == password_before, (
+    assert verifier_after == verifier_before, (
         "the aborted job rotated the login's password"
     )
 

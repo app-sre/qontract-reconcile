@@ -761,7 +761,9 @@ def _process_db_access(
             )
         match controller.get_job_status(job_name):
             case JobStatus.IN_PROGRESS:
-                if _read_job_secret(oc, namespace_name, job_name) is None:
+                if (
+                    job_secret := _read_job_secret(oc, namespace_name, job_name)
+                ) is None:
                     # incomplete enqueue: the job was created without its
                     # job-bound secret (e.g. a failed secret write) and
                     # would wait forever -- remove it, the enqueue below
@@ -771,9 +773,39 @@ def _process_db_access(
                     else:
                         controller.delete_job(job_name)
                         logging.warning(f"deleted incomplete job {job_name}")
+                    return
+                if db_access.delete and _script_configuration_digest(
+                    job_secret.get("script.sql", "")
+                ) != _configuration_digest(db_access):
+                    # a delete entry whose in-flight job runs a script of
+                    # another configuration -- the provision script of the
+                    # retired role. Waiting for it would let its
+                    # ALTER SCHEMA ... OWNER TO revert a schema handoff
+                    # another role's job has completed in the meantime
+                    # (the retired role no longer claims the schema in the
+                    # preflight, so the handoff was accepted). Replace the
+                    # job instead: killing the psql job rolls back its
+                    # open transaction, and the delete script below is
+                    # enqueued as the replacement (the REPLACE_IN_PROGRESS
+                    # policy applies). An in-flight job that already runs
+                    # the delete configuration keeps the wait below: it is
+                    # doing the right work.
+                    if dry_run:
+                        logging.warning(
+                            f"would replace in-flight job {job_name} of the "
+                            "retired role with the delete script"
+                        )
+                    else:
+                        controller.delete_job(job_name)
+                        logging.warning(
+                            f"deleted in-flight job {job_name} of the retired "
+                            "role, enqueueing the delete script as the "
+                            "replacement"
+                        )
+                    # fall through: the enqueue below replaces the job
                 else:
                     logging.info(f"Job {job_name} appears to be still running")
-                return
+                    return
             case JobStatus.ERROR:
                 # remove the failed job so the enqueue below can retry,
                 # and surface the error for this reconcile

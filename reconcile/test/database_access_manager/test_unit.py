@@ -2653,3 +2653,112 @@ def test_process_settled_job_on_different_endpoint_is_replaced(
     # no credential is published: the settled job's password belongs
     # to the old endpoint, and the replacement has not finished yet
     vault_mock.write.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# PR feedback round 6 -- replace the in-flight provision job of a
+# retired role instead of waiting for it
+# ---------------------------------------------------------------------------
+
+
+def test_process_delete_entry_replaces_in_flight_provision_job(
+    db_access_role: DatabaseAccessV1,
+    dbam_state: MagicMock,
+    dbam_controller: MagicMock,
+    db_access_namespace: NamespaceV1,
+    secret_reader: MagicMock,
+    vault_mock: MagicMock,
+    oc: MagicMock,
+    oc_map: MagicMock,
+) -> None:
+    """A delete entry whose OLD provision job is still in flight must
+    not wait for it: the retired role no longer claims its schemas in
+    the preflight, so another role's job may have completed a schema
+    handoff in the meantime -- the in-flight provision job's
+    ALTER SCHEMA ... OWNER TO would revert that handoff. The job is
+    deleted instead (killing the psql job rolls back its open
+    transaction) and the delete script is enqueued as the replacement."""
+    deleted = db_access_role.model_copy(deep=True)
+    deleted.delete = True
+    # the in-flight job runs the provision script of the not-yet-retired
+    # configuration: its digest differs from the delete configuration
+    oc.get.side_effect = lambda ns, kind, name, allow_not_found=True: (
+        ADMIN_SECRET
+        if name == ADMIN_SECRET_NAME
+        else _job_secret_with_script(_desired_script(db_access_role))
+    )
+    dbam_controller.get_job_status.side_effect = _status_side_effect(
+        JobStatus.IN_PROGRESS
+    )
+    run_process(deleted, dbam_state, secret_reader, vault_mock, db_access_namespace)
+
+    # the in-flight provision job of the retired role is deleted ...
+    dbam_controller.delete_job.assert_called_once()
+    # ... and the delete script is enqueued as its replacement
+    dbam_controller.enqueue_job.assert_called_once()
+    assert enqueued_job(dbam_controller).script == _build_script(
+        deleted, None, _resolve_username(deleted, STATE_KEY), "admin"
+    )
+    # nothing is published for a delete entry
+    vault_mock.write.assert_not_called()
+
+
+def test_process_delete_entry_waits_for_matching_delete_job(
+    db_access_role: DatabaseAccessV1,
+    dbam_state: MagicMock,
+    dbam_controller: MagicMock,
+    db_access_namespace: NamespaceV1,
+    secret_reader: MagicMock,
+    vault_mock: MagicMock,
+    oc: MagicMock,
+    oc_map: MagicMock,
+) -> None:
+    """A delete entry whose in-flight job already runs the delete
+    script of the current configuration keeps waiting: the job is
+    doing the right work."""
+    deleted = db_access_role.model_copy(deep=True)
+    deleted.delete = True
+    delete_script = _build_script(
+        deleted, None, _resolve_username(deleted, STATE_KEY), "admin"
+    )
+    oc.get.side_effect = lambda ns, kind, name, allow_not_found=True: (
+        ADMIN_SECRET
+        if name == ADMIN_SECRET_NAME
+        else _job_secret_with_script(delete_script)
+    )
+    dbam_controller.get_job_status.side_effect = _status_side_effect(
+        JobStatus.IN_PROGRESS
+    )
+    run_process(deleted, dbam_state, secret_reader, vault_mock, db_access_namespace)
+
+    dbam_controller.delete_job.assert_not_called()
+    dbam_controller.enqueue_job.assert_not_called()
+
+
+def test_process_provision_entry_waits_for_in_flight_job(
+    db_access_role: DatabaseAccessV1,
+    dbam_state: MagicMock,
+    dbam_controller: MagicMock,
+    db_access_namespace: NamespaceV1,
+    secret_reader: MagicMock,
+    vault_mock: MagicMock,
+    oc: MagicMock,
+    oc_map: MagicMock,
+) -> None:
+    """A provisioning entry waits for its in-flight job
+    unconditionally, even when the job already runs the current
+    configuration's script."""
+    oc.get.side_effect = lambda ns, kind, name, allow_not_found=True: (
+        ADMIN_SECRET
+        if name == ADMIN_SECRET_NAME
+        else _job_secret_with_script(_desired_script(db_access_role))
+    )
+    dbam_controller.get_job_status.side_effect = _status_side_effect(
+        JobStatus.IN_PROGRESS
+    )
+    run_process(
+        db_access_role, dbam_state, secret_reader, vault_mock, db_access_namespace
+    )
+
+    dbam_controller.delete_job.assert_not_called()
+    dbam_controller.enqueue_job.assert_not_called()

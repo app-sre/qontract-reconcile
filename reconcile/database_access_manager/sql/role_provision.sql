@@ -996,6 +996,14 @@ DECLARE
     store_raw text;
     raw_value text;
     path_empty boolean := false;
+    -- whether the captured-token loop below dropped EVERY token of a
+    -- nonempty captured path as unusable (the acting identity could
+    -- not use it): the all-unusable rule treats such a capture like
+    -- an explicitly empty one
+    all_unusable boolean := false;
+    -- how many tokens that loop dropped as unusable (an unresolved
+    -- $user, or a token failing the per-token USAGE check)
+    unusable_drops int := 0;
     cands text[];
     cand text;
     tokens text[];
@@ -1295,6 +1303,7 @@ BEGIN
                 -- schema. Omit the token; the configured order
                 -- decides.
                 IF COALESCE(user_resolved, 'f') NOT IN ('t', 'true') THEN
+                    unusable_drops := unusable_drops + 1;
                     CONTINUE;
                 END IF;
                 t := COALESCE(observed_user, user_name);
@@ -1304,10 +1313,54 @@ BEGIN
                                WHERE n.nspname = t) THEN
                 CONTINUE;
             END IF;
+            -- every remaining token must also be USABLE by the
+            -- ACTING identity (the observed one -- the identity
+            -- PostgreSQL resolved the path with during the capture):
+            -- a LITERAL token the identity holds no USAGE on was
+            -- skipped by the pre-migration unqualified resolution
+            -- exactly like an unresolved $user, and the same flip
+            -- awaits it -- provisioning grants the owner role USAGE
+            -- on every access-list schema (5h; the ownership
+            -- transfers of 5a hand it the managed ones), and the
+            -- post-migration sessions act as the owner role, so a
+            -- stored unusable-first prefix would flip the resolution
+            -- the moment the role is added. The settlement runs as
+            -- the executor, but this catalog probe evaluates the
+            -- OBSERVED identity's privileges and reflects the
+            -- capture-time state: the transaction's only USAGE
+            -- grants target the owner role (5a-bis, 5h) and, through
+            -- section 3's INHERIT membership, the login -- a
+            -- third-party observed identity (a DBA startup role
+            -- default) receives nothing. A token whose schema does
+            -- not exist is not judged here (has_schema_privilege
+            -- errors on a nonexistent schema, and such a token
+            -- resolves for no role before or after the migration);
+            -- the exists-filter above already governs the
+            -- identity-named ones.
+            IF EXISTS (SELECT 1 FROM pg_catalog.pg_namespace n
+                       WHERE n.nspname = t)
+               AND NOT pg_catalog.has_schema_privilege(
+                       COALESCE(observed_user, user_name), t, 'USAGE') THEN
+                unusable_drops := unusable_drops + 1;
+                CONTINUE;
+            END IF;
             IF t <> '' AND NOT legacy @> ARRAY[t] THEN
                 legacy := array_append(legacy, t);
             END IF;
         END LOOP;
+        -- the all-unusable rule: a captured path with at least one
+        -- token where EVERY token was dropped as unusable (e.g. a
+        -- "$user"-only path whose schema the observed identity held
+        -- no USAGE on) was not EXPLICITLY emptied by the tenant --
+        -- but its pre-migration unqualified resolution reached
+        -- nothing beyond pg_catalog. Dropping every token and still
+        -- appending the configured in-scope schemas would WIDEN that
+        -- resolution; treat the capture like the explicitly empty
+        -- one instead (empty applied path, canonical empty store).
+        IF cardinality(tokens) > 0
+           AND unusable_drops = cardinality(tokens) THEN
+            all_unusable := true;
+        END IF;
     END IF;
 
     -- the prefix: the legacy names minus the schemas that just left
@@ -1325,12 +1378,13 @@ BEGIN
     -- rebuilt from the ordered access list every run: an intentional
     -- order change applies, and an unchanged configuration
     -- reproduces the path deterministically. EXCEPT when the role's
-    -- resolution is EXPLICITLY EMPTY (the empty-state rule above):
-    -- the applied path stays EMPTY -- no configured schemas and no
-    -- public fallback are appended, and unqualified access keeps
-    -- failing exactly as before the migration, for every login of
-    -- the role.
-    IF NOT path_empty THEN
+    -- resolution is EXPLICITLY EMPTY (the empty-state rule above)
+    -- and when every captured token was dropped as UNUSABLE (the
+    -- all-unusable rule above): the applied path stays EMPTY -- no
+    -- configured schemas and no public fallback are appended, and
+    -- unqualified access keeps failing exactly as before the
+    -- migration, for every login of the role.
+    IF NOT path_empty AND NOT all_unusable THEN
         sp_elems := prefix;
         FOREACH s IN ARRAY in_scope LOOP
             IF NOT sp_elems @> ARRAY[s] THEN
@@ -1342,8 +1396,9 @@ BEGIN
     END IF;
 
     -- an empty element list writes the canonical empty value (''
-    -- as a SQL string literal), which only the explicitly-empty
-    -- case can produce -- every append path contains public
+    -- as a SQL string literal), which only the explicitly-empty and
+    -- the all-unusable cases can produce -- every append path of a
+    -- capture with at least one usable token contains public
     SELECT COALESCE(string_agg(quote_ident(e), ','), quote_literal(''))
     INTO sp FROM unnest(sp_elems) AS e;
     -- the effective path: written to the login, whose connections
@@ -1365,10 +1420,11 @@ BEGIN
     -- of another login in the same role skip its capture entirely
     -- (regression: the old login silently resolved to the public
     -- twin after its migration). THREE outcomes: an explicitly empty
-    -- resolution is PRESERVED as the canonical empty store (the
-    -- empty-state rule above); a NON-empty prefix is stored as
-    -- names; an EXHAUSTED prefix (every legacy entry left the
-    -- configuration) RESETS the role's store setting entirely -- a
+    -- resolution and an ALL-UNUSABLE capture are PRESERVED as the
+    -- canonical empty store (the empty-state and all-unusable rules
+    -- above); a NON-empty prefix is stored as names; an EXHAUSTED
+    -- prefix (every legacy entry left the configuration) RESETS the
+    -- role's store setting entirely -- a
     -- present-but-empty store would read as an explicitly empty
     -- resolution on the next run and suppress every configured
     -- schema (regression: removing the last prefix schema made the
@@ -1379,7 +1435,7 @@ BEGIN
     -- capture run whose entire prefix was revoked never initializes
     -- a store at all (resetting a nonexistent setting is a no-op).
     IF store_raw IS NOT NULL OR captured THEN
-        IF path_empty THEN
+        IF path_empty OR all_unusable THEN
             store_sp := quote_literal('');
         ELSIF cardinality(prefix) = 0 THEN
             store_sp := NULL;
