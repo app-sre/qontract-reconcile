@@ -34,7 +34,8 @@ class VaultTarget:
 @dataclass(frozen=True)
 class VaultSecretState:
     data: dict[str, Any]
-    version: int
+    engine_version: int
+    revision: int
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,7 @@ class HcpTerraformVariableSetTarget:
 class HcpTerraformVariableSetChange:
     method: str
     path: str
+    variable_id: str
 
 
 @dataclass(frozen=True)
@@ -255,8 +257,23 @@ class SlackWebhookSyncCommand:
 
     @staticmethod
     def _parse_dump(dump_file: Path) -> dict[str, str]:
+        def reject_duplicate_channels(
+            pairs: list[tuple[str, Any]],
+        ) -> dict[str, Any]:
+            result: dict[str, Any] = {}
+            for channel, url in pairs:
+                if channel in result:
+                    raise SlackWebhookSyncError(
+                        f"duplicate channel in dump file: {channel}"
+                    )
+                result[channel] = url
+            return result
+
         try:
-            payload = json.loads(dump_file.read_text(encoding="utf-8"))
+            payload = json.loads(
+                dump_file.read_text(encoding="utf-8"),
+                object_pairs_hook=reject_duplicate_channels,
+            )
         except (OSError, json.JSONDecodeError) as e:
             raise SlackWebhookSyncError(f"could not read dump file: {dump_file}") from e
 
@@ -271,15 +288,40 @@ class SlackWebhookSyncCommand:
         return cast("dict[str, str]", payload)
 
     def _sync_vault_secret(self, path: str, change: VaultChange) -> None:
-        if change.state.version == 1:
-            data = {**change.state.data, **change.changed}
-            command = "put"
+        if change.state.engine_version == 1:
+            current = self._read_vault_secret(path)
+            if current.engine_version != 1:
+                raise SlackWebhookSyncError(
+                    f"vault secret changed KV engine during sync: {path}"
+                )
+            unchanged_before = {
+                field: value
+                for field, value in change.state.data.items()
+                if field not in change.changed
+            }
+            unchanged_current = {
+                field: value
+                for field, value in current.data.items()
+                if field not in change.changed
+            }
+            if unchanged_before != unchanged_current:
+                raise SlackWebhookSyncError(f"vault secret changed during sync: {path}")
+            data = {**current.data, **change.changed}
+            args = ["vault", "kv", "put", path, "-"]
         else:
             data = change.changed
-            command = "patch"
+            args = [
+                "vault",
+                "kv",
+                "patch",
+                "-cas",
+                str(change.state.revision),
+                path,
+                "-",
+            ]
 
         self._command_runner(
-            ["vault", "kv", command, path, "-"],
+            args,
             json.dumps(data),
             self._vault_environment(),
         )
@@ -318,8 +360,17 @@ class SlackWebhookSyncCommand:
         if isinstance(secret_data := data.get("data"), dict) and isinstance(
             data.get("metadata"), dict
         ):
-            return VaultSecretState(data=secret_data, version=2)
-        return VaultSecretState(data=data, version=1)
+            revision = data["metadata"].get("version")
+            if not isinstance(revision, int):
+                raise SlackWebhookSyncError(
+                    f"vault secret has invalid metadata: {path}"
+                )
+            return VaultSecretState(
+                data=secret_data,
+                engine_version=2,
+                revision=revision,
+            )
+        return VaultSecretState(data=data, engine_version=1, revision=0)
 
     def _sync_hcp_terraform_target(self, update: HcpTerraformVariableSetUpdate) -> None:
         body = self._hcp_terraform_body(update.target, update.url, update.change)
@@ -350,11 +401,13 @@ class SlackWebhookSyncCommand:
             return HcpTerraformVariableSetChange(
                 method="POST",
                 path=f"/varsets/{varset_id}/relationships/vars",
+                variable_id="",
             )
 
         return HcpTerraformVariableSetChange(
             method="PATCH",
-            path=f"/vars/{variable['id']}",
+            path=f"/varsets/{varset_id}/relationships/vars/{variable['id']}",
+            variable_id=variable["id"],
         )
 
     @staticmethod
@@ -379,7 +432,7 @@ class SlackWebhookSyncCommand:
 
         return json.dumps({
             "data": {
-                "id": change.path.removeprefix("/vars/"),
+                "id": change.variable_id,
                 "type": "vars",
                 "attributes": {"value": url},
             },

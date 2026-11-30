@@ -105,12 +105,15 @@ class FakeRunner:
         hcl: bool = False,
         vault_secret: dict[str, str] | None = None,
         vault_version: int = 1,
+        vault_secret_after_read: dict[str, str] | None = None,
     ) -> None:
         self.calls: list[tuple[list[str], str | None, Mapping[str, str] | None]] = []
         self.existing_variable = existing_variable
         self.hcl = hcl
         self.vault_secret = vault_secret if vault_secret is not None else {}
         self.vault_version = vault_version
+        self.vault_secret_after_read = vault_secret_after_read
+        self.vault_read_count = 0
         self.vault_patches: list[
             tuple[str, dict[str, str], Mapping[str, str] | None]
         ] = []
@@ -125,6 +128,12 @@ class FakeRunner:
         self.calls.append((list(args), input_text, env))
         if args[0] == "vault":
             if args[1] == "kv" and args[2] == "get":
+                self.vault_read_count += 1
+                if (
+                    self.vault_read_count > 1
+                    and self.vault_secret_after_read is not None
+                ):
+                    return json.dumps({"data": self.vault_secret_after_read})
                 if self.vault_version == 1:
                     return json.dumps({"data": self.vault_secret})
                 return json.dumps({
@@ -135,7 +144,7 @@ class FakeRunner:
                 })
             if args[1] == "kv" and args[2] == "patch":
                 patch_data = json.loads(input_text or "{}")
-                self.vault_patches.append((args[3], patch_data, env))
+                self.vault_patches.append((args[5], patch_data, env))
                 self.vault_secret.update(patch_data)
                 return ""
             if args[1] == "kv" and args[2] == "put":
@@ -200,7 +209,7 @@ def test_sync_dry_run_shows_planned_writes_without_mutating(
         "[dry-run] would update sd-app-sre-alert: "
         "hcp-terraform-variable-set "
         "meta-app-sre/app-sre-notification-url/notification_url "
-        "(PATCH /vars/var-test)" in output
+        "(PATCH /varsets/varset-test/relationships/vars/var-test)" in output
     )
     assert "https://hooks.example/test" not in output
     assert "unchanged vault-secret" not in output
@@ -250,6 +259,7 @@ def test_sync_updates_vault_and_hcp_variable(tmp_path: Any) -> None:
         call for call in runner.calls if call[0][0] == "tfctl" and "-i" in call[0]
     )
     assert "https://hooks.example/test" not in hcp_call[0]
+    assert hcp_call[0][2] == "/varsets/varset-test/relationships/vars/var-test"
     assert json.loads(hcp_call[1] or "") == {
         "data": {
             "id": "var-test",
@@ -398,6 +408,59 @@ def test_sync_patches_v2_vault_secret(tmp_path: Any) -> None:
         )
     ]
     assert runner.vault_puts == []
+    patch_call = next(
+        call for call in runner.calls if call[0][0] == "vault" and call[0][2] == "patch"
+    )
+    assert patch_call[0][3:5] == ["-cas", "1"]
+
+
+def test_rejects_v1_vault_secret_changed_between_plan_and_write(
+    tmp_path: Any,
+) -> None:
+    dump_file = write_dump(tmp_path, webhook_dump())
+    runner = FakeRunner(
+        vault_secret={
+            "unrelated": "old",
+            "sd-app-sre-alert": "https://hooks.example/old",
+            "sd-app-sre-alert-stg": "https://hooks.example/test-stg",
+        },
+        vault_secret_after_read={
+            "unrelated": "new",
+            "sd-app-sre-alert": "https://hooks.example/old",
+            "sd-app-sre-alert-stg": "https://hooks.example/test-stg",
+        },
+    )
+    command = SlackWebhookSyncCommand(
+        workspace="redhat-internal",
+        query_func=query,
+        vault_address="https://vault.example.com",
+        command_runner=runner,
+    )
+
+    with pytest.raises(SlackWebhookSyncError, match="vault secret changed during sync"):
+        command.execute(dump_file, dry_run=False)
+
+    assert runner.vault_puts == []
+
+
+def test_rejects_duplicate_dump_channel(tmp_path: Any) -> None:
+    dump_file = tmp_path / "slack-webhooks.json"
+    dump_file.write_text(
+        (
+            '{"sd-app-sre-alert": "https://hooks.example/test", '
+            '"sd-app-sre-alert": "https://hooks.example/other"}'
+        ),
+        encoding="utf-8",
+    )
+    command = SlackWebhookSyncCommand(
+        workspace="redhat-internal",
+        query_func=query,
+        vault_address="https://vault.example.com",
+        command_runner=no_op_runner,
+    )
+
+    with pytest.raises(SlackWebhookSyncError, match="duplicate channel in dump file"):
+        command.execute(dump_file, dry_run=True)
 
 
 def test_sync_creates_missing_hcp_variable(tmp_path: Any) -> None:
