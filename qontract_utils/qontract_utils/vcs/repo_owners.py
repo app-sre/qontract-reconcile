@@ -121,5 +121,8 @@ class PathOwnersResolver:
         if not candidates:
             return RepoOwners()
 
-        elected = max(candidates, key=len)
+        elected = max(
+            candidates,
+            key=lambda directory: len(PurePosixPath(directory).parts),
+        )
         return self._owners_map.owners[elected]

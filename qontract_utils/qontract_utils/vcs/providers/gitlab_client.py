@@ -35,6 +35,8 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger(__name__)
 
+_HTTP_NOT_FOUND = 404
+
 # Prometheus metrics
 gitlab_request = Counter(
     # Following naming convention (qontract_reconcile_external_api_<component>_requests_total) to
@@ -180,9 +182,13 @@ class GitLabRepoApi:
         try:
             file = self._project.files.get(file_path=path, ref=ref)
             return file.decode().decode("utf-8")
-        except Exception:  # ruff: ignore[blind-except]
-            # File not found or other error - python-gitlab can raise various exceptions
-            return None
+        except gitlab.GitlabGetError as error:
+            # Only a genuine 404 means the file is absent. A 500 must not be
+            # cached as a missing OWNERS file, which would silently widen the
+            # approver set for every path under that directory.
+            if error.response_code == _HTTP_NOT_FOUND:
+                return None
+            raise
 
     @invoke_with_hooks(
         lambda self: GitLabApiCallContext(
@@ -353,6 +359,8 @@ class GitLabRepoApi:
     def current_username(self) -> str:
         """Return the username of the authenticated API user."""
         if self._current_username is None:
+            # python-gitlab leaves `user` as None until auth() populates it.
+            self._gitlab.auth()
             user = self._gitlab.user
             if user is None:
                 raise RuntimeError("GitLab current user is unavailable")
@@ -365,14 +373,15 @@ class GitLabRepoApi:
         retry_config=NO_RETRY_CONFIG,
     )
     def add_label(self, iid: int, label: str) -> None:
-        """Add a label to a merge request, refreshing it first."""
-        merge_request = self._merge_request(iid)
-        labels = list(merge_request.labels)
-        if label in labels:
-            return
-
-        merge_request.labels = [*labels, label]
-        merge_request.save()
+        """Add a label without replacing the merge request's label list."""
+        # python-gitlab 6.5.0 does not expose `add_labels` in its typed update
+        # attributes, so the raw endpoint is used. Sending the incremental
+        # parameter avoids dropping a label added by another actor between the
+        # read and the write.
+        self._gitlab.http_put(
+            f"/projects/{self._project.id}/merge_requests/{iid}",
+            post_data={"add_labels": label},
+        )
 
     @invoke_with_hooks(
         lambda self: GitLabApiCallContext(
@@ -381,15 +390,11 @@ class GitLabRepoApi:
         retry_config=NO_RETRY_CONFIG,
     )
     def remove_label(self, iid: int, label: str) -> None:
-        """Remove a label from a merge request, refreshing it first."""
-        merge_request = self._merge_request(iid)
-        labels = list(merge_request.labels)
-        if label not in labels:
-            return
-
-        labels.remove(label)
-        merge_request.labels = labels
-        merge_request.save()
+        """Remove a label without replacing the merge request's label list."""
+        self._gitlab.http_put(
+            f"/projects/{self._project.id}/merge_requests/{iid}",
+            post_data={"remove_labels": label},
+        )
 
     @invoke_with_hooks(
         lambda self: GitLabApiCallContext(method="create_note", repo_url=self.repo_url),
@@ -503,3 +508,7 @@ class GitLabRepoApi:
             raise
 
         return mr.web_url
+
+    def close(self) -> None:
+        """Close the underlying HTTP session and release connections."""
+        self._gitlab.session.close()

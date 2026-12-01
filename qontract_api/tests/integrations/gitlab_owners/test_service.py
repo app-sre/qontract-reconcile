@@ -225,6 +225,36 @@ def test_approved_merge_request_adds_label() -> None:
     assert client.mutations == [("add_label", 1, APPROVED_LABEL)]
 
 
+def test_approved_merge_request_deletes_stale_report() -> None:
+    """An approved MR still loses a report older than its latest commit."""
+    client = FakeVcsClient(
+        merge_requests=[_mr()],
+        notes={
+            1: [
+                _note(
+                    note_id=200,
+                    body=f"{REPORT} stale",
+                    username=BOT,
+                    created_at=OLD,
+                ),
+                _note(
+                    note_id=201,
+                    body="/lgtm",
+                    username="alice",
+                    created_at=NOW + timedelta(minutes=1),
+                ),
+            ]
+        },
+    )
+
+    result = _service(client).reconcile([_instance()], dry_run=False)
+
+    assert isinstance(result.actions[0], GitlabOwnersActionDeleteComment)
+    assert result.actions[0].note_id == 200
+    assert isinstance(result.actions[1], GitlabOwnersActionAddLabel)
+    assert ("delete_note", 1, 200) in client.mutations
+
+
 def test_unapproved_merge_request_removes_label_and_comments() -> None:
     """An unapproved MR loses its label and gets the report comment."""
     client = FakeVcsClient(merge_requests=[_mr(labels=[APPROVED_LABEL])])
@@ -357,6 +387,32 @@ def test_dry_run_reports_actions_without_applying() -> None:
     assert result.actions
     assert result.applied_actions == []
     assert client.mutations == []
+
+
+def test_instance_setup_error_retains_previous_actions() -> None:
+    """A later instance failing setup must not discard earlier work."""
+    healthy = FakeVcsClient(merge_requests=[_mr()], notes={1: [_note(created_at=NOW)]})
+    secret_manager = MagicMock()
+    secret_manager.read.side_effect = ["token", RuntimeError("secret boom")]
+    service = GitlabOwnersService(
+        secret_manager=secret_manager,
+        cache=MagicMock(),
+        settings=Settings(),
+        vcs_client_factory=lambda **_: healthy,
+        gitlab_client_factory=lambda **_: FakeGitlabClient(),
+    )
+    instances = [
+        _instance(),
+        _instance().model_copy(update={"name": "gitlab-2"}),
+    ]
+
+    result = service.reconcile(instances, dry_run=False)
+
+    assert result.status == TaskStatus.FAILED
+    assert len(result.errors) == 1
+    assert "secret boom" in result.errors[0]
+    assert isinstance(result.actions[0], GitlabOwnersActionAddLabel)
+    assert result.applied_count == 1
 
 
 def test_repo_error_is_isolated() -> None:

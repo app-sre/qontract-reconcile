@@ -137,6 +137,24 @@ def test_compile_desired_state_filters_and_maps_flags() -> None:
     )
 
 
+def test_compile_desired_state_matches_url_boundaries_and_deduplicates() -> None:
+    integration = make_integration()
+    instance = make_instance()
+    duplicate = "https://gitlab.example.com/group/project"
+
+    desired = integration.compile_desired_state(
+        instance,
+        [
+            make_component("https://gitlab.example.com.other.test/group/project"),
+            make_component(duplicate),
+            make_component(duplicate),
+        ],
+    )
+
+    assert desired.repos is not None
+    assert [repo.url for repo in desired.repos] == [duplicate]
+
+
 def test_compile_desired_state_skips_components_without_owners_settings() -> None:
     integration = make_integration()
     component = AppCodeComponentsV1(

@@ -448,6 +448,34 @@ def test_get_owners_map_double_check_after_lock(
     mock_cache.set_obj.assert_not_called()
 
 
+def test_context_manager_closes_api_client(
+    github_client: VCSWorkspaceClient,
+    mock_provider_factory: MagicMock,
+) -> None:
+    """Test the workspace client supports cleanup through a context manager."""
+    api_client = mock_provider_factory.create_api_client.return_value[0]
+
+    with github_client as client:
+        assert client is github_client
+
+    api_client.close.assert_called_once()
+
+
+def test_get_owners_map_does_not_cache_build_failure(
+    github_client: VCSWorkspaceClient,
+    mock_cache: MagicMock,
+) -> None:
+    """Test a failed map build leaves the cache untouched."""
+    github_client._fetch_owners_map = MagicMock(  # type: ignore[method-assign]
+        side_effect=RuntimeError("read failed")
+    )
+
+    with pytest.raises(RuntimeError, match="read failed"):
+        github_client.get_owners_map("abc123")
+
+    mock_cache.set_obj.assert_not_called()
+
+
 def test_list_open_merge_requests_delegates_to_api_client(
     github_client: VCSWorkspaceClient,
     mock_provider_factory: MagicMock,

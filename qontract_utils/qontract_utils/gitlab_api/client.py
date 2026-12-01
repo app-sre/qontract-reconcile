@@ -29,6 +29,8 @@ from qontract_utils.user_agent import DEFAULT_USER_AGENT
 
 logger = structlog.get_logger(__name__)
 
+_HTTP_NOT_FOUND = 404
+
 # Internal GitLab bot users created for group access tokens follow the naming
 # convention `group_{group_id}_bot_{random_string}`, group_id always being numeric:
 # https://docs.gitlab.com/administration/internal_users/
@@ -160,8 +162,10 @@ class GitlabApi:
         """Return whether a group path exists without listing its projects."""
         try:
             self._gitlab.groups.get(group_name)
-        except gitlab.GitlabGetError:
-            return False
+        except gitlab.GitlabGetError as error:
+            if error.response_code == _HTTP_NOT_FOUND:
+                return False
+            raise
         return True
 
     @invoke_with_hooks(
