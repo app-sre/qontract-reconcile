@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from tools.cli_commands import slack_webhooks
 from tools.cli_commands.slack_webhooks import (
     SlackWebhookSyncCommand,
     SlackWebhookSyncError,
@@ -628,3 +629,20 @@ def test_rejects_invalid_dump_webhook_url(tmp_path: Any, url: str) -> None:
 
     with pytest.raises(SlackWebhookSyncError, match="invalid webhook URL for channel"):
         command.execute(dump_file, dry_run=True)
+
+
+def test_run_command_wraps_launch_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_to_start(*_args: Any, **_kwargs: Any) -> None:
+        raise FileNotFoundError("No such file or directory: 'vault'")
+
+    monkeypatch.setattr(slack_webhooks.subprocess, "run", fail_to_start)
+    command = SlackWebhookSyncCommand(
+        workspace="redhat-internal",
+        query_func=query,
+        vault_address="https://vault.example.com",
+    )
+
+    with pytest.raises(SlackWebhookSyncError, match="vault failed to start"):
+        command._run_command(["vault", "kv", "get", "secret"])

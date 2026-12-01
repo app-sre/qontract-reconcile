@@ -489,14 +489,17 @@ class SlackWebhookSyncCommand:
         input_text: str | None = None,
         env: Mapping[str, str] | None = None,
     ) -> str:
-        result = subprocess.run(
-            args,
-            input=input_text,
-            text=True,
-            capture_output=True,
-            check=False,
-            env=self._compute_environment(env),
-        )
+        try:
+            result = subprocess.run(
+                args,
+                input=input_text,
+                text=True,
+                capture_output=True,
+                check=False,
+                env=self._compute_environment(env),
+            )
+        except OSError as e:
+            raise SlackWebhookSyncError(f"{args[0]} failed to start: {e}") from e
         if result.returncode:
             stderr = result.stderr.strip()
             detail = f": {stderr}" if stderr else ""
