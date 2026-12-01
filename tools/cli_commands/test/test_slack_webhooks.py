@@ -197,7 +197,7 @@ def test_sync_dry_run_shows_planned_writes_without_mutating(
         "sd-app-sre-alert, sd-app-sre-alert-stg" in output
     )
     assert (
-        "[dry-run] would update sd-app-sre-alert: "
+        "[dry-run] would update (existing value not comparable) sd-app-sre-alert: "
         "hcp-terraform-variable-set "
         "meta-app-sre/app-sre-notification-url/notification_url "
         "(PATCH /varsets/varset-test/relationships/vars/var-test)" in output

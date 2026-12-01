@@ -125,7 +125,11 @@ class SlackWebhookSyncCommand:
         for update in hcp_updates:
             hcp_change = self._hcp_terraform_change(update.target)
             if dry_run:
-                action = "create" if hcp_change.method == "POST" else "update"
+                action = (
+                    "create"
+                    if hcp_change.method == "POST"
+                    else "update (existing value not comparable)"
+                )
                 print(
                     f"[dry-run] would {action} {update.channel}: {update.target} "
                     f"({hcp_change.method} {hcp_change.path})"
