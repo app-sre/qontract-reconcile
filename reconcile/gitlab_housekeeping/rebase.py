@@ -14,6 +14,7 @@ from reconcile.gitlab_housekeeping.helpers import (
     rebased_merge_requests,
 )
 from reconcile.gitlab_housekeeping.queue import get_merge_requests
+from reconcile.utils.gitlab_api import usable_sha_status
 from reconcile.utils.mr.labels import OMM_PENDING
 from reconcile.utils.unleash import get_feature_variant
 
@@ -162,7 +163,14 @@ def _rebase_merge_requests_active_cap(
         pipelines = [p for p in pipelines if p.status != PipelineStatus.SKIPPED]
         fresh_mr = gl.get_merge_request(mr.iid)
         if is_rebased(fresh_mr, gl):
-            if pipelines and pipelines[0].status in {
+            # Worst status at the newest row's sha: a green pipeline from
+            # another CI source at the same sha must not keep a failed MR
+            # counted as an active slot (APPSRE-15816 sibling site). The
+            # ``or`` fallback keeps push-shell rows at pipelines[0] - not
+            # pre-filtered here - accounted as before.
+            if pipelines and (
+                usable_sha_status(pipelines, pipelines[0].sha) or pipelines[0].status
+            ) in {
                 PipelineStatus.RUNNING,
                 PipelineStatus.PENDING,
                 PipelineStatus.SUCCESS,

@@ -657,7 +657,9 @@ def test_rebase_active_pipelines_reduce_budget(
     mocker: MockerFixture, gitlab_api: Mock, state: Mock
 ) -> None:
     """1 MR rebased with running pipeline, limit=2: only 1 additional rebase."""
-    running_pipeline = create_autospec(ProjectMergeRequestPipeline, status="running")
+    running_pipeline = create_autospec(
+        ProjectMergeRequestPipeline, status="running", sha="sha-running"
+    )
     merge_requests = [_make_rebase_mr(1), _make_rebase_mr(2), _make_rebase_mr(3)]
 
     _call_rebase(
@@ -679,8 +681,12 @@ def test_rebase_budget_exhausted(
     mocker: MockerFixture, gitlab_api: Mock, state: Mock
 ) -> None:
     """2 MRs with running pipelines, limit=2: 0 rebases."""
-    running_pipeline = create_autospec(ProjectMergeRequestPipeline, status="running")
-    pending_pipeline = create_autospec(ProjectMergeRequestPipeline, status="pending")
+    running_pipeline = create_autospec(
+        ProjectMergeRequestPipeline, status="running", sha="sha-running"
+    )
+    pending_pipeline = create_autospec(
+        ProjectMergeRequestPipeline, status="pending", sha="sha-pending"
+    )
     merge_requests = [_make_rebase_mr(1), _make_rebase_mr(2), _make_rebase_mr(3)]
 
     _call_rebase(
@@ -702,7 +708,9 @@ def test_rebase_all_already_rebased(
     mocker: MockerFixture, gitlab_api: Mock, state: Mock
 ) -> None:
     """All MRs pass is_rebased(): 0 rebases needed."""
-    success_pipeline = create_autospec(ProjectMergeRequestPipeline, status="success")
+    success_pipeline = create_autospec(
+        ProjectMergeRequestPipeline, status="success", sha="sha-success"
+    )
     merge_requests = [_make_rebase_mr(1), _make_rebase_mr(2)]
 
     _call_rebase(
@@ -749,8 +757,12 @@ def test_rebase_mixed_states(
     MR4: not rebased -> rebase candidate
     With limit=2, remaining_budget = 2 - 2 = 0, so no MRs get rebased.
     """
-    success_pipeline = create_autospec(ProjectMergeRequestPipeline, status="success")
-    running_pipeline = create_autospec(ProjectMergeRequestPipeline, status="running")
+    success_pipeline = create_autospec(
+        ProjectMergeRequestPipeline, status="success", sha="sha-success"
+    )
+    running_pipeline = create_autospec(
+        ProjectMergeRequestPipeline, status="running", sha="sha-running"
+    )
     merge_requests = [_make_rebase_mr(i) for i in range(1, 5)]
 
     _call_rebase(
@@ -845,8 +857,12 @@ def test_rebase_over_committed_clamps_to_zero(
     mocker: MockerFixture, gitlab_api: Mock, state: Mock
 ) -> None:
     """When already_active > limit, remaining_budget clamps to 0."""
-    running_pipeline = create_autospec(ProjectMergeRequestPipeline, status="running")
-    pending_pipeline = create_autospec(ProjectMergeRequestPipeline, status="pending")
+    running_pipeline = create_autospec(
+        ProjectMergeRequestPipeline, status="running", sha="sha-running"
+    )
+    pending_pipeline = create_autospec(
+        ProjectMergeRequestPipeline, status="pending", sha="sha-pending"
+    )
     merge_requests = [_make_rebase_mr(i) for i in range(1, 6)]
 
     _call_rebase(
@@ -904,6 +920,56 @@ def test_rebase_mr_without_pipelines_not_counted_active(
     assert merge_requests[2].rebase.call_count == 1
 
 
+def test_rebase_masked_failure_does_not_consume_slot(
+    mocker: MockerFixture, gitlab_api: Mock, state: Mock
+) -> None:
+    """A rebased MR whose newest sha has a green native pipeline masking a
+    failed external one does not count toward already_active: the slot is
+    free for MRs that still need a rebase (APPSRE-15816 sibling site)."""
+    masked = [
+        _pipeline(PipelineStatus.SUCCESS, "sha-1", source="merge_request_event"),
+        _pipeline(PipelineStatus.FAILED, "sha-1", source="external"),
+    ]
+    merge_requests = [_make_rebase_mr(1), _make_rebase_mr(2), _make_rebase_mr(3)]
+
+    _call_rebase(
+        mocker,
+        gitlab_api,
+        state,
+        merge_requests,
+        rebase_limit=2,
+        rebased_iids={1},
+        pipelines={1: masked},
+    )
+
+    assert merge_requests[0].rebase.call_count == 0
+    assert merge_requests[1].rebase.call_count == 1
+    assert merge_requests[2].rebase.call_count == 1
+
+
+def test_rebase_push_shell_still_counts_active(
+    mocker: MockerFixture, gitlab_api: Mock, state: Mock
+) -> None:
+    """A push-source shell at pipelines[0] keeps its pre-fix accounting: the
+    fallback uses the row's own status when the sha has no usable pipelines."""
+    push_shell = _pipeline(PipelineStatus.SUCCESS, "sha-1", source="push")
+    merge_requests = [_make_rebase_mr(1), _make_rebase_mr(2), _make_rebase_mr(3)]
+
+    _call_rebase(
+        mocker,
+        gitlab_api,
+        state,
+        merge_requests,
+        rebase_limit=2,
+        rebased_iids={1},
+        pipelines={1: [push_shell]},
+    )
+
+    assert merge_requests[0].rebase.call_count == 0
+    assert merge_requests[1].rebase.call_count == 1
+    assert merge_requests[2].rebase.call_count == 0
+
+
 def test_rebase_limit_independent_per_repo(mocker: MockerFixture, state: Mock) -> None:
     """rebase_limit applies independently per repo.
 
@@ -915,8 +981,12 @@ def test_rebase_limit_independent_per_repo(mocker: MockerFixture, state: Mock) -
     Repo B (project_id=20): 0 active pipelines + 4 need rebase -> 2 rebased
     Repo C (project_id=30): 2 active pipelines + 2 need rebase -> 0 rebased
     """
-    running_pipeline = create_autospec(ProjectMergeRequestPipeline, status="running")
-    pending_pipeline = create_autospec(ProjectMergeRequestPipeline, status="pending")
+    running_pipeline = create_autospec(
+        ProjectMergeRequestPipeline, status="running", sha="sha-running"
+    )
+    pending_pipeline = create_autospec(
+        ProjectMergeRequestPipeline, status="pending", sha="sha-pending"
+    )
 
     repo_a_merge_requests = [_make_rebase_mr(i, project_id=10) for i in range(1, 5)]
     repo_b_merge_requests = [_make_rebase_mr(i, project_id=20) for i in range(5, 9)]
@@ -970,7 +1040,9 @@ def test_rebase_stale_success_pipeline_does_not_block_rebase(
     """A non-rebased MR whose previous pipeline succeeded should be eligible
     for rebase.  A stale SUCCESS pipeline is worthless — it ran against
     outdated code and should not permanently block the MR or consume budget."""
-    success_pipeline = create_autospec(ProjectMergeRequestPipeline, status="success")
+    success_pipeline = create_autospec(
+        ProjectMergeRequestPipeline, status="success", sha="sha-success"
+    )
     merge_requests = [_make_rebase_mr(1), _make_rebase_mr(2)]
 
     _call_rebase(
