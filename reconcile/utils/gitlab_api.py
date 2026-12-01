@@ -30,6 +30,7 @@ from gitlab.const import (
     OWNER_ACCESS,
     REPORTER_ACCESS,
     AccessLevel,
+    PipelineStatus,
 )
 from gitlab.v4.objects import (
     CurrentUser,
@@ -126,6 +127,43 @@ class Comment:
     body: str
     created_at: str
     note: ProjectMergeRequestNote | None = None
+
+
+_WORST_PIPELINE_STATUS_SEVERITY = 2
+
+_PIPELINE_STATUS_SEVERITY: dict[PipelineStatus, int] = {
+    PipelineStatus.SUCCESS: 0,
+    PipelineStatus.RUNNING: 1,
+    PipelineStatus.PENDING: 1,
+}
+
+
+def pipeline_status_severity(status: Any) -> int:
+    """Ranking used to compare pipeline statuses: SUCCESS < RUNNING/PENDING < any other."""
+    return _PIPELINE_STATUS_SEVERITY.get(status, _WORST_PIPELINE_STATUS_SEVERITY)
+
+
+def usable_sha_status(pipelines: list[Any], sha: str) -> Any:
+    """Worst status among every usable (non-skipped, non-push) pipeline at this sha.
+
+    A native GitLab pipeline and an external one (Jenkins, Konflux, ...) can
+    both report for the same sha. Returning the first match in whatever order
+    the API happened to return is order-dependent and unsafe: a lighter
+    pipeline reporting SUCCESS first could mask a real failure reported by
+    another pipeline for the same commit. Require every matching pipeline to
+    agree (treat any non-SUCCESS as the result) before this sha counts as
+    usable.
+    """
+    statuses = [
+        getattr(p, "status", None)
+        for p in pipelines
+        if getattr(p, "sha", None) == sha
+        and getattr(p, "status", None) != PipelineStatus.SKIPPED
+        and getattr(p, "source", None) != "push"
+    ]
+    if not statuses:
+        return None
+    return max(statuses, key=pipeline_status_severity)
 
 
 class GitLabApi:

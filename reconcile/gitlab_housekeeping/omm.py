@@ -30,7 +30,7 @@ from reconcile.gitlab_housekeeping.labels import (
     is_eligible_for_optimistic_merge,
 )
 from reconcile.utils.datetime_util import from_utc_iso_format, utc_now
-from reconcile.utils.gitlab_api import MRState
+from reconcile.utils.gitlab_api import MRState, usable_sha_status
 from reconcile.utils.mr.labels import (
     AUTO_MERGE,
     MERGE_ERROR,
@@ -384,42 +384,6 @@ def _status_requires_wait(status: Any, *, require_success: bool) -> bool:
     return True
 
 
-_WORST_PIPELINE_STATUS_SEVERITY = 2
-
-_PIPELINE_STATUS_SEVERITY: dict[PipelineStatus, int] = {
-    PipelineStatus.SUCCESS: 0,
-    PipelineStatus.RUNNING: 1,
-    PipelineStatus.PENDING: 1,
-}
-
-
-def _pipeline_status_severity(status: Any) -> int:
-    return _PIPELINE_STATUS_SEVERITY.get(status, _WORST_PIPELINE_STATUS_SEVERITY)
-
-
-def _usable_sha_status(pipelines: list[Any], sha: str) -> Any:
-    """Worst status among every usable (non-skipped, non-push) pipeline at this sha.
-
-    A native GitLab pipeline and an external one (Jenkins, Konflux, ...) can
-    both report for the same sha. Returning the first match in whatever order
-    the API happened to return is order-dependent and unsafe: a lighter
-    pipeline reporting SUCCESS first could mask a real failure reported by
-    another pipeline for the same commit. Require every matching pipeline to
-    agree (treat any non-SUCCESS as the result) before this sha counts as
-    usable.
-    """
-    statuses = [
-        getattr(p, "status", None)
-        for p in pipelines
-        if getattr(p, "sha", None) == sha
-        and getattr(p, "status", None) != PipelineStatus.SKIPPED
-        and getattr(p, "source", None) != "push"
-    ]
-    if not statuses:
-        return None
-    return max(statuses, key=_pipeline_status_severity)
-
-
 def _prior_revision_requires_wait(
     gl: GitLabApi,
     mr: ProjectMergeRequest,
@@ -466,12 +430,11 @@ def _prior_revision_requires_wait(
         return True
     if len(best_shas) == 1:
         return _status_requires_wait(
-            _usable_sha_status(pipelines, next(iter(best_shas))),
+            usable_sha_status(pipelines, next(iter(best_shas))),
             require_success=require_success,
         )
     return any(
-        _usable_sha_status(pipelines, sha) != PipelineStatus.SUCCESS
-        for sha in best_shas
+        usable_sha_status(pipelines, sha) != PipelineStatus.SUCCESS for sha in best_shas
     )
 
 
@@ -505,7 +468,7 @@ def _bot_head_awaiting_pipeline(
     sha = getattr(mr, "sha", None)
     if not isinstance(sha, str):
         return True
-    head_status = _usable_sha_status(pipelines, sha)
+    head_status = usable_sha_status(pipelines, sha)
     if head_status is not None:
         return _status_requires_wait(head_status, require_success=require_success)
     emails = _bot_commit_emails(gl)
