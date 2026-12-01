@@ -1000,3 +1000,41 @@ def test_usable_sha_status_success_does_not_mask_running() -> None:
         _pipeline(PipelineStatus.RUNNING, "sha1", source="external"),
     ]
     assert usable_sha_status(pipelines, "sha1") == PipelineStatus.RUNNING
+
+
+def test_usable_sha_status_failed_outranks_canceled() -> None:
+    """FAILED and CANCELED share the worst severity tier and max() keeps the
+    first item of the maximal key: without an explicit tie-break, a canceled
+    pipeline listed before a failed one would mask the failure for consumers
+    that treat the two differently."""
+    pipelines = [
+        _pipeline(PipelineStatus.CANCELED, "sha1", source="merge_request_event"),
+        _pipeline(PipelineStatus.FAILED, "sha1", source="external"),
+    ]
+    assert usable_sha_status(pipelines, "sha1") == PipelineStatus.FAILED
+
+
+def test_usable_sha_status_failed_outranks_canceled_reversed_order() -> None:
+    pipelines = [
+        _pipeline(PipelineStatus.FAILED, "sha1", source="external"),
+        _pipeline(PipelineStatus.CANCELED, "sha1", source="merge_request_event"),
+    ]
+    assert usable_sha_status(pipelines, "sha1") == PipelineStatus.FAILED
+
+
+def test_usable_sha_status_failed_outranks_unrecognized_status() -> None:
+    """Unrecognized statuses (manual, scheduled, ...) also share the worst
+    severity tier and must not mask a failure either."""
+    pipelines = [
+        _pipeline("manual", "sha1", source="merge_request_event"),
+        _pipeline(PipelineStatus.FAILED, "sha1", source="external"),
+    ]
+    assert usable_sha_status(pipelines, "sha1") == PipelineStatus.FAILED
+
+
+def test_usable_sha_status_failed_outranks_unrecognized_status_reversed() -> None:
+    pipelines = [
+        _pipeline(PipelineStatus.FAILED, "sha1", source="external"),
+        _pipeline("manual", "sha1", source="merge_request_event"),
+    ]
+    assert usable_sha_status(pipelines, "sha1") == PipelineStatus.FAILED

@@ -153,6 +153,11 @@ def usable_sha_status(pipelines: list[Any], sha: str) -> Any:
     another pipeline for the same commit. Require every matching pipeline to
     agree (treat any non-SUCCESS as the result) before this sha counts as
     usable.
+
+    FAILED outranks every other status sharing the worst severity tier
+    (canceled, unrecognized): max() keeps the first item of the maximal key,
+    so without this rule a canceled or manual pipeline listed before a failed
+    one would mask the failure for consumers that treat those differently.
     """
     statuses = [
         getattr(p, "status", None)
@@ -163,6 +168,8 @@ def usable_sha_status(pipelines: list[Any], sha: str) -> Any:
     ]
     if not statuses:
         return None
+    if PipelineStatus.FAILED in statuses:
+        return PipelineStatus.FAILED
     return max(statuses, key=pipeline_status_severity)
 
 

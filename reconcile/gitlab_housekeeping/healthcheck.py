@@ -38,7 +38,7 @@ def check_pipeline_health(
     failure from another source on the same SHA (APPSRE-15816).
 
     Return False if the `consecutive_failure_limit` most recent SHAs each
-    had at least one pipeline end in a non-success terminal state (FAILED).
+    had at least one pipeline end in FAILED.
     """
     # pipelines arrive newest-first; dict preserves first-seen order, so
     # keys are ordered newest SHA first.

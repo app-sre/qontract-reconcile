@@ -81,6 +81,26 @@ if TYPE_CHECKING:
             "head",
             MRCheckStatus.FAILED,
         ),
+        # a canceled pipeline at the head sha must not mask a failed one:
+        # CANCELED and FAILED share the worst severity tier, so the
+        # worst-status aggregation needs the FAILED tie-break to stay
+        # deterministic here
+        (
+            [
+                {"status": "canceled", "sha": "head"},
+                {"status": "failed", "sha": "head"},
+            ],
+            "head",
+            MRCheckStatus.FAILED,
+        ),
+        (
+            [
+                {"status": "failed", "sha": "head"},
+                {"status": "canceled", "sha": "head"},
+            ],
+            "head",
+            MRCheckStatus.FAILED,
+        ),
     ],
 )
 def test_gitlab_mr_check_status(
