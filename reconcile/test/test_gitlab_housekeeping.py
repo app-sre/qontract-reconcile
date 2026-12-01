@@ -31,6 +31,7 @@ from gitlab.v4.objects import (
     ProjectMergeRequestPipeline,
     ProjectMergeRequestResourceLabelEvent,
 )
+from prometheus_client import REGISTRY
 from UnleashClient import UnleashClient
 
 import reconcile.gitlab_housekeeping.integration as gl_h
@@ -44,6 +45,9 @@ from reconcile.gitlab_housekeeping.helpers import (
     get_timed_out_pipelines,
     is_rebased,
     merge_batch_size_histogram,
+    optimistic_merge_rejected,
+    skip_ci_bot_pipelines_ignored,
+    skip_ci_filter_unavailable,
 )
 from reconcile.gitlab_housekeeping.labels import (
     ERROR_LABELS,
@@ -56,6 +60,7 @@ from reconcile.gitlab_housekeeping.omm import (
     _committed_during_label,
     _MemberResult,
     _usable_sha_status,
+    _without_skip_ci_bot_pipelines,
     apply_omm_pending,
     form_omm_group,
     process_omm_group,
@@ -3832,17 +3837,83 @@ def test_omm_group_canceled_pipeline_ejects_member(
     mocked_gl = _make_omm_gl(head_sha="abc123", merge_request=mr)
     mocked_gl.get_merge_request_pipelines.return_value = [_canceled_pipeline()]
 
+    before = _counter_value(
+        optimistic_merge_rejected, project_id="3", reason="pipeline_canceled"
+    )
     merges = process_omm_group(
         dry_run=False,
         gl=mocked_gl,
         lead=lead,
         app_sre_usernames=set(),
     )
+    after = _counter_value(
+        optimistic_merge_rejected, project_id="3", reason="pipeline_canceled"
+    )
 
     assert merges == 0
     mr.merge.assert_not_called()
     mocked_gl.remove_label.assert_called_once_with(mr, OMM_PENDING)
     clear_mock.assert_called_once()
+    # The dashboard queries pipeline_*; the enum must not leak into the label.
+    assert after - before == 1
+
+
+@pytest.mark.parametrize(
+    "merge_sha, squash_sha",
+    [("abc123", None), (None, "abc123")],
+    ids=["merge-commit", "squash-commit"],
+)
+def test_omm_group_failed_pipeline_eject_reason_label(
+    mocker: MockerFixture,
+    merge_sha: str | None,
+    squash_sha: str | None,
+) -> None:
+    """A failed pipeline ejects the member with reason=pipeline_failed,
+    the value the rejection dashboard series filters on."""
+    _setup_omm_group_mocks(mocker)
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.omm.is_rebased",
+        return_value=True,
+    )
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.omm.clear_omm_group",
+    )
+
+    lead = create_autospec(ProjectMergeRequest)
+    lead.merge_commit_sha = merge_sha
+    lead.squash_commit_sha = squash_sha
+    lead.target_branch = "master"
+    lead.labels = []
+
+    mr = _make_merge_mr(11, ["approved", "tenant-bar", "omm-pending"])
+
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.omm.get_omm_pending_mrs",
+        return_value=[mr],
+    )
+
+    mocked_gl = _make_omm_gl(head_sha="abc123", merge_request=mr)
+    mocked_gl.get_merge_request_pipelines.return_value = [
+        _pipeline(PipelineStatus.FAILED, "pipeline-sha")
+    ]
+
+    before = _counter_value(
+        optimistic_merge_rejected, project_id="3", reason="pipeline_failed"
+    )
+    merges = process_omm_group(
+        dry_run=False,
+        gl=mocked_gl,
+        lead=lead,
+        app_sre_usernames=set(),
+    )
+    after = _counter_value(
+        optimistic_merge_rejected, project_id="3", reason="pipeline_failed"
+    )
+
+    assert merges == 0
+    mr.merge.assert_not_called()
+    mocked_gl.remove_label.assert_called_once_with(mr, OMM_PENDING)
+    assert after - before == 1
 
 
 @pytest.mark.parametrize(
@@ -5097,6 +5168,154 @@ def test_omm_malformed_label_removal_does_not_drop_later_normal_bot_failure(
     assert merges == 0
     mr.merge.assert_not_called()
     gl.remove_label.assert_called_once_with(mr, "omm-pending")
+
+
+def _counter_value(counter: Any, **labels: str) -> float:
+    """Read a labeled counter sample through the public registry API."""
+    value = REGISTRY.get_sample_value(f"{counter._name}_total", labels)
+    return value if value is not None else 0.0
+
+
+def _counter_total(counter: Any) -> float:
+    """Sum a counter across every label set through the public registry API."""
+    return sum(
+        sample.value
+        for metric in REGISTRY.collect()
+        if metric.name == counter._name
+        for sample in metric.samples
+        if sample.name == f"{counter._name}_total"
+    )
+
+
+def test_skip_ci_filter_fail_open_label_events_increments_counter() -> None:
+    """Unreadable label events keep the pipelines and count as fail-open."""
+    mr = _make_merge_mr(11, ["approved", "omm-pending"], sha="head")
+    gl = _make_omm_gl()
+    gl.get_merge_request_label_events.side_effect = GitlabGetError(response_code=500)
+    pipelines = [_pipeline(PipelineStatus.RUNNING, "head")]
+
+    before = _counter_value(
+        skip_ci_filter_unavailable, project_id="3", stage="label_events"
+    )
+    kept = _without_skip_ci_bot_pipelines(gl, mr, pipelines)
+    after = _counter_value(
+        skip_ci_filter_unavailable, project_id="3", stage="label_events"
+    )
+
+    assert kept == pipelines
+    assert after - before == 1
+
+
+def test_skip_ci_filter_label_never_on_is_not_fail_open() -> None:
+    """Events without omm-pending parse to an empty interval list.
+
+    That is a healthy lookup, not a fail-open, and must not increment.
+    """
+    mr = _make_merge_mr(11, ["approved", "omm-pending"], sha="head")
+    gl = _make_omm_gl()
+    other_event = _label_event("add", _LABEL_ON)
+    other_event.label = {"name": "other-label"}
+    gl.get_merge_request_label_events.return_value = [other_event]
+    pipelines = [_pipeline(PipelineStatus.RUNNING, "head")]
+
+    before = _counter_value(
+        skip_ci_filter_unavailable, project_id="3", stage="label_events"
+    )
+    kept = _without_skip_ci_bot_pipelines(gl, mr, pipelines)
+    after = _counter_value(
+        skip_ci_filter_unavailable, project_id="3", stage="label_events"
+    )
+
+    assert kept == pipelines
+    assert after == before
+
+
+def test_skip_ci_filter_fail_open_bot_email_increments_counter() -> None:
+    """No usable bot committer email keeps the pipelines and counts."""
+    mr = _make_merge_mr(11, ["approved", "omm-pending"], sha="head")
+    gl = _make_omm_gl()
+    gl.get_merge_request_label_events.return_value = _one_group_events()
+    gl.user = Mock()
+    pipelines = [_pipeline(PipelineStatus.RUNNING, "head")]
+
+    before = _counter_value(
+        skip_ci_filter_unavailable, project_id="3", stage="bot_email"
+    )
+    kept = _without_skip_ci_bot_pipelines(gl, mr, pipelines)
+    after = _counter_value(
+        skip_ci_filter_unavailable, project_id="3", stage="bot_email"
+    )
+
+    assert kept == pipelines
+    assert after - before == 1
+
+
+def test_skip_ci_filter_fail_open_commit_increments_counter() -> None:
+    """An unreadable commit keeps that pipeline and counts per pipeline."""
+    mr = _make_merge_mr(11, ["approved", "omm-pending"], sha="head")
+    gl = _make_omm_gl()
+    gl.get_merge_request_label_events.return_value = _one_group_events()
+    gl.get_commit.side_effect = GitlabGetError(response_code=500)
+    pipelines = [
+        _pipeline(PipelineStatus.FAILED, "sha-1"),
+        _pipeline(PipelineStatus.SUCCESS, "sha-2"),
+    ]
+
+    before = _counter_value(skip_ci_filter_unavailable, project_id="3", stage="commit")
+    kept = _without_skip_ci_bot_pipelines(gl, mr, pipelines)
+    after = _counter_value(skip_ci_filter_unavailable, project_id="3", stage="commit")
+
+    assert kept == pipelines
+    assert after - before == 2
+
+
+def test_skip_ci_dropped_pipeline_increments_ignored_counter() -> None:
+    """Each dropped bot pipeline counts once with its pipeline status."""
+    mr = _make_merge_mr(11, ["approved", "omm-pending"], sha="skip-sha")
+    gl = _make_omm_gl()
+    _arm_skip_ci_lookups(
+        gl,
+        {
+            "skip-sha": _commit(_BOT_EMAIL, _DURING_LABEL),
+            "skip-running": _commit(_BOT_EMAIL, _DURING_LABEL),
+            "normal-sha": _commit(_HUMAN_EMAIL, _DURING_LABEL),
+        },
+        _one_group_events(),
+    )
+    pipelines = [
+        _pipeline(PipelineStatus.FAILED, "skip-sha"),
+        _pipeline(PipelineStatus.RUNNING, "skip-running"),
+        _pipeline(PipelineStatus.SUCCESS, "normal-sha"),
+    ]
+
+    failed_before = _counter_value(
+        skip_ci_bot_pipelines_ignored, project_id="3", status="failed"
+    )
+    running_before = _counter_value(
+        skip_ci_bot_pipelines_ignored, project_id="3", status="running"
+    )
+    success_before = _counter_value(
+        skip_ci_bot_pipelines_ignored, project_id="3", status="success"
+    )
+    fail_open_before = _counter_total(skip_ci_filter_unavailable)
+    kept = _without_skip_ci_bot_pipelines(gl, mr, pipelines)
+    failed_after = _counter_value(
+        skip_ci_bot_pipelines_ignored, project_id="3", status="failed"
+    )
+    running_after = _counter_value(
+        skip_ci_bot_pipelines_ignored, project_id="3", status="running"
+    )
+    success_after = _counter_value(
+        skip_ci_bot_pipelines_ignored, project_id="3", status="success"
+    )
+    fail_open_after = _counter_total(skip_ci_filter_unavailable)
+
+    assert [p.sha for p in kept] == ["normal-sha"]
+    assert failed_after - failed_before == 1
+    assert running_after - running_before == 1
+    assert success_after == success_before
+    # A successful classification must not look like a fail-open.
+    assert fail_open_after == fail_open_before
 
 
 def _form_gl() -> Mock:

@@ -84,6 +84,18 @@ omm_group_expanded = Counter(
     labelnames=["project_id"],
 )
 
+skip_ci_bot_pipelines_ignored = Counter(
+    name="qontract_reconcile_skip_ci_bot_pipelines_ignored_total",
+    documentation="Skip-CI bot pipelines dropped by the OMM pipeline filter",
+    labelnames=["project_id", "status"],
+)
+
+skip_ci_filter_unavailable = Counter(
+    name="qontract_reconcile_skip_ci_filter_unavailable_total",
+    documentation="Skip-CI bot pipeline classification failed open and kept the pipelines",
+    labelnames=["project_id", "stage"],
+)
+
 SQUASH_OPTION_ALWAYS = "always"
 
 

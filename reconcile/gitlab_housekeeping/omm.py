@@ -19,6 +19,8 @@ from reconcile.gitlab_housekeeping.helpers import (
     omm_group_expanded,
     optimistic_merge_rejected,
     optimistic_merges,
+    skip_ci_bot_pipelines_ignored,
+    skip_ci_filter_unavailable,
     time_to_merge,
 )
 from reconcile.gitlab_housekeeping.labels import (
@@ -330,6 +332,20 @@ def _sha_commit(
     return parsed
 
 
+def _pipeline_status_label(status: Any) -> str:
+    """Status value for metric labels.
+
+    ``str(PipelineStatus.FAILED)`` yields ``"PipelineStatus.FAILED"``, so the
+    enum must be unwrapped via ``.value`` or dashboard queries keyed on
+    ``status="failed"`` / ``reason="pipeline_failed"`` would silently miss.
+    """
+    if isinstance(status, PipelineStatus):
+        return status.value
+    if isinstance(status, str):
+        return status
+    return "unknown"
+
+
 def _without_skip_ci_bot_pipelines(
     gl: GitLabApi,
     mr: ProjectMergeRequest,
@@ -338,12 +354,27 @@ def _without_skip_ci_bot_pipelines(
     """Drop pipelines on bot commits written while omm-pending was on.
 
     Lookup failure keeps the pipelines. Committer alone is not a drop.
+    Classification lookups that fail open increment skip_ci_filter_unavailable
+    so the APPSRE-15342 failure mode stays observable; a label history with no
+    omm-pending stretch is healthy and is not counted. Pipeline rows without a
+    project_id or string sha are kept unclassified: real GitLab pipeline rows
+    always carry both, so this guard is defensive only.
     """
     intervals = _omm_pending_on_intervals(gl, mr)
+    if intervals is None:
+        skip_ci_filter_unavailable.labels(
+            project_id=mr.target_project_id,
+            stage="label_events",
+        ).inc()
+        return pipelines
     if not intervals:
         return pipelines
     emails = _bot_commit_emails(gl)
     if not emails:
+        skip_ci_filter_unavailable.labels(
+            project_id=mr.target_project_id,
+            stage="bot_email",
+        ).inc()
         return pipelines
 
     cache: dict[tuple[int | str, str], tuple[str, datetime] | None] = {}
@@ -357,11 +388,19 @@ def _without_skip_ci_bot_pipelines(
             continue
         commit = _sha_commit(gl, project_id, sha, cache)
         if commit is None:
+            skip_ci_filter_unavailable.labels(
+                project_id=mr.target_project_id,
+                stage="commit",
+            ).inc()
             kept.append(pipeline)
             continue
         email, committed_at = commit
         if email in emails and _committed_during_label(committed_at, intervals):
             dropped.append(sha)
+            skip_ci_bot_pipelines_ignored.labels(
+                project_id=mr.target_project_id,
+                status=_pipeline_status_label(getattr(pipeline, "status", None)),
+            ).inc()
             continue
         kept.append(pipeline)
     if dropped:
@@ -842,7 +881,7 @@ def _process_omm_member(
             gl.remove_label(mr, OMM_PENDING)
         optimistic_merge_rejected.labels(
             project_id=mr.target_project_id,
-            reason=f"pipeline_{getattr(latest_status, 'value', latest_status)}",
+            reason=f"pipeline_{_pipeline_status_label(latest_status)}",
         ).inc()
         return _MemberResult()
 

@@ -576,6 +576,139 @@ data:
           ],
           "title": "Average MR per batch",
           "type": "timeseries"
+        },
+        {
+          "collapsed": false,
+          "gridPos": {
+            "h": 1,
+            "w": 24,
+            "x": 0,
+            "y": 39
+          },
+          "id": 11,
+          "panels": [],
+          "title": "Skip-CI Filter",
+          "type": "row"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "description": "Rate of skip-CI bot pipelines dropped by the OMM filter (workaround doing its job when non-zero), rate of filter fail-open paths (a rise means the APPSRE-15342 failure mode may be back), and rate of OMM ejections with a pipeline_* reason. Non-zero ignore rate alone is healthy. Ejections are the user-visible symptom; ignores should lead them.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 0,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "auto",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green"
+                  }
+                ]
+              },
+              "unit": "ops"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 9,
+            "w": 24,
+            "x": 0,
+            "y": 40
+          },
+          "id": 12,
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "hideZeros": false,
+              "mode": "single",
+              "sort": "none"
+            }
+          },
+          "pluginVersion": "11.6.11",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "editorMode": "code",
+              "expr": "sum by (project_id, status) (rate(qontract_reconcile_skip_ci_bot_pipelines_ignored_total[5m]))",
+              "legendFormat": "ignored project {{project_id}} {{status}}",
+              "range": true,
+              "refId": "ignored"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "editorMode": "code",
+              "expr": "sum by (project_id, stage) (rate(qontract_reconcile_skip_ci_filter_unavailable_total[5m]))",
+              "hide": false,
+              "instant": false,
+              "legendFormat": "fail-open project {{project_id}} {{stage}}",
+              "range": true,
+              "refId": "fail-open"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "$datasource"
+              },
+              "editorMode": "code",
+              "expr": "sum by (project_id, reason) (rate(qontract_reconcile_optimistic_merge_rejected_total{reason=~\"pipeline_(failed|canceled)\"}[5m]))",
+              "hide": false,
+              "instant": false,
+              "legendFormat": "ejection project {{project_id}} {{reason}}",
+              "range": true,
+              "refId": "rejections"
+            }
+          ],
+          "title": "Skip-CI bot pipelines ignored / filter fail-open",
+          "type": "timeseries"
         }
       ],
       "preload": false,
