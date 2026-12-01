@@ -64,14 +64,23 @@ class OwnersParser:
             RepoOwners with approvers and reviewers from OWNERS file at path
 
         Note:
-            All exception handling is done here. Private methods will raise
-            exceptions that are caught and logged with repo_url context.
+            Read errors are caught here so single-file consumers keep their
+            fail-closed behaviour. Callers that build a recursive map use
+            parse_owners_file directly so a read error aborts the build instead
+            of publishing an incomplete map.
         """
-        owners = self.parse_owners_file(owners_file)
+        try:
+            owners = self.parse_owners_file(owners_file)
+        except Exception as e:  # ruff: ignore[blind-except]
+            logger.warning(
+                f"Non-parsable OWNERS file: {self._repo_url}/{owners_file} - {e}"
+            )
+            return RepoOwners(approvers=[], reviewers=[])
+
         return owners if owners is not None else RepoOwners(approvers=[], reviewers=[])
 
     def parse_owners_file(self, owners_file: str = "/OWNERS") -> RepoOwners | None:
-        """Parse an OWNERS file, distinguishing failure from an empty file.
+        """Parse an OWNERS file, distinguishing absence from read failure.
 
         Args:
             owners_file: Path to OWNERS file (default: "/OWNERS")
@@ -82,16 +91,15 @@ class OwnersParser:
             RepoOwners. Callers that build a per-directory map use None to skip
             the directory instead of shadowing inherited owners with an empty
             entry.
+
+        Raises:
+            Exception: propagated from the VCS client when the file cannot be
+                read. A transient read failure must not be cached as a missing
+                OWNERS file.
         """
         owners_file = owners_file.lstrip("/")
-        try:
-            raw_owners = self._vcs_client.get_file(path=owners_file, ref=self._ref)
-            if not raw_owners:
-                return None
-        except Exception as e:  # ruff: ignore[blind-except]
-            logger.warning(
-                f"Non-parsable OWNERS file: {self._repo_url}/{owners_file} - {e}"
-            )
+        raw_owners = self._vcs_client.get_file(path=owners_file, ref=self._ref)
+        if not raw_owners:
             return None
 
         try:

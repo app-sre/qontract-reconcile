@@ -396,3 +396,15 @@ def test_parse_owners_file_returns_none_for_invalid_yaml(
     parser = OwnersParser(vcs_client=mock_vcs_client, ref="master")
 
     assert parser.parse_owners_file("/OWNERS") is None
+
+
+def test_parse_owners_file_propagates_read_errors(
+    mock_vcs_client: Mock,
+) -> None:
+    """Test read failures are not mistaken for missing files."""
+    mock_vcs_client.get_file.side_effect = RuntimeError("server error")
+
+    parser = OwnersParser(vcs_client=mock_vcs_client, ref="master")
+
+    with pytest.raises(RuntimeError, match="server error"):
+        parser.parse_owners_file("/OWNERS")

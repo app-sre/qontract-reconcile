@@ -433,6 +433,19 @@ def test_group_exists_returns_true_without_listing_projects(
 def test_group_exists_returns_false_on_not_found(
     gitlab_api: GitlabApi, mock_gitlab_client: MagicMock
 ) -> None:
-    mock_gitlab_client.groups.get.side_effect = gitlab.GitlabGetError("404")
+    mock_gitlab_client.groups.get.side_effect = gitlab.GitlabGetError(
+        "404", response_code=404
+    )
 
     assert gitlab_api.group_exists("missing") is False
+
+
+def test_group_exists_raises_on_server_error(
+    gitlab_api: GitlabApi, mock_gitlab_client: MagicMock
+) -> None:
+    mock_gitlab_client.groups.get.side_effect = gitlab.GitlabGetError(
+        "500", response_code=500
+    )
+
+    with pytest.raises(gitlab.GitlabGetError):
+        gitlab_api.group_exists("team")

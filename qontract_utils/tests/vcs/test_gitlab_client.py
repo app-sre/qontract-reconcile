@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import gitlab
 import pytest
 from qontract_utils.hooks import Hooks
 from qontract_utils.vcs.models import (
@@ -190,17 +191,35 @@ def test_gitlab_api_get_file_with_custom_ref(
     mock_get.assert_called_once_with(file_path="test.txt", ref="develop")
 
 
-def test_gitlab_api_get_file_returns_none_on_exception(
+def test_gitlab_api_get_file_returns_none_on_404(
     gitlab_api: GitLabRepoApi,
     mock_gitlab_client: MagicMock,
 ) -> None:
-    """Test get_file returns None when file not found."""
+    """Test get_file returns None only when the file is absent."""
     with patch.object(
-        gitlab_api._project.files, "get", side_effect=Exception("Not found")
+        gitlab_api._project.files,
+        "get",
+        side_effect=gitlab.GitlabGetError("Not found", response_code=404),
     ):
         result = gitlab_api.get_file("nonexistent.txt")
 
     assert result is None
+
+
+def test_gitlab_api_get_file_raises_on_other_errors(
+    gitlab_api: GitLabRepoApi,
+    mock_gitlab_client: MagicMock,
+) -> None:
+    """Test get_file does not hide transient read failures."""
+    with (
+        patch.object(
+            gitlab_api._project.files,
+            "get",
+            side_effect=gitlab.GitlabGetError("Server error", response_code=500),
+        ),
+        pytest.raises(gitlab.GitlabGetError),
+    ):
+        gitlab_api.get_file("OWNERS")
 
 
 def test_gitlab_api_find_merge_request_found(
@@ -762,68 +781,91 @@ def test_list_notes_excludes_system_notes(
     merge_request.notes.list.assert_called_once_with(iterator=True, per_page=100)
 
 
-def test_current_username(
+def test_current_username_authenticates_on_cache_miss(
     gitlab_api: GitLabRepoApi,
     mock_gitlab_client: MagicMock,
 ) -> None:
-    """Test the authenticated username is returned."""
-    mock_gitlab_client.return_value.user.username = "qontract-bot"
+    """Test the username lookup authenticates before reading the user."""
+    client = mock_gitlab_client.return_value
+    client.user = None
+
+    def auth() -> None:
+        client.user = SimpleNamespace(username="qontract-bot")
+
+    client.auth.side_effect = auth
 
     assert gitlab_api.current_username() == "qontract-bot"
+    client.auth.assert_called_once()
 
 
-def test_add_label_when_absent(
+def test_current_username_authenticates_only_once(
     gitlab_api: GitLabRepoApi,
     mock_gitlab_client: MagicMock,
 ) -> None:
-    """Test adding a label refreshes the MR and saves it."""
-    merge_request = _project(mock_gitlab_client).mergerequests.get.return_value
-    merge_request.labels = ["existing"]
+    """Test the cached username avoids repeated authentication."""
+    client = mock_gitlab_client.return_value
+    client.user = None
+
+    def auth() -> None:
+        client.user = SimpleNamespace(username="qontract-bot")
+
+    client.auth.side_effect = auth
+
+    gitlab_api.current_username()
+    gitlab_api.current_username()
+
+    client.auth.assert_called_once()
+
+
+def test_current_username_raises_when_still_unavailable(
+    gitlab_api: GitLabRepoApi,
+    mock_gitlab_client: MagicMock,
+) -> None:
+    """Test a missing user after authentication raises."""
+    mock_gitlab_client.return_value.user = None
+
+    with pytest.raises(RuntimeError, match="unavailable"):
+        gitlab_api.current_username()
+
+
+def test_close_closes_the_session(
+    gitlab_api: GitLabRepoApi,
+    mock_gitlab_client: MagicMock,
+) -> None:
+    """Test close releases the underlying HTTP session."""
+    gitlab_api.close()
+
+    mock_gitlab_client.return_value.session.close.assert_called_once()
+
+
+def test_add_label_sends_incremental_update(
+    gitlab_api: GitLabRepoApi,
+    mock_gitlab_client: MagicMock,
+) -> None:
+    """Test adding a label does not replace the full label list."""
+    _project(mock_gitlab_client).id = 42
 
     gitlab_api.add_label(7, "bot/approved")
 
-    assert merge_request.labels == ["existing", "bot/approved"]
-    merge_request.save.assert_called_once()
+    mock_gitlab_client.return_value.http_put.assert_called_once_with(
+        "/projects/42/merge_requests/7",
+        post_data={"add_labels": "bot/approved"},
+    )
 
 
-def test_add_label_when_present(
+def test_remove_label_sends_incremental_update(
     gitlab_api: GitLabRepoApi,
     mock_gitlab_client: MagicMock,
 ) -> None:
-    """Test adding an existing label is a no-op."""
-    merge_request = _project(mock_gitlab_client).mergerequests.get.return_value
-    merge_request.labels = ["bot/approved"]
-
-    gitlab_api.add_label(7, "bot/approved")
-
-    merge_request.save.assert_not_called()
-
-
-def test_remove_label_when_present(
-    gitlab_api: GitLabRepoApi,
-    mock_gitlab_client: MagicMock,
-) -> None:
-    """Test removing a label refreshes the MR and saves it."""
-    merge_request = _project(mock_gitlab_client).mergerequests.get.return_value
-    merge_request.labels = ["existing", "bot/approved"]
+    """Test removing a label does not replace the full label list."""
+    _project(mock_gitlab_client).id = 42
 
     gitlab_api.remove_label(7, "bot/approved")
 
-    assert merge_request.labels == ["existing"]
-    merge_request.save.assert_called_once()
-
-
-def test_remove_label_when_absent(
-    gitlab_api: GitLabRepoApi,
-    mock_gitlab_client: MagicMock,
-) -> None:
-    """Test removing a missing label is a no-op."""
-    merge_request = _project(mock_gitlab_client).mergerequests.get.return_value
-    merge_request.labels = ["existing"]
-
-    gitlab_api.remove_label(7, "bot/approved")
-
-    merge_request.save.assert_not_called()
+    mock_gitlab_client.return_value.http_put.assert_called_once_with(
+        "/projects/42/merge_requests/7",
+        post_data={"remove_labels": "bot/approved"},
+    )
 
 
 def test_create_note(

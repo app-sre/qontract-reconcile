@@ -121,7 +121,9 @@ edits merge request content.
 
 ### Safety
 
-* `dry_run` defaults to `true`.
+* The API request defaults `dry_run` to `true`.
+* The CLI defaults `--dry-run` to false; use
+  `qontract-reconcile --dry-run gitlab-owners-api` for a non-mutating run.
 * Reviewer LGTMs are listed in the report but never block approval.
 * A changed path with no approvers in any OWNERS file is never auto-approved,
   and its label is removed if present.
@@ -200,8 +202,9 @@ Symptom: a new group member's LGTM is ignored.
 Cause: group membership is cached for one hour.
 
 Solution: wait for the cache TTL or flush the group members cache key. The TTL
-is the upper bound on the approval delay, so choose the acceptable delay `L` and
-set the TTL at or below `L`. No staging experiment is required.
+bounds only the cache contribution to approval delay. Reconciliation
+scheduling, queue wait, and task execution add to it. Choose a TTL that keeps
+the cache contribution within the overall approval-delay target.
 
 To size the cost of a shorter TTL, use
 `qontract_reconcile_external_api_gitlab_projects_requests_total{method="get_group_members"}`

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
 from qontract_utils.vcs.models import RepoOwners, RepoOwnersMap
 from qontract_utils.vcs.owners_parser import OwnersParser
@@ -241,3 +241,15 @@ class VCSWorkspaceClient:
     def _fetch_owners_map(self, ref: str) -> RepoOwnersMap:
         """Build the recursive OWNERS map from the VCS API."""
         return build_owners_map(self._api_client, ref=ref)
+
+    def close(self) -> None:
+        """Close the underlying VCS API client when it supports cleanup."""
+        close = getattr(self._api_client, "close", None)
+        if callable(close):
+            close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()

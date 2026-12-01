@@ -2,6 +2,7 @@
 
 from collections import Counter
 
+import pytest
 from qontract_utils.vcs.models import RepoOwners, RepoOwnersMap, RepoTreeItem
 from qontract_utils.vcs.repo_owners import PathOwnersResolver, build_owners_map
 
@@ -18,9 +19,12 @@ class FakeVcsClient:
             for path in paths
         ]
         self.file_reads: Counter[str] = Counter()
+        self.read_errors: set[str] = set()
 
     def get_file(self, path: str, ref: str) -> str | None:  # ruff: ignore[unused-method-argument]
         self.file_reads[path] += 1
+        if path in self.read_errors:
+            raise RuntimeError(f"read failed for {path}")
         return self.files.get(path)
 
     def get_repository_tree(
@@ -74,6 +78,21 @@ def test_build_owners_map_skips_missing_and_invalid_files() -> None:
     )
 
     assert build_owners_map(client, ref="main") == RepoOwnersMap()
+
+
+def test_build_owners_map_aborts_on_read_error() -> None:
+    """Abort the build rather than caching a map missing a directory."""
+    client = _client(
+        files={
+            "OWNERS": "approvers:\n  - root\n",
+            "src/OWNERS": "approvers:\n  - alice\n",
+        },
+        paths=["OWNERS", "src/OWNERS"],
+    )
+    client.read_errors.add("src/OWNERS")
+
+    with pytest.raises(RuntimeError, match="src/OWNERS"):
+        build_owners_map(client, ref="main")
 
 
 def test_build_owners_map_only_reads_files_named_owners() -> None:
@@ -139,6 +158,21 @@ def test_path_closest_owners_picks_deepest_ancestor() -> None:
     owners = resolver.get_path_closest_owners("src/api/handlers/main.py")
 
     assert owners == RepoOwners(approvers=["carol"], reviewers=["dave"])
+
+
+def test_path_closest_owners_uses_component_depth_not_string_length() -> None:
+    """A single-letter directory outranks the root even when both are short."""
+    owners_map = RepoOwnersMap(
+        owners={
+            ".": RepoOwners(approvers=["root"]),
+            "a": RepoOwners(approvers=["alice"]),
+        }
+    )
+    resolver = PathOwnersResolver(owners_map=owners_map)
+
+    assert resolver.get_path_closest_owners("a/file.py") == RepoOwners(
+        approvers=["alice"]
+    )
 
 
 def test_path_closest_owners_falls_back_to_root() -> None:

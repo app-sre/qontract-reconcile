@@ -102,35 +102,19 @@ class GitlabOwnersService:
 
         for instance in instances:
             logger.info(f"Reconciling GitLab instance {instance.name}")
-            token = self.secret_manager.read(instance.token)
-            with self._gitlab_client_factory(
-                secret=instance.token,
-                url=instance.url,
-                cache=self.cache,
-                secret_manager=self.secret_manager,
-                settings=self.settings,
-                ssl_verify=instance.ssl_verify,
-            ) as gitlab_client:
-                for repo in instance.repos:
-                    try:
-                        actions, applied, repo_errors = self._reconcile_repo(
-                            instance,
-                            repo,
-                            token,
-                            gitlab_client,
-                            dry_run=dry_run,
-                        )
-                    except Exception as error:
-                        message = (
-                            f"{instance.name}/{repo.url}: Unexpected error: {error}"
-                        )
-                        logger.exception(message)
-                        errors.append(message)
-                        continue
+            try:
+                instance_actions, instance_applied, instance_errors = (
+                    self._reconcile_instance(instance, dry_run=dry_run)
+                )
+            except Exception as error:
+                message = f"{instance.name}: Unexpected setup error: {error}"
+                logger.exception(message)
+                errors.append(message)
+                continue
 
-                    all_actions.extend(actions)
-                    applied_actions.extend(applied)
-                    errors.extend(repo_errors)
+            all_actions.extend(instance_actions)
+            applied_actions.extend(instance_applied)
+            errors.extend(instance_errors)
 
         return GitlabOwnersTaskResult(
             status=TaskStatus.FAILED if errors else TaskStatus.SUCCESS,
@@ -139,6 +123,46 @@ class GitlabOwnersService:
             applied_count=len(applied_actions),
             errors=errors,
         )
+
+    def _reconcile_instance(
+        self,
+        instance: GitlabOwnersInstanceConfig,
+        *,
+        dry_run: bool,
+    ) -> tuple[list[GitlabOwnersAction], list[GitlabOwnersAction], list[str]]:
+        actions: list[GitlabOwnersAction] = []
+        applied: list[GitlabOwnersAction] = []
+        errors: list[str] = []
+
+        token = self.secret_manager.read(instance.token)
+        with self._gitlab_client_factory(
+            secret=instance.token,
+            url=instance.url,
+            cache=self.cache,
+            secret_manager=self.secret_manager,
+            settings=self.settings,
+            ssl_verify=instance.ssl_verify,
+        ) as gitlab_client:
+            for repo in instance.repos:
+                try:
+                    repo_actions, repo_applied, repo_errors = self._reconcile_repo(
+                        instance,
+                        repo,
+                        token,
+                        gitlab_client,
+                        dry_run=dry_run,
+                    )
+                except Exception as error:
+                    message = f"{instance.name}/{repo.url}: Unexpected error: {error}"
+                    logger.exception(message)
+                    errors.append(message)
+                    continue
+
+                actions.extend(repo_actions)
+                applied.extend(repo_applied)
+                errors.extend(repo_errors)
+
+        return actions, applied, errors
 
     def _reconcile_repo(
         self,
@@ -236,7 +260,20 @@ class GitlabOwnersService:
         )
 
         if approved:
-            return self._approved_actions(merge_request)
+            # The legacy integration removed stale reports even when the MR
+            # became approved in the same cycle. Keep that behaviour, but do
+            # not post a new report for an approved MR.
+            stale_deletions = (
+                self._stale_report_deletions(
+                    merge_request,
+                    notes,
+                    top_commit_created_at,
+                    current_username,
+                )
+                if change_owners_map
+                else []
+            )
+            return [*stale_deletions, *self._approved_actions(merge_request)]
 
         return self._unapproved_actions(
             merge_request=merge_request,
@@ -368,6 +405,25 @@ class GitlabOwnersService:
             )
         ]
 
+    @staticmethod
+    def _stale_report_deletions(
+        merge_request: MergeRequest,
+        notes: list[MergeRequestNote],
+        top_commit_created_at: datetime,
+        current_username: str,
+    ) -> list[GitlabOwnersAction]:
+        return [
+            GitlabOwnersActionDeleteComment(
+                repo_url="",
+                merge_request_iid=merge_request.iid,
+                note_id=note.id,
+            )
+            for note in notes
+            if note.author_username == current_username
+            and note.body.startswith(COMMENT_PREFIX)
+            and note.created_at < top_commit_created_at
+        ]
+
     def _unapproved_actions(
         self,
         *,
@@ -380,26 +436,21 @@ class GitlabOwnersService:
         comment_actions: list[GitlabOwnersAction] = []
         if report:
             formatted_report = format_report(report)
-            duplicate_found = False
-
-            for note in notes:
-                if note.author_username != current_username:
-                    continue
-                if not note.body.startswith(COMMENT_PREFIX):
-                    continue
-
-                if note.created_at < top_commit_created_at:
-                    comment_actions.append(
-                        GitlabOwnersActionDeleteComment(
-                            repo_url="",
-                            merge_request_iid=merge_request.iid,
-                            note_id=note.id,
-                        )
-                    )
-                    continue
-
-                if note.body == formatted_report:
-                    duplicate_found = True
+            comment_actions.extend(
+                self._stale_report_deletions(
+                    merge_request,
+                    notes,
+                    top_commit_created_at,
+                    current_username,
+                )
+            )
+            duplicate_found = any(
+                note.author_username == current_username
+                and note.body.startswith(COMMENT_PREFIX)
+                and note.created_at >= top_commit_created_at
+                and note.body == formatted_report
+                for note in notes
+            )
 
             if not duplicate_found:
                 comment_actions.append(

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 from typing import TYPE_CHECKING
+from urllib.parse import urlparse
 
 from qontract_api_client.client import gitlab_owners as reconcile_gitlab_owners
 from qontract_api_client.schemas import (
@@ -49,6 +50,20 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 QONTRACT_INTEGRATION = "gitlab-owners-api"
+
+
+def _repo_belongs_to_instance(instance_url: str, repo_url: str) -> bool:
+    """Match a repository URL to an instance at URL boundaries."""
+    instance = urlparse(instance_url)
+    repo = urlparse(repo_url)
+    if (instance.scheme, instance.netloc) != (repo.scheme, repo.netloc):
+        return False
+
+    instance_path = instance.path.rstrip("/")
+    if not instance_path:
+        return True
+
+    return repo.path == instance_path or repo.path.startswith(f"{instance_path}/")
 
 
 class GitlabOwnersIntegrationParams(PydanticRunParams):
@@ -92,13 +107,17 @@ class GitlabOwnersIntegration(
     ) -> GitlabOwnersInstanceConfig:
         """Build the desired repo list for the managed instance."""
         repos: list[GitlabOwnersRepoConfig] = []
+        seen_urls: set[str] = set()
         for component in code_components:
             owners_settings = component.gitlab_repo_owners
             if owners_settings is None or not owners_settings.enabled:
                 continue
-            if not component.url.startswith(instance.url):
+            if not _repo_belongs_to_instance(instance.url, component.url):
+                continue
+            if component.url in seen_urls:
                 continue
 
+            seen_urls.add(component.url)
             repos.append(
                 GitlabOwnersRepoConfig(
                     url=component.url,
