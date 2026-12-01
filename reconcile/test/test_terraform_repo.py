@@ -261,6 +261,39 @@ def test_updating_repo_ref(
     )
 
 
+@pytest.mark.parametrize(("dry_run", "write_state"), [(True, False), (False, True)])
+def test_automation_token_version_rotation(
+    existing_repo: TerraformRepoV1,
+    int_params: TerraformRepoIntegrationParams,
+    state_mock: MagicMock,
+    dry_run: bool,
+    write_state: bool,
+) -> None:
+    desired_repo = existing_repo.model_copy(deep=True)
+    desired_repo.account.automation_token.version = 2
+
+    integration = TerraformRepoIntegration(params=int_params)
+    diff = integration.calculate_diff(
+        existing_state=[existing_repo],
+        desired_state=[desired_repo],
+        dry_run=dry_run,
+        state=state_mock,
+    )
+
+    assert diff == [desired_repo]
+    assert diff is not None
+    output = integration.print_output(diff, dry_run)
+    assert output.repos[0].aws_creds.version == 2
+
+    if write_state:
+        state_mock.add.assert_called_once_with(
+            desired_repo.name, desired_repo.model_dump(by_alias=True), force=True
+        )
+    else:
+        state_mock.add.assert_not_called()
+    state_mock.rm.assert_not_called()
+
+
 def test_force_rerun(
     existing_repo: TerraformRepoV1,
     int_params: TerraformRepoIntegrationParams,
@@ -283,6 +316,34 @@ def test_force_rerun(
     state_mock.add.assert_called_once_with(
         updated_repo.name, updated_repo.model_dump(by_alias=True), force=True
     )
+
+
+@pytest.mark.parametrize("account_change", ["uid", "terraform_state"])
+def test_fail_on_update_account_params(
+    existing_repo: TerraformRepoV1,
+    int_params: TerraformRepoIntegrationParams,
+    state_mock: MagicMock,
+    account_change: str,
+) -> None:
+    updated_repo = existing_repo.model_copy(deep=True)
+    if account_change == "uid":
+        updated_repo.account.uid = "111111111111"
+    else:
+        assert updated_repo.account.terraform_state is not None
+        updated_repo.account.terraform_state.bucket = "different-bucket"
+
+    integration = TerraformRepoIntegration(params=int_params)
+
+    with pytest.raises(ParameterError, match="You cannot change the account or name"):
+        integration.calculate_diff(
+            existing_state=[existing_repo],
+            desired_state=[updated_repo],
+            dry_run=False,
+            state=state_mock,
+        )
+
+    state_mock.add.assert_not_called()
+    state_mock.rm.assert_not_called()
 
 
 def test_fail_on_update_invalid_repo_params(
