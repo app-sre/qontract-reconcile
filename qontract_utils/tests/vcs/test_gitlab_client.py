@@ -2,10 +2,18 @@
 
 # ruff: file-ignore[unused-function-argument]
 from collections.abc import Generator
+from datetime import UTC, datetime
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 from qontract_utils.hooks import Hooks
+from qontract_utils.vcs.models import (
+    MergeRequest,
+    MergeRequestState,
+    RepoProjectMetadata,
+    RepoTreeItem,
+)
 from qontract_utils.vcs.provider_protocol import (
     AUTO_MERGE_LABEL,
     CreateMergeRequestInput,
@@ -533,3 +541,310 @@ def test_gitlab_api_call_context_immutable() -> None:
 
     with pytest.raises(AttributeError):
         context.method = "different"  # type: ignore[misc]
+
+
+def _project(mock_gitlab_client: MagicMock) -> MagicMock:
+    return mock_gitlab_client.return_value.projects.get.return_value
+
+
+def test_gitlab_api_passes_ssl_verify(mock_gitlab_client: MagicMock) -> None:
+    """Test ssl_verify is forwarded to the python-gitlab client."""
+    GitLabRepoApi(
+        project_id="group/project",
+        token="token",
+        gitlab_url="https://gitlab.example.com",
+        ssl_verify=False,
+    )
+
+    assert mock_gitlab_client.call_args.kwargs["ssl_verify"] is False
+
+
+def test_gitlab_api_defaults_ssl_verify(mock_gitlab_client: MagicMock) -> None:
+    """Test ssl_verify defaults to True."""
+    GitLabRepoApi(
+        project_id="group/project",
+        token="token",
+        gitlab_url="https://gitlab.example.com",
+    )
+
+    assert mock_gitlab_client.call_args.kwargs["ssl_verify"] is True
+
+
+def test_get_project_metadata(
+    gitlab_api: GitLabRepoApi,
+    mock_gitlab_client: MagicMock,
+) -> None:
+    """Test project metadata is read from the cached project object."""
+    project = _project(mock_gitlab_client)
+    project.id = 42
+    project.path_with_namespace = "group/project"
+    project.default_branch = "main"
+    project.web_url = "https://gitlab.example.com/group/project"
+
+    metadata = gitlab_api.get_project_metadata()
+
+    assert metadata == RepoProjectMetadata(
+        id=42,
+        path_with_namespace="group/project",
+        default_branch="main",
+        web_url="https://gitlab.example.com/group/project",
+    )
+
+
+def test_get_project_metadata_without_default_branch(
+    gitlab_api: GitLabRepoApi,
+    mock_gitlab_client: MagicMock,
+) -> None:
+    """Test a project without a default branch raises."""
+    _project(mock_gitlab_client).default_branch = None
+
+    with pytest.raises(ValueError, match="default branch"):
+        gitlab_api.get_project_metadata()
+
+
+def test_get_repository_tree(
+    gitlab_api: GitLabRepoApi,
+    mock_gitlab_client: MagicMock,
+) -> None:
+    """Test repository tree items are mapped to typed models."""
+    _project(mock_gitlab_client).repository_tree.return_value = [
+        {"path": "OWNERS", "type": "blob", "id": "abc123"},
+        {"path": "src", "type": "tree", "id": "def456"},
+    ]
+
+    tree = gitlab_api.get_repository_tree(ref="main", recursive=True)
+
+    assert tree == [
+        RepoTreeItem(path="OWNERS", type="blob", sha="abc123"),
+        RepoTreeItem(path="src", type="tree", sha="def456"),
+    ]
+    _project(mock_gitlab_client).repository_tree.assert_called_once_with(
+        ref="main",
+        recursive=True,
+        per_page=100,
+        pagination="keyset",
+        get_all=True,
+    )
+
+
+def test_get_ref_commit_sha(
+    gitlab_api: GitLabRepoApi,
+    mock_gitlab_client: MagicMock,
+) -> None:
+    """Test the tip commit SHA is read from the ref."""
+    _project(mock_gitlab_client).commits.list.return_value = [
+        SimpleNamespace(id="abc123")
+    ]
+
+    assert gitlab_api.get_ref_commit_sha("main") == "abc123"
+    _project(mock_gitlab_client).commits.list.assert_called_once_with(
+        ref_name="main", per_page=1
+    )
+
+
+def test_get_ref_commit_sha_without_commits(
+    gitlab_api: GitLabRepoApi,
+    mock_gitlab_client: MagicMock,
+) -> None:
+    """Test an empty ref raises."""
+    _project(mock_gitlab_client).commits.list.return_value = []
+
+    with pytest.raises(ValueError, match="no commits"):
+        gitlab_api.get_ref_commit_sha("empty")
+
+
+def test_list_open_merge_requests(
+    gitlab_api: GitLabRepoApi,
+    mock_gitlab_client: MagicMock,
+) -> None:
+    """Test open merge requests are mapped to typed models."""
+    merge_request = MagicMock()
+    merge_request.iid = 7
+    merge_request.title = "Update config"
+    merge_request.web_url = "https://gitlab.example.com/group/project/-/mr/7"
+    merge_request.labels = ["bot/approved"]
+    merge_request.author = {"username": "alice"}
+    merge_request.description = "body"
+    merge_request.created_at = "2026-01-02T03:04:05.000Z"
+    merge_request.state = "opened"
+    _project(mock_gitlab_client).mergerequests.list.return_value = [merge_request]
+
+    result = gitlab_api.list_open_merge_requests()
+
+    assert result == [
+        MergeRequest(
+            iid=7,
+            title="Update config",
+            web_url="https://gitlab.example.com/group/project/-/mr/7",
+            labels=["bot/approved"],
+            author_username="alice",
+            description="body",
+            created_at=datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC),
+            state=MergeRequestState.OPENED,
+        )
+    ]
+    _project(mock_gitlab_client).mergerequests.list.assert_called_once_with(
+        state="opened",
+        iterator=True,
+        per_page=100,
+    )
+
+
+def test_get_latest_commit_created_at(
+    gitlab_api: GitLabRepoApi,
+    mock_gitlab_client: MagicMock,
+) -> None:
+    """Test the newest commit timestamp is returned regardless of order."""
+    merge_request = _project(mock_gitlab_client).mergerequests.get.return_value
+    merge_request.commits.return_value = [
+        SimpleNamespace(created_at="2026-01-01T00:00:00.000Z"),
+        SimpleNamespace(created_at="2026-01-03T12:00:00.000Z"),
+        SimpleNamespace(created_at="2026-01-02T00:00:00.000Z"),
+    ]
+
+    created_at = gitlab_api.get_latest_commit_created_at(7)
+
+    assert created_at == datetime(2026, 1, 3, 12, 0, 0, tzinfo=UTC)
+
+
+def test_get_latest_commit_created_at_without_commits(
+    gitlab_api: GitLabRepoApi,
+    mock_gitlab_client: MagicMock,
+) -> None:
+    """Test an empty merge request returns None."""
+    merge_request = _project(mock_gitlab_client).mergerequests.get.return_value
+    merge_request.commits.return_value = []
+
+    assert gitlab_api.get_latest_commit_created_at(7) is None
+
+
+def test_get_changed_paths(
+    gitlab_api: GitLabRepoApi,
+    mock_gitlab_client: MagicMock,
+) -> None:
+    """Test changed paths include both sides and are deduplicated."""
+    merge_request = _project(mock_gitlab_client).mergerequests.get.return_value
+    merge_request.changes.return_value = {
+        "changes": [
+            {"old_path": "b.txt", "new_path": "c.txt"},
+            {"old_path": "a.txt", "new_path": "b.txt"},
+        ]
+    }
+
+    assert gitlab_api.get_changed_paths(7) == ["a.txt", "b.txt", "c.txt"]
+
+
+def test_list_notes_excludes_system_notes(
+    gitlab_api: GitLabRepoApi,
+    mock_gitlab_client: MagicMock,
+) -> None:
+    """Test system notes are filtered out."""
+    note = MagicMock()
+    note.id = 11
+    note.author = {"username": "alice"}
+    note.body = "/lgtm"
+    note.created_at = "2026-01-02T03:04:05.000Z"
+    note.system = False
+
+    system_note = MagicMock()
+    system_note.system = True
+
+    merge_request = _project(mock_gitlab_client).mergerequests.get.return_value
+    merge_request.notes.list.return_value = [note, system_note]
+
+    notes = gitlab_api.list_notes(7)
+
+    assert len(notes) == 1
+    assert notes[0].id == 11
+    assert notes[0].author_username == "alice"
+    assert notes[0].body == "/lgtm"
+    assert notes[0].created_at == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    merge_request.notes.list.assert_called_once_with(iterator=True, per_page=100)
+
+
+def test_current_username(
+    gitlab_api: GitLabRepoApi,
+    mock_gitlab_client: MagicMock,
+) -> None:
+    """Test the authenticated username is returned."""
+    mock_gitlab_client.return_value.user.username = "qontract-bot"
+
+    assert gitlab_api.current_username() == "qontract-bot"
+
+
+def test_add_label_when_absent(
+    gitlab_api: GitLabRepoApi,
+    mock_gitlab_client: MagicMock,
+) -> None:
+    """Test adding a label refreshes the MR and saves it."""
+    merge_request = _project(mock_gitlab_client).mergerequests.get.return_value
+    merge_request.labels = ["existing"]
+
+    gitlab_api.add_label(7, "bot/approved")
+
+    assert merge_request.labels == ["existing", "bot/approved"]
+    merge_request.save.assert_called_once()
+
+
+def test_add_label_when_present(
+    gitlab_api: GitLabRepoApi,
+    mock_gitlab_client: MagicMock,
+) -> None:
+    """Test adding an existing label is a no-op."""
+    merge_request = _project(mock_gitlab_client).mergerequests.get.return_value
+    merge_request.labels = ["bot/approved"]
+
+    gitlab_api.add_label(7, "bot/approved")
+
+    merge_request.save.assert_not_called()
+
+
+def test_remove_label_when_present(
+    gitlab_api: GitLabRepoApi,
+    mock_gitlab_client: MagicMock,
+) -> None:
+    """Test removing a label refreshes the MR and saves it."""
+    merge_request = _project(mock_gitlab_client).mergerequests.get.return_value
+    merge_request.labels = ["existing", "bot/approved"]
+
+    gitlab_api.remove_label(7, "bot/approved")
+
+    assert merge_request.labels == ["existing"]
+    merge_request.save.assert_called_once()
+
+
+def test_remove_label_when_absent(
+    gitlab_api: GitLabRepoApi,
+    mock_gitlab_client: MagicMock,
+) -> None:
+    """Test removing a missing label is a no-op."""
+    merge_request = _project(mock_gitlab_client).mergerequests.get.return_value
+    merge_request.labels = ["existing"]
+
+    gitlab_api.remove_label(7, "bot/approved")
+
+    merge_request.save.assert_not_called()
+
+
+def test_create_note(
+    gitlab_api: GitLabRepoApi,
+    mock_gitlab_client: MagicMock,
+) -> None:
+    """Test creating a merge request note."""
+    merge_request = _project(mock_gitlab_client).mergerequests.get.return_value
+
+    gitlab_api.create_note(7, "[OWNERS] report")
+
+    merge_request.notes.create.assert_called_once_with({"body": "[OWNERS] report"})
+
+
+def test_delete_note(
+    gitlab_api: GitLabRepoApi,
+    mock_gitlab_client: MagicMock,
+) -> None:
+    """Test deleting a merge request note."""
+    merge_request = _project(mock_gitlab_client).mergerequests.get.return_value
+
+    gitlab_api.delete_note(7, 11)
+
+    merge_request.notes.delete.assert_called_once_with(11)

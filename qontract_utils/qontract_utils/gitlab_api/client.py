@@ -154,6 +154,17 @@ class GitlabApi:
         )
 
     @invoke_with_hooks(
+        lambda self: GitlabApiCallContext(method="group_exists", url=self.url)
+    )
+    def group_exists(self, group_name: str) -> bool:
+        """Return whether a group path exists without listing its projects."""
+        try:
+            self._gitlab.groups.get(group_name)
+        except gitlab.GitlabGetError:
+            return False
+        return True
+
+    @invoke_with_hooks(
         lambda self: GitlabApiCallContext(method="create_project", url=self.url)
     )
     def create_project(self, group_id: int, name: str) -> GitlabProject:

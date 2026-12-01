@@ -4,10 +4,18 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from qontract_utils.vcs.models import RepoOwners
+from qontract_utils.vcs.models import RepoOwners, RepoOwnersMap
 from qontract_utils.vcs.owners_parser import OwnersParser
+from qontract_utils.vcs.repo_owners import build_owners_map
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
+    from qontract_utils.vcs.models import (
+        MergeRequest,
+        MergeRequestNote,
+        RepoProjectMetadata,
+    )
     from qontract_utils.vcs.provider_protocol import CreateMergeRequestInput
 
     from qontract_api.cache import CacheBackend
@@ -44,6 +52,8 @@ class VCSWorkspaceClient:
         provider_factory: VCSProviderFactory,
         cache: CacheBackend,
         settings: Settings,
+        *,
+        ssl_verify: bool = True,
     ) -> None:
         """Initialize VCS workspace client.
 
@@ -52,13 +62,16 @@ class VCSWorkspaceClient:
             provider_factory: VCS provider factory (dependency injection)
             cache: Cache backend
             settings: Application settings
+            ssl_verify: Whether to verify the VCS server's TLS certificate
         """
         self.repo_url = repo_url
         self._cache = cache
         self._settings = settings
 
         # Provider factory creates API client with rate limiting
-        self._api_client, provider_name = provider_factory.create_api_client(repo_url)
+        self._api_client, provider_name = provider_factory.create_api_client(
+            repo_url, ssl_verify=ssl_verify
+        )
 
         self.provider_name = provider_name
 
@@ -104,6 +117,30 @@ class VCSWorkspaceClient:
 
             return owners
 
+    def get_owners_map(self, ref: str) -> RepoOwnersMap:
+        """Get the recursive OWNERS map for a repository reference.
+
+        The whole map is cached under one key rather than each file, so a cache
+        hit costs one Redis read. Callers should pass a commit SHA so a new
+        commit produces a new key and stale approvals are impossible.
+        """
+        cache_key = f"vcs:owners_map:{self.repo_url}:{ref}"
+
+        if (cached := self._cache.get_obj(cache_key, RepoOwnersMap)) is not None:
+            return cached
+
+        with self._cache.lock(cache_key, timeout=30):
+            if (cached := self._cache.get_obj(cache_key, RepoOwnersMap)) is not None:
+                return cached
+
+            owners_map = self._fetch_owners_map(ref)
+            self._cache.set_obj(
+                cache_key,
+                owners_map,
+                ttl=self._settings.vcs.owners_cache_ttl,
+            )
+            return owners_map
+
     def find_merge_request(self, title: str) -> str | None:
         """Find an open merge request by title.
 
@@ -144,6 +181,50 @@ class VCSWorkspaceClient:
         """
         return self._api_client.get_file(path, ref=ref)
 
+    def get_project_metadata(self) -> RepoProjectMetadata:
+        """Return repository metadata, including the default branch."""
+        return self._api_client.get_project_metadata()
+
+    def get_ref_commit_sha(self, ref: str) -> str:
+        """Return the commit SHA at the tip of a ref."""
+        return self._api_client.get_ref_commit_sha(ref)
+
+    def list_open_merge_requests(self) -> list[MergeRequest]:
+        """List open merge requests."""
+        return self._api_client.list_open_merge_requests()
+
+    def get_latest_commit_created_at(self, iid: int) -> datetime | None:
+        """Return the newest commit timestamp on a merge request."""
+        return self._api_client.get_latest_commit_created_at(iid)
+
+    def get_changed_paths(self, iid: int) -> list[str]:
+        """Return the files changed by a merge request."""
+        return self._api_client.get_changed_paths(iid)
+
+    def list_notes(self, iid: int) -> list[MergeRequestNote]:
+        """Return non-system notes on a merge request."""
+        return self._api_client.list_notes(iid)
+
+    def current_username(self) -> str:
+        """Return the authenticated VCS username."""
+        return self._api_client.current_username()
+
+    def add_label(self, iid: int, label: str) -> None:
+        """Add a label to a merge request."""
+        self._api_client.add_label(iid, label)
+
+    def remove_label(self, iid: int, label: str) -> None:
+        """Remove a label from a merge request."""
+        self._api_client.remove_label(iid, label)
+
+    def create_note(self, iid: int, body: str) -> None:
+        """Create a note on a merge request."""
+        self._api_client.create_note(iid, body)
+
+    def delete_note(self, iid: int, note_id: int) -> None:
+        """Delete a note from a merge request."""
+        self._api_client.delete_note(iid, note_id)
+
     def _fetch_owners(self, owners_file: str, ref: str) -> RepoOwners:
         """Fetch OWNERS data from VCS API.
 
@@ -156,3 +237,7 @@ class VCSWorkspaceClient:
         """
         parser = OwnersParser(vcs_client=self._api_client, ref=ref)
         return parser.get_owners(owners_file)
+
+    def _fetch_owners_map(self, ref: str) -> RepoOwnersMap:
+        """Build the recursive OWNERS map from the VCS API."""
+        return build_owners_map(self._api_client, ref=ref)

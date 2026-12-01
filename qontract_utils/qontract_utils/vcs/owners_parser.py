@@ -10,15 +10,22 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import Protocol
 
 from qontract_utils.ruamel import create_ruamel_instance, yaml
 from qontract_utils.vcs.models import OwnersFileData, RepoOwners
 
-if TYPE_CHECKING:
-    from qontract_utils.vcs.provider_protocol import VCSApiProtocol
-
 logger = logging.getLogger(__name__)
+
+
+class OwnersFileSourceProtocol(Protocol):
+    """Minimal VCS client surface needed to read OWNERS files."""
+
+    repo_url: str
+
+    def get_file(self, path: str, ref: str) -> str | None:
+        """Fetch a file's content at ``ref``."""
+        ...
 
 
 class OwnersParser:
@@ -35,7 +42,7 @@ class OwnersParser:
 
     def __init__(
         self,
-        vcs_client: VCSApiProtocol,
+        vcs_client: OwnersFileSourceProtocol,
         ref: str = "master",
         yaml_client: Callable[..., yaml.YAML] | None = None,
     ) -> None:
@@ -60,16 +67,32 @@ class OwnersParser:
             All exception handling is done here. Private methods will raise
             exceptions that are caught and logged with repo_url context.
         """
+        owners = self.parse_owners_file(owners_file)
+        return owners if owners is not None else RepoOwners(approvers=[], reviewers=[])
+
+    def parse_owners_file(self, owners_file: str = "/OWNERS") -> RepoOwners | None:
+        """Parse an OWNERS file, distinguishing failure from an empty file.
+
+        Args:
+            owners_file: Path to OWNERS file (default: "/OWNERS")
+
+        Returns:
+            RepoOwners when the file exists and parses, otherwise None. A file
+            that exists but defines no approvers or reviewers returns an empty
+            RepoOwners. Callers that build a per-directory map use None to skip
+            the directory instead of shadowing inherited owners with an empty
+            entry.
+        """
         owners_file = owners_file.lstrip("/")
         try:
             raw_owners = self._vcs_client.get_file(path=owners_file, ref=self._ref)
             if not raw_owners:
-                return RepoOwners(approvers=[], reviewers=[])
+                return None
         except Exception as e:  # ruff: ignore[blind-except]
             logger.warning(
                 f"Non-parsable OWNERS file: {self._repo_url}/{owners_file} - {e}"
             )
-            return RepoOwners(approvers=[], reviewers=[])
+            return None
 
         try:
             owners_data = self._parse_owners_file(raw_owners)
@@ -85,7 +108,7 @@ class OwnersParser:
             logger.warning(
                 f"Non-parsable OWNERS_ALIAS file: {self._repo_url}/OWNERS_ALIASES - {e}"
             )
-            return RepoOwners(approvers=[], reviewers=[])
+            return None
 
     def _parse_owners_file(self, content: str) -> OwnersFileData:
         """Parse OWNERS file YAML content.

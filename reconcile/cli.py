@@ -2723,6 +2723,20 @@ def gitlab_members_api(ctx: click.Context) -> None:
     )
 
 
+@integration.command(short_help="Manage GitLab OWNERS approvals via qontract-api.")
+@click.pass_context
+def gitlab_owners_api(ctx: click.Context) -> None:
+    from reconcile.gitlab_owners_api import (
+        GitlabOwnersIntegration,
+        GitlabOwnersIntegrationParams,
+    )
+
+    run_class_integration(
+        integration=GitlabOwnersIntegration(GitlabOwnersIntegrationParams()),
+        ctx=ctx,
+    )
+
+
 @integration.command(short_help="Manage membership in OpenShift groups via OCM.")
 @threaded()
 @click.pass_context
