@@ -7,11 +7,15 @@ query SlackWebhooks {
       channel
       targets {
         type
-        path
-        field
-        project
-        name
-        variable
+        ... on SlackWorkspaceIncomingWebhookVaultSecretTarget_v1 {
+          path
+          field
+        }
+        ... on SlackWorkspaceIncomingWebhookHcpTerraformVariableSetTarget_v1 {
+          project
+          name
+          variable
+        }
       }
     }
   }

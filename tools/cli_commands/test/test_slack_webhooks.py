@@ -34,14 +34,9 @@ def inventory() -> dict[str, Any]:
                                 "type": "vault-secret",
                                 "path": "app-sre/integrations-input/slack-webhooks",
                                 "field": "sd-app-sre-alert",
-                                "project": None,
-                                "name": None,
-                                "variable": None,
                             },
                             {
                                 "type": "hcp-terraform-variable-set",
-                                "path": None,
-                                "field": None,
                                 "project": "meta-app-sre",
                                 "name": "app-sre-notification-url",
                                 "variable": "notification_url",
@@ -55,9 +50,6 @@ def inventory() -> dict[str, Any]:
                                 "type": "vault-secret",
                                 "path": "app-sre/integrations-input/slack-webhooks",
                                 "field": "sd-app-sre-alert-stg",
-                                "project": None,
-                                "name": None,
-                                "variable": None,
                             }
                         ],
                     },
@@ -477,17 +469,11 @@ def test_sync_writes_each_vault_secret_after_reading_it(tmp_path: Any) -> None:
                 "type": "vault-secret",
                 "path": path_a,
                 "field": "sd-app-sre-alert",
-                "project": None,
-                "name": None,
-                "variable": None,
             },
             {
                 "type": "vault-secret",
                 "path": path_b,
                 "field": "sd-app-sre-alert",
-                "project": None,
-                "name": None,
-                "variable": None,
             },
         ]
         payload["slack_workspaces"][0]["incomingWebhooks"][1]["targets"][0]["path"] = (

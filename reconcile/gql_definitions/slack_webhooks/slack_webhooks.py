@@ -26,11 +26,15 @@ query SlackWebhooks {
       channel
       targets {
         type
-        path
-        field
-        project
-        name
-        variable
+        ... on SlackWorkspaceIncomingWebhookVaultSecretTarget_v1 {
+          path
+          field
+        }
+        ... on SlackWorkspaceIncomingWebhookHcpTerraformVariableSetTarget_v1 {
+          project
+          name
+          variable
+        }
       }
     }
   }
@@ -46,16 +50,22 @@ class ConfiguredBaseModel(BaseModel):
 
 class SlackWorkspaceIncomingWebhookTargetV1(ConfiguredBaseModel):
     q_type: str = Field(..., alias="type")
-    path: Optional[str] = Field(..., alias="path")
-    field: Optional[str] = Field(..., alias="field")
-    project: Optional[str] = Field(..., alias="project")
-    name: Optional[str] = Field(..., alias="name")
-    variable: Optional[str] = Field(..., alias="variable")
+
+
+class SlackWorkspaceIncomingWebhookVaultSecretTargetV1(SlackWorkspaceIncomingWebhookTargetV1):
+    path: str = Field(..., alias="path")
+    field: str = Field(..., alias="field")
+
+
+class SlackWorkspaceIncomingWebhookHcpTerraformVariableSetTargetV1(SlackWorkspaceIncomingWebhookTargetV1):
+    project: str = Field(..., alias="project")
+    name: str = Field(..., alias="name")
+    variable: str = Field(..., alias="variable")
 
 
 class SlackWorkspaceIncomingWebhookV1(ConfiguredBaseModel):
     channel: str = Field(..., alias="channel")
-    targets: list[SlackWorkspaceIncomingWebhookTargetV1] = Field(..., alias="targets")
+    targets: list[Union[SlackWorkspaceIncomingWebhookHcpTerraformVariableSetTargetV1, SlackWorkspaceIncomingWebhookVaultSecretTargetV1, SlackWorkspaceIncomingWebhookTargetV1]] = Field(..., alias="targets")
 
 
 class SlackWorkspaceV1(ConfiguredBaseModel):

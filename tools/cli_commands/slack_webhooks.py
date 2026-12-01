@@ -9,14 +9,15 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
+from reconcile.gql_definitions.slack_webhooks.slack_webhooks import (
+    SlackWorkspaceIncomingWebhookHcpTerraformVariableSetTargetV1,
+    SlackWorkspaceIncomingWebhookTargetV1,
+    SlackWorkspaceIncomingWebhookVaultSecretTargetV1,
+)
 from reconcile.typed_queries.slack_webhooks import get_slack_webhooks
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    from reconcile.gql_definitions.slack_webhooks.slack_webhooks import (
-        SlackWorkspaceIncomingWebhookTargetV1,
-    )
 
 
 class SlackWebhookSyncError(Exception):
@@ -219,30 +220,18 @@ class SlackWebhookSyncCommand:
 
     @staticmethod
     def _parse_target(target: SlackWorkspaceIncomingWebhookTargetV1) -> Target:
-        match target.q_type:
-            case "vault-secret":
-                path = target.path
-                field = target.field
-                if not path or not field:
-                    raise SlackWebhookSyncError(
-                        "vault-secret target needs path and field"
-                    )
-                return VaultTarget(path=path, field=field)
-            case "hcp-terraform-variable-set":
-                project = target.project
-                name = target.name
-                variable = target.variable
-                if not project or not name or not variable:
-                    raise SlackWebhookSyncError(
-                        "hcp-terraform-variable-set target needs "
-                        "project, name, and variable"
-                    )
+        match target:
+            case SlackWorkspaceIncomingWebhookVaultSecretTargetV1():
+                return VaultTarget(path=target.path, field=target.field)
+            case SlackWorkspaceIncomingWebhookHcpTerraformVariableSetTargetV1():
                 return HcpTerraformVariableSetTarget(
-                    project=project, name=name, variable=variable
+                    project=target.project,
+                    name=target.name,
+                    variable=target.variable,
                 )
-            case target_type:
+            case _:
                 raise SlackWebhookSyncError(
-                    f"unsupported webhook target type: {target_type}"
+                    f"unsupported webhook target type: {target.q_type}"
                 )
 
     @staticmethod
