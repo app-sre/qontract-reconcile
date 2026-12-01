@@ -5187,23 +5187,56 @@ def _counter_total(counter: Any) -> float:
     )
 
 
-def test_skip_ci_filter_fail_open_label_events_increments_counter() -> None:
-    """Unreadable label events keep the pipelines and count as fail-open."""
+def _fail_open_pipelines(stage: str) -> list[Mock]:
+    if stage == "commit":
+        return [
+            _pipeline(PipelineStatus.FAILED, "sha-1"),
+            _pipeline(PipelineStatus.SUCCESS, "sha-2"),
+        ]
+    return [_pipeline(PipelineStatus.RUNNING, "head")]
+
+
+def _arm_fail_open(gl: Mock, stage: str) -> None:
+    """Break one classification lookup so the filter fails open."""
+    if stage == "label_events":
+        gl.get_merge_request_label_events.side_effect = GitlabGetError(
+            response_code=500
+        )
+        return
+    gl.get_merge_request_label_events.return_value = _one_group_events()
+    if stage == "bot_email":
+        gl.user = Mock()
+    else:
+        gl.get_commit.side_effect = GitlabGetError(response_code=500)
+
+
+@pytest.mark.parametrize(
+    "stage,expected_increment",
+    [
+        pytest.param("label_events", 1, id="label-events"),
+        pytest.param("bot_email", 1, id="bot-email"),
+        pytest.param("commit", 2, id="commit"),
+    ],
+)
+def test_skip_ci_filter_fail_open_increments_counter(
+    stage: str,
+    expected_increment: int,
+) -> None:
+    """An unreadable lookup keeps the pipelines and counts once per pipeline.
+
+    The stage label names the lookup that failed open; the commit arm has two.
+    """
     mr = _make_merge_mr(11, ["approved", "omm-pending"], sha="head")
     gl = _make_omm_gl()
-    gl.get_merge_request_label_events.side_effect = GitlabGetError(response_code=500)
-    pipelines = [_pipeline(PipelineStatus.RUNNING, "head")]
+    _arm_fail_open(gl, stage)
+    pipelines = _fail_open_pipelines(stage)
 
-    before = _counter_value(
-        skip_ci_filter_unavailable, project_id="3", stage="label_events"
-    )
+    before = _counter_value(skip_ci_filter_unavailable, project_id="3", stage=stage)
     kept = _without_skip_ci_bot_pipelines(gl, mr, pipelines)
-    after = _counter_value(
-        skip_ci_filter_unavailable, project_id="3", stage="label_events"
-    )
+    after = _counter_value(skip_ci_filter_unavailable, project_id="3", stage=stage)
 
     assert kept == pipelines
-    assert after - before == 1
+    assert after - before == expected_increment
 
 
 def test_skip_ci_filter_label_never_on_is_not_fail_open() -> None:
@@ -5230,45 +5263,6 @@ def test_skip_ci_filter_label_never_on_is_not_fail_open() -> None:
     assert after == before
 
 
-def test_skip_ci_filter_fail_open_bot_email_increments_counter() -> None:
-    """No usable bot committer email keeps the pipelines and counts."""
-    mr = _make_merge_mr(11, ["approved", "omm-pending"], sha="head")
-    gl = _make_omm_gl()
-    gl.get_merge_request_label_events.return_value = _one_group_events()
-    gl.user = Mock()
-    pipelines = [_pipeline(PipelineStatus.RUNNING, "head")]
-
-    before = _counter_value(
-        skip_ci_filter_unavailable, project_id="3", stage="bot_email"
-    )
-    kept = _without_skip_ci_bot_pipelines(gl, mr, pipelines)
-    after = _counter_value(
-        skip_ci_filter_unavailable, project_id="3", stage="bot_email"
-    )
-
-    assert kept == pipelines
-    assert after - before == 1
-
-
-def test_skip_ci_filter_fail_open_commit_increments_counter() -> None:
-    """An unreadable commit keeps that pipeline and counts per pipeline."""
-    mr = _make_merge_mr(11, ["approved", "omm-pending"], sha="head")
-    gl = _make_omm_gl()
-    gl.get_merge_request_label_events.return_value = _one_group_events()
-    gl.get_commit.side_effect = GitlabGetError(response_code=500)
-    pipelines = [
-        _pipeline(PipelineStatus.FAILED, "sha-1"),
-        _pipeline(PipelineStatus.SUCCESS, "sha-2"),
-    ]
-
-    before = _counter_value(skip_ci_filter_unavailable, project_id="3", stage="commit")
-    kept = _without_skip_ci_bot_pipelines(gl, mr, pipelines)
-    after = _counter_value(skip_ci_filter_unavailable, project_id="3", stage="commit")
-
-    assert kept == pipelines
-    assert after - before == 2
-
-
 def test_skip_ci_dropped_pipeline_increments_ignored_counter() -> None:
     """Each dropped bot pipeline counts once with its pipeline status."""
     mr = _make_merge_mr(11, ["approved", "omm-pending"], sha="skip-sha")
@@ -5288,32 +5282,24 @@ def test_skip_ci_dropped_pipeline_increments_ignored_counter() -> None:
         _pipeline(PipelineStatus.SUCCESS, "normal-sha"),
     ]
 
-    failed_before = _counter_value(
-        skip_ci_bot_pipelines_ignored, project_id="3", status="failed"
-    )
-    running_before = _counter_value(
-        skip_ci_bot_pipelines_ignored, project_id="3", status="running"
-    )
-    success_before = _counter_value(
-        skip_ci_bot_pipelines_ignored, project_id="3", status="success"
-    )
+    def _status_counts() -> dict[str, float]:
+        return {
+            status: _counter_value(
+                skip_ci_bot_pipelines_ignored, project_id="3", status=status
+            )
+            for status in ("failed", "running", "success")
+        }
+
+    before = _status_counts()
     fail_open_before = _counter_total(skip_ci_filter_unavailable)
     kept = _without_skip_ci_bot_pipelines(gl, mr, pipelines)
-    failed_after = _counter_value(
-        skip_ci_bot_pipelines_ignored, project_id="3", status="failed"
-    )
-    running_after = _counter_value(
-        skip_ci_bot_pipelines_ignored, project_id="3", status="running"
-    )
-    success_after = _counter_value(
-        skip_ci_bot_pipelines_ignored, project_id="3", status="success"
-    )
+    after = _status_counts()
     fail_open_after = _counter_total(skip_ci_filter_unavailable)
 
     assert [p.sha for p in kept] == ["normal-sha"]
-    assert failed_after - failed_before == 1
-    assert running_after - running_before == 1
-    assert success_after == success_before
+    assert after["failed"] - before["failed"] == 1
+    assert after["running"] - before["running"] == 1
+    assert after["success"] == before["success"]
     # A successful classification must not look like a fail-open.
     assert fail_open_after == fail_open_before
 
