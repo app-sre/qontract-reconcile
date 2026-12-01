@@ -1038,3 +1038,23 @@ def test_usable_sha_status_failed_outranks_unrecognized_status_reversed() -> Non
         _pipeline("manual", "sha1", source="merge_request_event"),
     ]
     assert usable_sha_status(pipelines, "sha1") == PipelineStatus.FAILED
+
+
+def test_usable_sha_status_canceled_outranks_unrecognized_status() -> None:
+    """CANCELED and unrecognized statuses (manual, scheduled, ...) share the
+    worst severity tier below FAILED: without a tie-break, row order decides
+    between them, and consumers that treat them differently (the OMM member
+    eject) would flip on API row order."""
+    pipelines = [
+        _pipeline("manual", "sha1", source="merge_request_event"),
+        _pipeline(PipelineStatus.CANCELED, "sha1", source="external"),
+    ]
+    assert usable_sha_status(pipelines, "sha1") == PipelineStatus.CANCELED
+
+
+def test_usable_sha_status_canceled_outranks_unrecognized_status_reversed() -> None:
+    pipelines = [
+        _pipeline(PipelineStatus.CANCELED, "sha1", source="external"),
+        _pipeline("manual", "sha1", source="merge_request_event"),
+    ]
+    assert usable_sha_status(pipelines, "sha1") == PipelineStatus.CANCELED

@@ -155,9 +155,11 @@ def usable_sha_status(pipelines: list[Any], sha: str) -> Any:
     usable.
 
     FAILED outranks every other status sharing the worst severity tier
-    (canceled, unrecognized): max() keeps the first item of the maximal key,
-    so without this rule a canceled or manual pipeline listed before a failed
-    one would mask the failure for consumers that treat those differently.
+    (canceled, unrecognized), and CANCELED outranks the unrecognized ones:
+    max() keeps the first item of the maximal key, so without these rules
+    a canceled or manual pipeline listed before a failed one would mask
+    the failure, and row order could flip consumers that treat canceled
+    and unrecognized statuses differently (e.g. the OMM member eject).
     """
     statuses = [
         getattr(p, "status", None)
@@ -170,6 +172,8 @@ def usable_sha_status(pipelines: list[Any], sha: str) -> Any:
         return None
     if PipelineStatus.FAILED in statuses:
         return PipelineStatus.FAILED
+    if PipelineStatus.CANCELED in statuses:
+        return PipelineStatus.CANCELED
     return max(statuses, key=pipeline_status_severity)
 
 
