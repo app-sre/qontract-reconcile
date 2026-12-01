@@ -947,6 +947,59 @@ def test_rebase_masked_failure_does_not_consume_slot(
     assert merge_requests[2].rebase.call_count == 1
 
 
+def test_rebase_running_pipeline_holds_slot_despite_older_manual(
+    mocker: MockerFixture, gitlab_api: Mock, state: Mock
+) -> None:
+    """A newest RUNNING pipeline keeps its active slot even when an older
+    same-sha row is terminal-but-not-failed (manual): worst-status
+    aggregation alone would release the slot while CI is still in flight."""
+    pipelines = [
+        _pipeline(PipelineStatus.RUNNING, "sha-1", source="external"),
+        _pipeline("manual", "sha-1", source="merge_request_event"),
+    ]
+    merge_requests = [_make_rebase_mr(1), _make_rebase_mr(2), _make_rebase_mr(3)]
+
+    _call_rebase(
+        mocker,
+        gitlab_api,
+        state,
+        merge_requests,
+        rebase_limit=2,
+        rebased_iids={1},
+        pipelines={1: pipelines},
+    )
+
+    assert merge_requests[0].rebase.call_count == 0
+    assert merge_requests[1].rebase.call_count == 1
+    assert merge_requests[2].rebase.call_count == 0
+
+
+def test_rebase_running_pipeline_holds_slot_despite_older_failure(
+    mocker: MockerFixture, gitlab_api: Mock, state: Mock
+) -> None:
+    """An in-flight retry holds its slot even though an older same-sha
+    pipeline already failed: the runner capacity is consumed either way."""
+    pipelines = [
+        _pipeline(PipelineStatus.RUNNING, "sha-1", source="external"),
+        _pipeline(PipelineStatus.FAILED, "sha-1", source="merge_request_event"),
+    ]
+    merge_requests = [_make_rebase_mr(1), _make_rebase_mr(2), _make_rebase_mr(3)]
+
+    _call_rebase(
+        mocker,
+        gitlab_api,
+        state,
+        merge_requests,
+        rebase_limit=2,
+        rebased_iids={1},
+        pipelines={1: pipelines},
+    )
+
+    assert merge_requests[0].rebase.call_count == 0
+    assert merge_requests[1].rebase.call_count == 1
+    assert merge_requests[2].rebase.call_count == 0
+
+
 def test_rebase_push_shell_still_counts_active(
     mocker: MockerFixture, gitlab_api: Mock, state: Mock
 ) -> None:

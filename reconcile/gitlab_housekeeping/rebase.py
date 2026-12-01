@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
     from gitlab.v4.objects import (
         ProjectMergeRequest,
+        ProjectMergeRequestPipeline,
     )
 
     from reconcile.utils.gitlab_api import GitLabApi
@@ -126,6 +127,34 @@ def _should_skip_for_running_pipeline(pipelines: list, wait_for_pipeline: bool) 
     return any(p.status == PipelineStatus.RUNNING for p in pipelines)
 
 
+def _sha_holds_rebase_slot(pipelines: list[ProjectMergeRequestPipeline]) -> bool:
+    """True when the newest row's sha still occupies a rebase slot.
+
+    The sha holds a slot while any of its pipelines is in flight, or when
+    its decided status is running/pending/success - green and waiting to
+    merge. Worst status alone is not enough: an older terminal row
+    (manual, canceled, failed) at the same sha must not mask a newest row
+    that is still running (APPSRE-15816 sibling site). A concluded failure
+    holds no slot - that is the green-masks-red fix - and push-shell rows
+    at pipelines[0], not pre-filtered here, keep their pre-fix accounting
+    via the ``or`` fallback.
+    """
+    if not pipelines:
+        return False
+    newest_sha = pipelines[0].sha
+    if any(
+        p.status in {PipelineStatus.RUNNING, PipelineStatus.PENDING}
+        for p in pipelines
+        if p.sha == newest_sha
+    ):
+        return True
+    return (usable_sha_status(pipelines, newest_sha) or pipelines[0].status) in {
+        PipelineStatus.RUNNING,
+        PipelineStatus.PENDING,
+        PipelineStatus.SUCCESS,
+    }
+
+
 def _rebase_merge_requests_active_cap(
     dry_run: bool,
     gl: GitLabApi,
@@ -163,18 +192,9 @@ def _rebase_merge_requests_active_cap(
         pipelines = [p for p in pipelines if p.status != PipelineStatus.SKIPPED]
         fresh_mr = gl.get_merge_request(mr.iid)
         if is_rebased(fresh_mr, gl):
-            # Worst status at the newest row's sha: a green pipeline from
-            # another CI source at the same sha must not keep a failed MR
-            # counted as an active slot (APPSRE-15816 sibling site). The
-            # ``or`` fallback keeps push-shell rows at pipelines[0] - not
-            # pre-filtered here - accounted as before.
-            if pipelines and (
-                usable_sha_status(pipelines, pipelines[0].sha) or pipelines[0].status
-            ) in {
-                PipelineStatus.RUNNING,
-                PipelineStatus.PENDING,
-                PipelineStatus.SUCCESS,
-            }:
+            # Worst status at the newest row's sha, but in-flight pipelines
+            # always hold their slot: see _sha_holds_rebase_slot.
+            if _sha_holds_rebase_slot(pipelines):
                 already_active += 1
             continue
 
