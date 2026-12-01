@@ -3,7 +3,7 @@
 from unittest.mock import MagicMock
 
 import pytest
-from qontract_utils.vcs.models import RepoOwners
+from qontract_utils.vcs.models import RepoOwners, RepoOwnersMap
 from qontract_utils.vcs.provider_protocol import (
     CreateMergeRequestInput,
     FileAction,
@@ -87,7 +87,7 @@ def test_github_client_initialization(
     assert github_client.repo_url == "https://github.com/test-org/test-repo"
     assert github_client.provider_name == "github"
     mock_provider_factory.create_api_client.assert_called_once_with(
-        "https://github.com/test-org/test-repo"
+        "https://github.com/test-org/test-repo", ssl_verify=True
     )
 
 
@@ -373,3 +373,110 @@ def test_get_file_returns_none_when_not_found(
     result = github_client.get_file(path="nonexistent.yml", ref="master")
 
     assert result is None
+
+
+def test_ssl_verify_forwarded_to_provider_factory(
+    mock_provider_factory: MagicMock,
+    mock_cache: MagicMock,
+    settings: Settings,
+) -> None:
+    """Test the per-instance TLS setting reaches the provider factory."""
+    VCSWorkspaceClient(
+        repo_url="https://gitlab.example.com/group/project",
+        provider_factory=mock_provider_factory,
+        cache=mock_cache,
+        settings=settings,
+        ssl_verify=False,
+    )
+
+    mock_provider_factory.create_api_client.assert_called_once_with(
+        "https://gitlab.example.com/group/project", ssl_verify=False
+    )
+
+
+def test_get_owners_map_cache_hit(
+    github_client: VCSWorkspaceClient,
+    mock_cache: MagicMock,
+) -> None:
+    """Test get_owners_map returns the cached map without a build."""
+    cached = RepoOwnersMap(owners={".": RepoOwners(approvers=["root"])})
+    mock_cache.get_obj.return_value = cached
+
+    result = github_client.get_owners_map("abc123")
+
+    assert result == cached
+    mock_cache.get_obj.assert_called_once_with(
+        "vcs:owners_map:https://github.com/test-org/test-repo:abc123",
+        RepoOwnersMap,
+    )
+    mock_cache.lock.assert_not_called()
+
+
+def test_get_owners_map_cache_miss_builds_and_stores(
+    github_client: VCSWorkspaceClient,
+    mock_cache: MagicMock,
+    settings: Settings,
+) -> None:
+    """Test get_owners_map builds and caches on a miss."""
+    owners_map = RepoOwnersMap(owners={"src": RepoOwners(approvers=["alice"])})
+    github_client._fetch_owners_map = MagicMock(  # type: ignore[method-assign]
+        return_value=owners_map
+    )
+
+    result = github_client.get_owners_map("abc123")
+
+    assert result == owners_map
+    github_client._fetch_owners_map.assert_called_once_with("abc123")
+    mock_cache.set_obj.assert_called_once_with(
+        "vcs:owners_map:https://github.com/test-org/test-repo:abc123",
+        owners_map,
+        ttl=settings.vcs.owners_cache_ttl,
+    )
+
+
+def test_get_owners_map_double_check_after_lock(
+    github_client: VCSWorkspaceClient,
+    mock_cache: MagicMock,
+) -> None:
+    """Test get_owners_map returns a map populated while waiting for the lock."""
+    cached = RepoOwnersMap(owners={".": RepoOwners(approvers=["cached"])})
+    mock_cache.get_obj.side_effect = [None, cached]
+
+    result = github_client.get_owners_map("abc123")
+
+    assert result == cached
+    mock_cache.set_obj.assert_not_called()
+
+
+def test_list_open_merge_requests_delegates_to_api_client(
+    github_client: VCSWorkspaceClient,
+    mock_provider_factory: MagicMock,
+) -> None:
+    """Test open merge request listing is delegated."""
+    api_client = mock_provider_factory.create_api_client.return_value[0]
+    api_client.list_open_merge_requests.return_value = ["mr"]
+
+    assert github_client.list_open_merge_requests() == ["mr"]
+
+
+def test_add_label_delegates_to_api_client(
+    github_client: VCSWorkspaceClient,
+    mock_provider_factory: MagicMock,
+) -> None:
+    """Test label mutation is delegated."""
+    api_client = mock_provider_factory.create_api_client.return_value[0]
+
+    github_client.add_label(7, "bot/approved")
+
+    api_client.add_label.assert_called_once_with(7, "bot/approved")
+
+
+def test_current_username_delegates_to_api_client(
+    github_client: VCSWorkspaceClient,
+    mock_provider_factory: MagicMock,
+) -> None:
+    """Test authenticated username lookup is delegated."""
+    api_client = mock_provider_factory.create_api_client.return_value[0]
+    api_client.current_username.return_value = "bot"
+
+    assert github_client.current_username() == "bot"
