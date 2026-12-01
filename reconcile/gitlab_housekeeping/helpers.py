@@ -86,7 +86,10 @@ omm_group_expanded = Counter(
 
 skip_ci_bot_pipelines_ignored = Counter(
     name="qontract_reconcile_skip_ci_bot_pipelines_ignored_total",
-    documentation="Skip-CI bot pipelines dropped by the OMM pipeline filter",
+    documentation=(
+        "Skip-CI filter drop decisions "
+        "(per pipeline row per filter pass; serial and OMM paths)"
+    ),
     labelnames=["project_id", "status"],
 )
 

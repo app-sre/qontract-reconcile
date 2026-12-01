@@ -360,6 +360,8 @@ def _without_skip_ci_bot_pipelines(
     project_id or string sha are kept unclassified: real GitLab pipeline rows
     always carry both, so this guard is defensive only.
     """
+    if not pipelines:
+        return pipelines
     intervals = _omm_pending_on_intervals(gl, mr)
     if intervals is None:
         skip_ci_filter_unavailable.labels(

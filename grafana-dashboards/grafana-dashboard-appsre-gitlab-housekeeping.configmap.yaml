@@ -595,7 +595,7 @@ data:
             "type": "prometheus",
             "uid": "$datasource"
           },
-          "description": "Rate of skip-CI bot pipelines dropped by the OMM filter (workaround doing its job when non-zero), rate of filter fail-open paths (a rise means the APPSRE-15342 failure mode may be back), and rate of OMM ejections with a pipeline_* reason. Non-zero ignore rate alone is healthy. Ejections are the user-visible symptom; ignores should lead them.",
+          "description": "Count of skip-CI filter drop decisions over the last 30m (workaround doing its job when non-zero), count of filter fail-open events (a rise means the APPSRE-15342 failure mode may be back), and count of OMM ejections with a pipeline_* reason. The ignore counter counts drop decisions, not unique pipelines: one pipeline row can be counted on each filter pass (serial and OMM paths). Non-zero ignore counts alone are healthy. Ejections are the user-visible symptom; ignores should lead them.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -675,7 +675,7 @@ data:
                 "uid": "$datasource"
               },
               "editorMode": "code",
-              "expr": "sum by (project_id, status) (increase(qontract_reconcile_skip_ci_bot_pipelines_ignored_total[30m]))",
+              "expr": "sum by (project_id, status) (increase(qontract_reconcile_skip_ci_bot_pipelines_ignored_total{project_id=\"13582\"}[30m]))",
               "legendFormat": "ignored project {{project_id}} {{status}}",
               "range": true,
               "refId": "ignored"
@@ -686,7 +686,7 @@ data:
                 "uid": "$datasource"
               },
               "editorMode": "code",
-              "expr": "sum by (project_id, stage) (increase(qontract_reconcile_skip_ci_filter_unavailable_total[30m]))",
+              "expr": "sum by (project_id, stage) (increase(qontract_reconcile_skip_ci_filter_unavailable_total{project_id=\"13582\"}[30m]))",
               "hide": false,
               "instant": false,
               "legendFormat": "fail-open project {{project_id}} {{stage}}",
@@ -699,7 +699,7 @@ data:
                 "uid": "$datasource"
               },
               "editorMode": "code",
-              "expr": "sum by (project_id, reason) (increase(qontract_reconcile_optimistic_merge_rejected_total{reason=~\"pipeline_(failed|canceled)\"}[30m]))",
+              "expr": "sum by (project_id, reason) (increase(qontract_reconcile_optimistic_merge_rejected_total{project_id=\"13582\", reason=~\"pipeline_(failed|canceled)\"}[30m]))",
               "hide": false,
               "instant": false,
               "legendFormat": "ejection project {{project_id}} {{reason}}",
