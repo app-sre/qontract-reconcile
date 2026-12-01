@@ -1262,8 +1262,21 @@ def test_merge_error_label_not_applied_in_dry_run(
 
 
 def _make_pipelines(statuses: list[str]) -> list[ProjectMergeRequestPipeline]:
-    """Create a list of mock pipelines from status strings."""
-    return [create_autospec(ProjectMergeRequestPipeline, status=s) for s in statuses]
+    """Create a list of mock pipelines from status strings, one sha per row."""
+    return [
+        create_autospec(ProjectMergeRequestPipeline, status=s, sha=f"sha{i}")
+        for i, s in enumerate(statuses)
+    ]
+
+
+def _make_sha_pipelines(
+    rows: list[tuple[str, str]],
+) -> list[ProjectMergeRequestPipeline]:
+    """Create a list of mock pipelines from (status, sha) pairs, newest first."""
+    return [
+        create_autospec(ProjectMergeRequestPipeline, status=status, sha=sha)
+        for status, sha in rows
+    ]
 
 
 def test_check_pipeline_health_all_failures() -> None:
@@ -1293,6 +1306,95 @@ def test_check_pipeline_health_mixed_with_success() -> None:
 def test_check_pipeline_health_insufficient_history() -> None:
     """Fewer pipelines than the limit is treated as healthy."""
     pipelines = _make_pipelines(["failed", "failed"])
+    assert check_pipeline_health(pipelines) is True
+
+
+def test_check_pipeline_health_green_pipeline_does_not_mask_failure_at_same_sha() -> (
+    None
+):
+    """A green pipeline from one CI source must not mask a failure from
+    another source at the same sha (APPSRE-15816). Three shas that each
+    failed on one source are three consecutive failures."""
+    pipelines = _make_sha_pipelines([
+        ("success", "sha3"),
+        ("failed", "sha3"),
+        ("success", "sha2"),
+        ("failed", "sha2"),
+        ("success", "sha1"),
+        ("failed", "sha1"),
+    ])
+    assert check_pipeline_health(pipelines) is False
+
+
+def test_check_pipeline_health_masked_failure_is_order_independent() -> None:
+    """Same dual-source history with the failed rows listed first: the
+    result must not depend on which pipeline the API happened to list first."""
+    pipelines = _make_sha_pipelines([
+        ("failed", "sha3"),
+        ("success", "sha3"),
+        ("failed", "sha2"),
+        ("success", "sha2"),
+        ("failed", "sha1"),
+        ("success", "sha1"),
+    ])
+    assert check_pipeline_health(pipelines) is False
+
+
+def test_check_pipeline_health_healthy_sha_breaks_streak() -> None:
+    """A sha where every source is green breaks the failure streak."""
+    pipelines = _make_sha_pipelines([
+        ("success", "sha3"),
+        ("success", "sha3"),
+        ("failed", "sha2"),
+        ("success", "sha2"),
+        ("failed", "sha1"),
+        ("failed", "sha1"),
+    ])
+    assert check_pipeline_health(pipelines) is True
+
+
+def test_check_pipeline_health_running_pipeline_at_failed_sha() -> None:
+    """A still-running source at a sha does not defer a terminal failure
+    from another source at the same sha."""
+    pipelines = _make_sha_pipelines([
+        ("running", "sha3"),
+        ("failed", "sha3"),
+        ("failed", "sha2"),
+        ("failed", "sha1"),
+    ])
+    assert check_pipeline_health(pipelines) is False
+
+
+def test_check_pipeline_health_canceled_sha_breaks_streak() -> None:
+    """A sha whose worst terminal status is canceled is not a failure."""
+    pipelines = _make_sha_pipelines([
+        ("canceled", "sha3"),
+        ("failed", "sha2"),
+        ("failed", "sha1"),
+    ])
+    assert check_pipeline_health(pipelines) is True
+
+
+def test_check_pipeline_health_skipped_sha_breaks_streak() -> None:
+    """A skipped pipeline at the newest sha is not a failure."""
+    pipelines = _make_sha_pipelines([
+        ("skipped", "sha3"),
+        ("failed", "sha2"),
+        ("failed", "sha1"),
+    ])
+    assert check_pipeline_health(pipelines) is True
+
+
+def test_check_pipeline_health_counts_shas_not_pipeline_rows() -> None:
+    """Five failed pipeline rows across only two shas are two consecutive
+    failures, not five: the window counts test cycles, not pipelines."""
+    pipelines = _make_sha_pipelines([
+        ("failed", "sha2"),
+        ("failed", "sha2"),
+        ("failed", "sha2"),
+        ("failed", "sha1"),
+        ("failed", "sha1"),
+    ])
     assert check_pipeline_health(pipelines) is True
 
 
@@ -1353,6 +1455,92 @@ def test_pipeline_error_label_auto_removed_on_recovery(
         "success",
         "failed",
         "failed",
+    ])
+
+    run_error_healthcheck(
+        dry_run=False,
+        gl=mocked_gl,
+        project_merge_requests=[mr],
+        consecutive_failure_limit=3,
+        pipeline_cache={},
+    )
+
+    mocked_gl.remove_label.assert_called_once_with(mr, "pipeline-error")
+    mocked_gl.add_label_to_merge_request.assert_not_called()
+
+
+def test_pipeline_error_label_applied_when_green_pipeline_masks_failure(
+    project: Project,
+) -> None:
+    """Green native CI pipelines must not mask failed external (Jenkins)
+    runs at the same sha: three failed shas still apply pipeline-error
+    (APPSRE-15816)."""
+    mr = _make_healthcheck_mr(labels=["lgtm"])
+    mocked_gl = create_autospec(GitLabApi)
+    mocked_gl.project = project
+    mocked_gl.get_merge_request_pipelines.return_value = _make_sha_pipelines([
+        ("success", "sha3"),
+        ("failed", "sha3"),
+        ("success", "sha2"),
+        ("failed", "sha2"),
+        ("success", "sha1"),
+        ("failed", "sha1"),
+    ])
+
+    run_error_healthcheck(
+        dry_run=False,
+        gl=mocked_gl,
+        project_merge_requests=[mr],
+        consecutive_failure_limit=3,
+        pipeline_cache={},
+    )
+
+    mocked_gl.add_label_to_merge_request.assert_called_once_with(mr, "pipeline-error")
+    mocked_gl.remove_label.assert_not_called()
+
+
+def test_pipeline_error_label_masked_failure_dry_run(
+    project: Project,
+) -> None:
+    """Dry-run logs the masked-failure label but does not apply it."""
+    mr = _make_healthcheck_mr(labels=["lgtm"])
+    mocked_gl = create_autospec(GitLabApi)
+    mocked_gl.project = project
+    mocked_gl.get_merge_request_pipelines.return_value = _make_sha_pipelines([
+        ("success", "sha3"),
+        ("failed", "sha3"),
+        ("success", "sha2"),
+        ("failed", "sha2"),
+        ("success", "sha1"),
+        ("failed", "sha1"),
+    ])
+
+    run_error_healthcheck(
+        dry_run=True,
+        gl=mocked_gl,
+        project_merge_requests=[mr],
+        consecutive_failure_limit=3,
+        pipeline_cache={},
+    )
+
+    mocked_gl.add_label_to_merge_request.assert_not_called()
+    mocked_gl.remove_label.assert_not_called()
+
+
+def test_pipeline_error_label_auto_removed_on_multi_source_recovery(
+    project: Project,
+) -> None:
+    """A labeled MR whose newest sha is green across every source recovers."""
+    mr = _make_healthcheck_mr(labels=["lgtm", "pipeline-error"])
+    mocked_gl = create_autospec(GitLabApi)
+    mocked_gl.project = project
+    mocked_gl.get_merge_request_pipelines.return_value = _make_sha_pipelines([
+        ("success", "sha3"),
+        ("success", "sha3"),
+        ("failed", "sha2"),
+        ("success", "sha2"),
+        ("failed", "sha1"),
+        ("failed", "sha1"),
     ])
 
     run_error_healthcheck(

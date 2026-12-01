@@ -32,15 +32,25 @@ def check_pipeline_health(
 ) -> bool:
     """Return True if MR is healthy (should stay in queue).
 
-    Return False if last `consecutive_failure_limit` pipelines all
-    ended in a non-success terminal state (FAILED).
+    Multiple CI sources can report for the same commit (e.g. a native
+    GitLab CI pipeline next to an external Jenkins run), so failures are
+    counted per SHA: a green pipeline from one source must not mask a
+    failure from another source on the same SHA (APPSRE-15816).
+
+    Return False if the `consecutive_failure_limit` most recent SHAs each
+    had at least one pipeline end in a non-success terminal state (FAILED).
     """
-    pipeline_failure_window = pipelines[:consecutive_failure_limit]
-    if len(pipeline_failure_window) < consecutive_failure_limit:
+    # pipelines arrive newest-first; dict preserves first-seen order, so
+    # keys are ordered newest SHA first.
+    sha_failed: dict[str, bool] = {}
+    for p in pipelines:
+        sha_failed.setdefault(p.sha, False)
+        if p.status in PIPELINE_FAILURE_STATUSES:
+            sha_failed[p.sha] = True
+    failure_window = list(sha_failed.values())[:consecutive_failure_limit]
+    if len(failure_window) < consecutive_failure_limit:
         return True
-    return not all(
-        p.status in PIPELINE_FAILURE_STATUSES for p in pipeline_failure_window
-    )
+    return not all(failure_window)
 
 
 def run_error_healthcheck(
