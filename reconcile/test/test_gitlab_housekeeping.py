@@ -1523,6 +1523,22 @@ def test_check_pipeline_health_counts_shas_not_pipeline_rows() -> None:
     assert check_pipeline_health(pipelines) is True
 
 
+def test_check_pipeline_health_successful_retry_does_not_unfail_sha() -> None:
+    """A completed successful retry at a sha does not un-fail that sha: a
+    sha is failed when ANY of its pipelines failed, the same
+    every-pipeline-must-agree rule the #5880 merge gate applies. The
+    healthcheck must not call a sha healthy that the merge gate refuses to
+    merge - that gap is the wedge this PR fixes. The label clears again
+    once a new, fully green sha enters the window."""
+    pipelines = _make_sha_pipelines([
+        ("success", "sha3"),
+        ("failed", "sha3"),
+        ("failed", "sha2"),
+        ("failed", "sha1"),
+    ])
+    assert check_pipeline_health(pipelines) is False
+
+
 def _make_healthcheck_mr(
     labels: list[str],
     merge_status: str = "can_be_merged",
