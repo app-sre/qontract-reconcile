@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import sys
 import traceback
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from reconcile import queries
@@ -61,10 +62,10 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
     from collections.abc import Set as AbstractSet
 
-    from gitlab.v4.objects import ProjectMergeRequest
 
 QONTRACT_INTEGRATION = "change-owners"
 QONTRACT_INTEGRATION_VERSION = make_semver(0, 1, 0)
+CHANGE_COVERAGE_REPORT_HEADER = "Change coverage report"
 
 
 class NotAdmittedError(Exception):
@@ -179,6 +180,7 @@ def build_status_message(
     change_admitted: bool,
     approver_reachability: set[str],
     supported_commands: list[str],
+    self_service_approved: bool = False,
 ) -> str:
     """
     Build a user-friendly status message based on the MR state.
@@ -199,6 +201,11 @@ Your changes need `/ok-to-test` approval from a listed approver before review ca
     code_warning = ""
     if not authoritative:
         code_warning = "⚠️ **Code changes outside of data and resources detected** - please review carefully\n\n"
+
+    if self_serviceable and self_service_approved:
+        return f"""## ✅ Self-Service Approved
+
+{commands_text}"""
 
     if self_serviceable:
         return f"""## ✅ Ready for Review
@@ -254,28 +261,15 @@ def _format_change_responsible(cr: ChangeResponsibles) -> str:
     return f"<details><summary>{cr.context}</summary>{usernames_text}</details>"
 
 
-def write_coverage_report_to_mr(
+def build_coverage_report(
     self_serviceable: bool,
     self_service_portion_approved: bool,
     change_decisions: list[ChangeDecision],
     change_admitted: bool,
     authoritative: bool,
-    merge_request: ProjectMergeRequest,
-    gl: GitLabApi,
-) -> None:
-    """
-    adds the change coverage report and decision summary as a comment
-    to the merge request. this will delete the last report comment and add
-    a new one.
-    """
-    change_coverage_report_header = "Change coverage report"
-    # delete previous report comment
-    gl.delete_merge_request_comments(
-        merge_request,
-        startswith=change_coverage_report_header,
-    )
-
-    # Build change coverage table
+    self_service_approved: bool,
+) -> str:
+    """Render the review status and change coverage table as Markdown."""
     results = []
     approver_reachability = set()
     for d in change_decisions:
@@ -300,7 +294,14 @@ def write_coverage_report_to_mr(
         elif d.is_held():
             item["status"] = "hold"
         elif d.is_approved():
-            item["status"] = "approved"
+            approvers_who_approved = ", ".join(
+                f"`{username}`" for username in sorted(d.approval_usernames)
+            )
+            item["status"] = (
+                f"approved by {approvers_who_approved}"
+                if approvers_who_approved
+                else "approved"
+            )
         item["approvers"] = "".join(approvers)
         results.append(item)
 
@@ -317,17 +318,15 @@ def write_coverage_report_to_mr(
         change_admitted=change_admitted,
         approver_reachability=approver_reachability,
         supported_commands=supported_commands,
+        self_service_approved=self_service_approved,
     )
 
-    # Create the full comment
-    full_comment = f"""{change_coverage_report_header}
+    return f"""{CHANGE_COVERAGE_REPORT_HEADER}
 
 {status_message}
 
 ## 📋 Change Summary
 {coverage_report}"""
-
-    gl.add_comment_to_merge_request(merge_request, full_comment)
 
 
 def write_coverage_report_to_stdout(change_decisions: list[ChangeDecision]) -> None:
@@ -546,6 +545,7 @@ def run(
     comparison_sha: str,
     change_type_processing_mode: str,
     mr_management_enabled: bool = False,
+    mr_report_file: str | None = None,
 ) -> None:
     comparison_gql_api = gql.get_api_for_sha(
         comparison_sha, QONTRACT_INTEGRATION, validate_schemas=False
@@ -666,16 +666,21 @@ def run(
             #
 
             if mr_management_enabled:
-                write_coverage_report_to_mr(
+                report = build_coverage_report(
                     self_serviceable,
                     self_service_portion_approved,
                     change_decisions,
                     change_admitted,
                     change_type_processing_mode
                     == CHANGE_TYPE_PROCESSING_MODE_AUTHORITATIVE,
-                    merge_request,
-                    gl,
+                    approved,
                 )
+                if mr_report_file is None:
+                    gl.upsert_merge_request_comment(
+                        merge_request, CHANGE_COVERAGE_REPORT_HEADER, report
+                    )
+                else:
+                    Path(mr_report_file).write_text(report, encoding="utf-8")
             write_coverage_report_to_stdout(change_decisions)
 
             #

@@ -450,7 +450,11 @@ def test_status_message_not_admitted_takes_priority() -> None:
     assert "/ok-to-test" in message
 
 
-def test_status_message_self_serviceable() -> None:
+@pytest.mark.parametrize(
+    ("approved", "heading"),
+    [(False, "Ready for Review"), (True, "Self-Service Approved")],
+)
+def test_status_message_self_serviceable(approved: bool, heading: str) -> None:
     message = build_status_message(
         self_serviceable=True,
         self_service_portion_approved=True,
@@ -458,8 +462,9 @@ def test_status_message_self_serviceable() -> None:
         change_admitted=True,
         approver_reachability=set(),
         supported_commands=[],
+        self_service_approved=approved,
     )
-    assert "Ready for Review" in message
+    assert heading in message
 
 
 def test_status_message_pending_self_service_approval() -> None:

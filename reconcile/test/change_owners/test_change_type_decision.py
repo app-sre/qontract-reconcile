@@ -171,6 +171,9 @@ def test_change_decision(
     )
 
     assert change_decision[0].is_approved() == expected_approve
+    assert change_decision[0].approval_usernames == (
+        {yea_user} if expected_approve else set()
+    )
     assert change_decision[0].is_held() == expected_hold
     assert change_decision[0].diff == change.diff_coverage[0].diff
     assert change_decision[0].file == change.fileref
