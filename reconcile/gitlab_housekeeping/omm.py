@@ -791,7 +791,13 @@ def _process_omm_member(
             return _MemberResult(active=True)
         return _MemberResult()
 
-    latest_status = pipelines[0].status
+    # Worst status among every usable pipeline at the newest row's sha: a
+    # green pipeline from another CI source (e.g. native GitLab CI next to
+    # Jenkins) must not mask a failure at the same sha (APPSRE-15816).
+    # Cross-sha semantics are unchanged: the newest row's sha decides, as
+    # before. Never None: pipelines[0] survived the filters above, so at
+    # least one usable pipeline reports at that sha.
+    latest_status = usable_sha_status(pipelines, pipelines[0].sha)
 
     if latest_status in {PipelineStatus.FAILED, PipelineStatus.CANCELED}:
         logging.info([
