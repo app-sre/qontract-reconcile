@@ -506,7 +506,7 @@ class SlackWebhookSyncCommand:
         return result.stdout
 
     def _vault_environment(self) -> Mapping[str, str]:
-        return {"VAULT_ADDR": self._vault_address}
+        return {"VAULT_ADDR": self._vault_address, "VAULT_AGENT_ADDR": ""}
 
     @staticmethod
     def _compute_environment(env: Mapping[str, str] | None) -> Mapping[str, str]:

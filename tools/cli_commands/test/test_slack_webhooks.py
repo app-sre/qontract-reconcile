@@ -234,7 +234,10 @@ def test_sync_updates_vault_and_hcp_variable(tmp_path: Any) -> None:
         (
             "app-sre/integrations-input/slack-webhooks",
             {"unrelated": "secret", **webhook_dump()},
-            {"VAULT_ADDR": "https://vault.example.com"},
+            {
+                "VAULT_ADDR": "https://vault.example.com",
+                "VAULT_AGENT_ADDR": "",
+            },
         )
     ]
     assert runner.vault_patches == []
@@ -249,7 +252,10 @@ def test_sync_updates_vault_and_hcp_variable(tmp_path: Any) -> None:
         "-",
     ]
     assert vault_call[1] is not None
-    assert vault_call[2] == {"VAULT_ADDR": "https://vault.example.com"}
+    assert vault_call[2] == {
+        "VAULT_ADDR": "https://vault.example.com",
+        "VAULT_AGENT_ADDR": "",
+    }
 
     hcp_call = next(
         call for call in runner.calls if call[0][0] == "tfctl" and "-i" in call[0]
@@ -313,7 +319,10 @@ def test_rejects_invalid_hcp_variable_after_vault_update(tmp_path: Any) -> None:
         (
             "app-sre/integrations-input/slack-webhooks",
             webhook_dump(),
-            {"VAULT_ADDR": "https://vault.example.com"},
+            {
+                "VAULT_ADDR": "https://vault.example.com",
+                "VAULT_AGENT_ADDR": "",
+            },
         )
     ]
 
@@ -405,7 +414,10 @@ def test_sync_patches_v2_vault_secret(tmp_path: Any) -> None:
         (
             "app-sre/integrations-input/slack-webhooks",
             webhook_dump(),
-            {"VAULT_ADDR": "https://vault.example.com"},
+            {
+                "VAULT_ADDR": "https://vault.example.com",
+                "VAULT_AGENT_ADDR": "",
+            },
         )
     ]
     assert runner.vault_puts == []
@@ -444,7 +456,10 @@ def test_sync_reads_vault_once_before_writing(tmp_path: Any) -> None:
                 "unrelated": "old",
                 **webhook_dump(),
             },
-            {"VAULT_ADDR": "https://vault.example.com"},
+            {
+                "VAULT_ADDR": "https://vault.example.com",
+                "VAULT_AGENT_ADDR": "",
+            },
         )
     ]
 
