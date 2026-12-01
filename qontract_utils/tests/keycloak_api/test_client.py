@@ -113,6 +113,29 @@ def test_default_user_agent_identifies_qontract_utils(httpserver: HTTPServer) ->
     assert request.headers["User-Agent"].startswith("qontract-utils/")
 
 
+def test_proxy_routes_requests_through_proxy(httpserver: HTTPServer) -> None:
+    api = KeycloakApi(
+        url="http://keycloak.invalid/auth/realms/x",
+        initial_access_token="initial-token",
+        timeout=5,
+        max_retries=0,
+        proxy=httpserver.url_for(""),
+    )
+    httpserver.expect_request(
+        "/auth/realms/x/clients-registrations/default", method="POST"
+    ).respond_with_json(
+        {
+            "clientId": "my-client",
+            "secret": "s3cr3t",
+            "registrationAccessToken": "reg-token",
+        }
+    )
+
+    result = api.register_client(_managed_client())
+
+    assert result.registration_access_token == "reg-token"
+
+
 def test_custom_user_agent_overrides_default(httpserver: HTTPServer) -> None:
     api = KeycloakApi(
         url=httpserver.url_for(""),

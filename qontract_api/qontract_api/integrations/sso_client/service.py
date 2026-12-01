@@ -272,7 +272,7 @@ class SsoClientService:
         self._expose_cluster_metrics(ocm_environment, clusters)
         self._expose_iat_expiration_metrics(ocm_environment, keycloak_secrets)
         keycloak_instances = build_keycloak_instances(
-            keycloak_secrets, self.cache, self.secret_manager
+            keycloak_secrets, self.cache, self.secret_manager, self.settings
         )
         try:
             existing_ids = self.secret_manager.list(vault_target)

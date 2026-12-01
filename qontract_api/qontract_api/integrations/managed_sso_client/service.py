@@ -318,6 +318,7 @@ class ManagedSsoClientService:
                     url=management.issuer,
                     initial_access_token="",
                     require_https=True,
+                    proxy=self.settings.keycloak_proxy_url,
                 ),
                 cache=self.cache,
                 settings=self.settings,

@@ -42,7 +42,10 @@ def test_plain_format_secret_resolves_token() -> None:
         )
 
     mock_api.assert_called_once_with(
-        url=INSTANCE_URL, initial_access_token="plain-token", require_https=True
+        url=INSTANCE_URL,
+        initial_access_token="plain-token",
+        require_https=True,
+        proxy=None,
     )
 
 
@@ -61,7 +64,10 @@ def test_rotation_format_secret_resolves_current_iat_token() -> None:
         )
 
     mock_api.assert_called_once_with(
-        url=INSTANCE_URL, initial_access_token="rotation-token", require_https=True
+        url=INSTANCE_URL,
+        initial_access_token="rotation-token",
+        require_https=True,
+        proxy=None,
     )
 
 
@@ -96,3 +102,25 @@ def test_closes_already_built_clients_when_a_later_instance_fails() -> None:
         )
 
     mock_api.return_value.close.assert_called_once()
+
+
+def test_configured_proxy_is_passed_to_keycloak_api() -> None:
+    secret_manager = MagicMock()
+    secret_manager.read_all.return_value = {"token": "plain-token"}
+
+    with patch(
+        "qontract_api.integrations.managed_sso_client.keycloak_client_factory.KeycloakApi"
+    ) as mock_api:
+        build_keycloak_instances(
+            [_instance(field="token")],
+            MagicMock(),
+            secret_manager,
+            Settings(keycloak_proxy_url="http://squid.example.com:3128"),
+        )
+
+    mock_api.assert_called_once_with(
+        url=INSTANCE_URL,
+        initial_access_token="plain-token",
+        require_https=True,
+        proxy="http://squid.example.com:3128",
+    )
