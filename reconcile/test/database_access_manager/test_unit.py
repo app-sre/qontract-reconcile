@@ -1295,6 +1295,7 @@ def test_revoke_list_includes_stale_only_schemas(
     assert result == "bar|ALL;foo|ALL"
 
 
+@pytest.mark.parametrize("settled_state", [False, True])
 def test_process_expired_job_with_pending_marker_re_runs(
     db_access_role: DatabaseAccessV1,
     dbam_state: MagicMock,
@@ -1303,11 +1304,15 @@ def test_process_expired_job_with_pending_marker_re_runs(
     secret_reader: MagicMock,
     vault_mock: MagicMock,
     oc_map: MagicMock,
+    settled_state: bool,
 ) -> None:
     # a job was enqueued but never observed (TTL expiry or removal
     # after a failure): the pending marker is the only record of what
-    # it was going to apply, the entry must re-run with a full revoke
-    dbam_state.exists.side_effect = lambda key: key == f"{STATE_KEY}#pending"
+    # it was going to apply, the entry must re-run with a full revoke.
+    # A settled state that matches the desired configuration must not
+    # skip the re-run: what the vanished job applied is unknown.
+    present = {f"{STATE_KEY}#pending", *([STATE_KEY] if settled_state else [])}
+    dbam_state.exists.side_effect = lambda key: key in present
     dbam_state.get.return_value = db_access_role.model_dump(by_alias=True)
     dbam_controller.get_job_status.side_effect = [
         JobStatus.NOT_EXISTS,  # legacy-format job: not found
@@ -2911,3 +2916,269 @@ def test_process_immediate_success_on_unchanged_endpoint_is_settled(
         assert published["db.port"] == "5432"
     assert state.get(STATE_KEY) == db_access.model_dump(by_alias=True)
     assert not state.exists(f"{STATE_KEY}#pending")
+
+
+# ---------------------------------------------------------------------------
+# PR feedback round 10 -- reread the admin endpoint before settling a job
+# observed on a later poll; failed-replacement and expired-job coverage
+# ---------------------------------------------------------------------------
+
+
+def _settled_job_reconcile(
+    db_access: DatabaseAccessV1,
+    dbam_controller: MagicMock,
+    oc: MagicMock,
+    admin_secrets: list[dict[str, dict[str, str]]],
+) -> FakeDamState:
+    """Set up a reconcile that observes the entry's job as finished
+    SUCCESS on its first poll: the job ran the current configuration on
+    the endpoint of the first admin secret read (localhost:5432) and
+    its pending marker is still unsettled. The admin secret reads
+    return the given secrets in order, the last one repeatedly."""
+    state = FakeDamState()
+    state.add(f"{STATE_KEY}#pending", value=db_access.model_dump(by_alias=True))
+    job_name = _job_name(STATE_KEY, JOB_IMAGE, ADMIN_SECRET_NAME, None)
+    job_secret = _cross_endpoint_job_secret(
+        _build_script(
+            db_access, None, _resolve_username(db_access, STATE_KEY), "admin"
+        ),
+        host="localhost",
+        port="5432",
+    )
+    admin_secret_reads = iter(admin_secrets)
+
+    def oc_get(
+        namespace: str, kind: str, name: str, allow_not_found: bool = True
+    ) -> dict | None:
+        if name == ADMIN_SECRET_NAME:
+            return next(admin_secret_reads, admin_secrets[-1])
+        if name == job_name:
+            return job_secret
+        return None
+
+    oc.get.side_effect = oc_get
+    dbam_controller.get_job_status.side_effect = [
+        JobStatus.NOT_EXISTS,  # legacy-format job: not found
+        JobStatus.SUCCESS,  # new-format job: ran on localhost:5432
+        JobStatus.IN_PROGRESS,  # after the (re-)enqueue
+    ]
+    return state
+
+
+@pytest.mark.parametrize("delete", [False, True])
+def test_process_settled_job_on_moved_endpoint_is_not_settled(
+    db_access_role: DatabaseAccessV1,
+    dbam_controller: MagicMock,
+    db_access_namespace: NamespaceV1,
+    secret_reader: MagicMock,
+    vault_mock: MagicMock,
+    oc: MagicMock,
+    oc_map: MagicMock,
+    delete: bool,
+) -> None:
+    """The admin secret moves to another endpoint after DAM read it at
+    the start of the reconcile, while the job-status lookups ran. The
+    finished job ran on the old endpoint: settling it would publish the
+    old endpoint (provision) or record a deletion on the current
+    endpoint that never happened (delete), and clear the pending
+    marker. The endpoint comparison uses a fresh admin secret read, so
+    the job is treated as stale: it is replaced with a full revoke,
+    nothing is published or settled and the pending marker stays."""
+    db_access = db_access_role.model_copy(deep=True)
+    db_access.delete = delete
+    state = _settled_job_reconcile(
+        db_access, dbam_controller, oc, [ADMIN_SECRET, MOVED_ADMIN_SECRET]
+    )
+    run_process(db_access, state, secret_reader, vault_mock, db_access_namespace)
+
+    vault_mock.write.assert_not_called()
+    assert not state.exists(STATE_KEY)
+    assert state.exists(f"{STATE_KEY}#pending")
+    dbam_controller.enqueue_job.assert_called_once()
+    if not delete:
+        assert "foo|ALL" in enqueued_job(dbam_controller).script
+
+
+@pytest.mark.parametrize("delete", [False, True])
+def test_process_settled_job_on_unchanged_endpoint_is_settled(
+    db_access_role: DatabaseAccessV1,
+    dbam_controller: MagicMock,
+    db_access_namespace: NamespaceV1,
+    secret_reader: MagicMock,
+    vault_mock: MagicMock,
+    oc: MagicMock,
+    oc_map: MagicMock,
+    delete: bool,
+) -> None:
+    """Control: with an unchanged admin endpoint the finished job is
+    settled as before -- published (provision entries only), state
+    written. A delete entry returns after the settlement, a provision
+    entry re-enqueues the convergence job without a full revoke."""
+    db_access = db_access_role.model_copy(deep=True)
+    db_access.delete = delete
+    state = _settled_job_reconcile(db_access, dbam_controller, oc, [ADMIN_SECRET])
+    run_process(db_access, state, secret_reader, vault_mock, db_access_namespace)
+
+    assert state.get(STATE_KEY) == db_access.model_dump(by_alias=True)
+    if delete:
+        vault_mock.write.assert_not_called()
+        assert not state.exists(f"{STATE_KEY}#pending")
+        dbam_controller.enqueue_job.assert_not_called()
+    else:
+        vault_mock.write.assert_called_once()
+        published = vault_mock.write.call_args[0][0]["data"]
+        assert published["db.host"] == "localhost"
+        assert published["db.port"] == "5432"
+        assert published["db.password"] == "jobpw"  # notsecret
+        dbam_controller.enqueue_job.assert_called_once()
+        assert "foo|ALL" not in enqueued_job(dbam_controller).script
+
+
+def _semicolon_lists(script: str) -> list[str]:
+    """The semicolon separated lists rendered into a script: the
+    revoke list and the access list (string_to_array('...', ';'))."""
+    return re.findall(r"string_to_array\('([^']*)', ';'\)", script)
+
+
+def test_process_failed_replacement_retry_revokes_stale_schemas_and_settles(
+    db_access_role: DatabaseAccessV1,
+    gql_class_factory: Callable[..., DatabaseAccessV1],
+    dbam_controller: MagicMock,
+    db_access_namespace: NamespaceV1,
+    secret_reader: MagicMock,
+    vault_mock: MagicMock,
+    oc: MagicMock,
+    oc_map: MagicMock,
+) -> None:
+    """The full failed-replacement sequence. The configuration was
+    changed to one granting bar (its pending marker was written and its
+    job enqueued) and reverted to the settled configuration (foo) while
+    that job ran -- the settled state matches the desired configuration.
+
+    1. The finished bar job is stale: its replacement is enqueued and
+       the merged pending marker {foo, bar} is written.
+    2. The replacement fails: it is removed, the error surfaces.
+    3. The retry uses the marker the replacement wrote: with the
+       matching settled state the marker is the only record of bar. It
+       revokes bar and foo, re-applies the desired grant on foo, and
+       its success settles the entry."""
+    stale_config = gql_class_factory(
+        DatabaseAccessV1,
+        {
+            "name": "test",
+            "database": "postgres",
+            "role": "cs_owner",
+            "access": [{"grants": ["UPDATE"], "target": {"dbschema": "bar"}}],
+        },
+    )
+    username = _resolve_username(db_access_role, STATE_KEY)
+    job_name = _job_name(STATE_KEY, JOB_IMAGE, ADMIN_SECRET_NAME, None)
+    pending_key = f"{STATE_KEY}#pending"
+    state = FakeDamState()
+    state.add(STATE_KEY, value=db_access_role.model_dump(by_alias=True))
+    state.add(pending_key, value=stale_config.model_dump(by_alias=True))
+    job_secrets = {
+        job_name: _job_secret_with_script(
+            _build_script(stale_config, None, username, "admin")
+        )
+    }
+
+    def oc_get(
+        namespace: str, kind: str, name: str, allow_not_found: bool = True
+    ) -> dict | None:
+        if name == ADMIN_SECRET_NAME:
+            return ADMIN_SECRET
+        return job_secrets.get(name)
+
+    def oc_delete(namespace: str, kind: str, name: str) -> None:
+        job_secrets.pop(name, None)
+
+    def enqueue(job: DatabaseAccessJob, **_kwargs: object) -> None:
+        job_secrets[job.name()] = _job_secret_from_job(job)
+
+    oc.get.side_effect = oc_get
+    oc.delete.side_effect = oc_delete
+    dbam_controller.enqueue_job.side_effect = enqueue
+
+    # reconcile 1: the stale bar job is replaced
+    dbam_controller.get_job_status.side_effect = [
+        JobStatus.NOT_EXISTS,  # legacy-format job: not found
+        JobStatus.SUCCESS,  # new-format job: ran the bar configuration
+        JobStatus.IN_PROGRESS,  # the replacement is running
+    ]
+    run_process(db_access_role, state, secret_reader, vault_mock, db_access_namespace)
+
+    dbam_controller.enqueue_job.assert_called_once()
+    marker = state.get(pending_key)
+    assert {a["target"]["dbschema"] for a in marker["access"]} == {"foo", "bar"}
+
+    # reconcile 2: the replacement failed
+    dbam_controller.get_job_status.side_effect = _status_side_effect(JobStatus.ERROR)
+    with pytest.raises(JobFailedError):
+        run_process(
+            db_access_role, state, secret_reader, vault_mock, db_access_namespace
+        )
+    dbam_controller.delete_job.assert_called_once_with(job_name)
+    # the marker the replacement wrote survives the failure
+    assert state.get(pending_key) == marker
+
+    # reconcile 3: the retry succeeds right after its enqueue
+    dbam_controller.get_job_status.side_effect = [
+        JobStatus.NOT_EXISTS,  # legacy-format job: not found
+        JobStatus.NOT_EXISTS,  # new-format job: removed after the failure
+        JobStatus.SUCCESS,  # the retry
+    ]
+    run_process(db_access_role, state, secret_reader, vault_mock, db_access_namespace)
+
+    assert dbam_controller.enqueue_job.call_count == 2
+    retry = enqueued_job(dbam_controller)
+    lists = _semicolon_lists(retry.script)
+    # the revoke list covers bar (known only from the marker) and foo
+    assert "bar|ALL;foo|ALL" in lists
+    # the access list re-applies the desired grant on foo
+    assert _access_list(db_access_role) == "foo|INSERT,SELECT"
+    assert "foo|INSERT,SELECT" in lists
+    # the successful retry settles: published, state written, marker gone
+    vault_mock.write.assert_called_once()
+    published = vault_mock.write.call_args[0][0]["data"]
+    assert published["db.password"] == retry.user_connection.password
+    assert published["db.user"] == username
+    assert state.get(STATE_KEY) == db_access_role.model_dump(by_alias=True)
+    assert not state.exists(pending_key)
+
+
+@pytest.mark.parametrize("settled_state", [False, True])
+def test_process_successful_job_without_secret_and_pending_marker_re_runs(
+    db_access_role: DatabaseAccessV1,
+    dbam_controller: MagicMock,
+    db_access_namespace: NamespaceV1,
+    secret_reader: MagicMock,
+    vault_mock: MagicMock,
+    oc_map: MagicMock,
+    mocker: MockerFixture,
+    settled_state: bool,
+) -> None:
+    """A job reports SUCCESS but its bound secret is gone (TTL) while
+    the pending marker is still unsettled: what the job applied, and
+    with which password, cannot be verified. Nothing is published or
+    settled; the entry re-runs with a full revoke and keeps its marker
+    -- also when the settled state matches the desired configuration."""
+    pending_key = f"{STATE_KEY}#pending"
+    state = FakeDamState()
+    if settled_state:
+        state.add(STATE_KEY, value=db_access_role.model_dump(by_alias=True))
+    state.add(pending_key, value=db_access_role.model_dump(by_alias=True))
+    add_spy = mocker.spy(state, "add")
+    dbam_controller.get_job_status.side_effect = [
+        JobStatus.NOT_EXISTS,  # legacy-format job: not found
+        JobStatus.SUCCESS,  # new-format job: finished, secret expired
+        JobStatus.IN_PROGRESS,  # the re-run
+    ]
+    run_process(db_access_role, state, secret_reader, vault_mock, db_access_namespace)
+
+    vault_mock.write.assert_not_called()
+    # only the pending marker is (re-)written, the state is not settled
+    assert [call.args[0] for call in add_spy.call_args_list] == [pending_key]
+    assert state.exists(STATE_KEY) is settled_state
+    dbam_controller.enqueue_job.assert_called_once()
+    assert "foo|ALL" in _semicolon_lists(enqueued_job(dbam_controller).script)

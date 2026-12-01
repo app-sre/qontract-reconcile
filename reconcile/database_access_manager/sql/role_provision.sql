@@ -37,6 +37,40 @@ SELECT current_database() AS dam_admin_db \gset
 -- transfer, grants, default privileges) is database-local
 \c "{database}"
 
+-- a database THIS run created: PostgreSQL 13/14 also grant CREATE on
+-- its public schema to PUBLIC, and CONNECT stays with PUBLIC (above)
+-- -- so every login of the instance could create objects in the new
+-- database. Revoke that CREATE right here, in the new database
+-- (PostgreSQL 15+ never grants it: the condition makes the statement
+-- a no-op there). Same fresh-only policy as the database-level
+-- revoke above: an existing or adopted database keeps its schema
+-- ACL -- DAM does not change PUBLIC privileges of a database it did
+-- not create. The REVOKE takes effect only for the public schema's
+-- owner (or a member of it, or a superuser): on PostgreSQL 13/14 the
+-- schema comes from template1 and belongs to template1's public
+-- owner -- an executor that is neither gets PostgreSQL's own "no
+-- privileges could be revoked" warning, and the explicit WARNING
+-- below names the manual fix. It never fails the job: CREATE
+-- DATABASE already committed, so a retry would no longer see a
+-- fresh database and could not repair it either.
+\if :dam_db_new
+SELECT 'REVOKE CREATE ON SCHEMA public FROM PUBLIC'
+WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_namespace n
+              CROSS JOIN LATERAL pg_catalog.aclexplode(n.nspacl) AS a
+              WHERE n.nspname = 'public' AND a.grantee = 0
+                AND a.privilege_type = 'CREATE');\gexec
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_namespace n
+               CROSS JOIN LATERAL pg_catalog.aclexplode(n.nspacl) AS a
+               WHERE n.nspname = 'public' AND a.grantee = 0
+                 AND a.privilege_type = 'CREATE') THEN
+        RAISE WARNING 'PUBLIC keeps CREATE on schema public in the new database %: the executor does not own the schema -- run as its owner: REVOKE CREATE ON SCHEMA public FROM PUBLIC;',
+            pg_catalog.current_database();
+    END IF;
+END $$;
+\endif
+
 -- the capture-ELIGIBILITY context, read before the transaction below
 -- creates anything and carried as PSQL VARIABLES (\gset): the
 -- PRE-TRANSACTION search-path capture in section 0 reconnects as the
@@ -1037,11 +1071,16 @@ DECLARE
     -- whether the parser rejected the raw value (a NOTICE, no
     -- tokens): only a SUCCESSFUL parse to zero tokens means empty
     parse_failed boolean := false;
-    -- whether NO schema besides pg_catalog (and the pg_temp alias)
-    -- of a nonempty captured path was usable by the acting identity
-    -- (an unresolved "$user", a blocked schema, an absent one): the
-    -- all-unusable rule treats such a capture like an explicitly
-    -- empty one
+    -- whether the parsed value ended in an EMPTY quoted element ("")
+    trailing_empty boolean := false;
+    -- whether the path keeps an explicit pg_temp-only order WITHOUT
+    -- the configured schemas appended (the no-append rule below)
+    no_append boolean := false;
+    -- whether NO schema besides pg_catalog of a nonempty captured
+    -- path was usable by the acting identity (an unresolved "$user",
+    -- a blocked schema, an absent one) and no explicit pg_temp was
+    -- kept: the all-unusable rule treats such a capture like an
+    -- explicitly empty one
     all_unusable boolean := false;
     cands text[];
     cand text;
@@ -1088,7 +1127,9 @@ BEGIN
     -- holds ONLY the legacy prefix, never the configured segment
     -- (that is rebuilt from the current configuration every run).
     -- Present-but-empty means "the role's resolution is deliberately
-    -- empty" -- see the empty-state rule below.
+    -- empty" -- see the empty-state rule below; a trailing empty
+    -- element ("") means "the stored order is the complete path" --
+    -- see the no-append rule below.
     SELECT substring(cfg FROM position('=' IN cfg) + 1)
     INTO store_raw
     FROM pg_catalog.pg_db_role_setting rs
@@ -1174,7 +1215,16 @@ BEGIN
     -- whitespace never becomes part of an unquoted token (the
     -- [:space:] branch below precedes the append branch, so a tab is
     -- a separator or invalid syntax -- PostgreSQL itself rejects
-    -- tabs inside unquoted list elements at the GUC level). From
+    -- tabs inside unquoted list elements at the GUC level). Every
+    -- token is then clipped like an identifier, exactly as
+    -- PostgreSQL's list reader does before the lookup: to
+    -- NAMEDATALEN-1 (63) bytes, never splitting a multibyte character
+    -- -- the cast to name applies PostgreSQL's own pg_mbcliplen
+    -- (verified on a real instance: a quoted 70-byte token resolves
+    -- the schema named by its first 63 bytes, and a cut that would
+    -- split a two-byte character stops before it). Without the clip
+    -- an overlength token never matched the captured usable set and
+    -- silently dropped out (regression). From
     -- here on schema names are NAMES, never pre-formatted SQL
     -- fragments -- quote_ident is applied exactly once, when the
     -- login's search_path is written below.
@@ -1209,6 +1259,7 @@ BEGIN
             cur := '';
             in_quotes := false;
             token_quoted := false;
+            trailing_empty := false;
             i := 1;
             WHILE i <= length(cand) LOOP
                 ch := substring(cand FROM i FOR 1);
@@ -1236,16 +1287,28 @@ BEGIN
                     -- locale-aware: lower() would fold Ä to ä in a
                     -- UTF-8 locale -- a name PostgreSQL itself never
                     -- resolves an unquoted token to)
-                    t := CASE WHEN token_quoted THEN cur
-                              ELSE translate(btrim(cur),
-                                             'ABCDEFGHIJKLMNOPQRSTUVWXYZ',
-                                             'abcdefghijklmnopqrstuvwxyz') END;
-                    IF t = '' THEN
-                        -- an empty element is invalid list syntax
+                    t := (CASE WHEN token_quoted THEN cur
+                               ELSE translate(btrim(cur),
+                                              'ABCDEFGHIJKLMNOPQRSTUVWXYZ',
+                                              'abcdefghijklmnopqrstuvwxyz') END
+                         )::pg_catalog.name::pg_catalog.text;
+                    IF t = '' AND NOT token_quoted THEN
+                        -- an empty UNQUOTED element (a, , b) is
+                        -- invalid list syntax
                         tokens := NULL;
                         EXIT;
                     END IF;
-                    tokens := array_append(tokens, t);
+                    -- an empty QUOTED element ("", from SET search_path
+                    -- = '', public) is valid syntax that names no
+                    -- schema: PostgreSQL skips it in every position
+                    -- (verified on a real instance: "", public resolves
+                    -- public; "", sales, "", public resolves sales).
+                    -- It used to abort the parse, the capture kept no
+                    -- token and the configured schemas replaced the
+                    -- path (regression).
+                    IF t <> '' THEN
+                        tokens := array_append(tokens, t);
+                    END IF;
                     cur := '';
                     token_quoted := false;
                     i := i + 1;
@@ -1281,14 +1344,25 @@ BEGIN
                     -- an unterminated quoted segment is invalid syntax
                     tokens := NULL;
                 ELSE
-                    -- the final element folds like the comma-separated
-                    -- ones: quoted content EXACT, unquoted ASCII-only
-                    t := CASE WHEN token_quoted THEN cur
-                              ELSE translate(btrim(cur),
-                                             'ABCDEFGHIJKLMNOPQRSTUVWXYZ',
-                                             'abcdefghijklmnopqrstuvwxyz') END;
+                    -- the final element folds and truncates like the
+                    -- comma-separated ones: quoted content EXACT,
+                    -- unquoted ASCII-only, both clipped to an identifier
+                    t := (CASE WHEN token_quoted THEN cur
+                               ELSE translate(btrim(cur),
+                                              'ABCDEFGHIJKLMNOPQRSTUVWXYZ',
+                                              'abcdefghijklmnopqrstuvwxyz') END
+                         )::pg_catalog.name::pg_catalog.text;
                     IF t <> '' THEN
                         tokens := array_append(tokens, t);
+                    ELSIF token_quoted THEN
+                        -- a trailing EMPTY quoted element: skipped like
+                        -- every empty quoted element, and RECORDED --
+                        -- in a STORE value it is DAM's no-append marker
+                        -- (see the store write below); in a CAPTURED
+                        -- value it is just a user's empty element
+                        -- (public, "" from SET search_path = public,
+                        -- '') and the capture branch ignores the flag
+                        trailing_empty := true;
                     END IF;
                 END IF;
             END IF;
@@ -1323,6 +1397,20 @@ BEGIN
                 legacy := array_append(legacy, t);
             END IF;
         END LOOP;
+        -- the trailing "" marker: the stored order is the COMPLETE
+        -- path, the configured schemas are never appended (the
+        -- no-append rule below). It is honoured ONLY here, on the
+        -- store branch: the store is written by DAM alone, from
+        -- quote_ident-joined prefix names (never empty -- schema names
+        -- cannot be empty), so an empty element in a store value is
+        -- always the marker. A user's raw value is never a store
+        -- value: a captured trailing "" (public, "") or leading ""
+        -- ("", public) is skipped by the parser like PostgreSQL
+        -- skips it, the capture branch never reads trailing_empty,
+        -- and the store it writes holds the plain kept names. The
+        -- canonical empty store itself is handled by the empty-state
+        -- rule.
+        no_append := trailing_empty;
     ELSIF NOT captured THEN
         -- a run that did not capture: brand-new, or already managed
         -- by an earlier role-mode run -- no behavior to preserve
@@ -1384,35 +1472,48 @@ BEGIN
                 legacy := array_append(legacy, s);
             END IF;
         END LOOP;
-        -- the all-unusable rule: a captured path with at least one
-        -- token (the parser's token count of the RAW value) that
-        -- kept NO schema besides pg_catalog and the pg_temp alias --
-        -- every other token was an UNRESOLVED "$user", a schema the
-        -- acting identity held no USAGE on, or an ABSENT schema
-        -- (absent from the usable set and therefore unusable exactly
-        -- like a blocked one). Such a capture was not EXPLICITLY
-        -- emptied by the tenant, but its pre-migration unqualified
-        -- resolution reached nothing beyond the session's temporary
-        -- schema and pg_catalog. Appending the configured in-scope
-        -- schemas would WIDEN that resolution (regression: a
-        -- pg_catalog-only path resolved the configured schema's
-        -- table after the migration); treat the capture like the
-        -- explicitly empty one instead (empty applied path,
-        -- canonical empty store). The kept pg_catalog and pg_temp
-        -- are NOT stored: the empty path is resolution-equivalent
-        -- for every read (verified on a real instance: search_path
-        -- = pg_catalog and the empty path both search the temporary
-        -- schema first, then pg_catalog -- the implicit placement of
-        -- both); only an unqualified CREATE differs, and it fails
-        -- either way for the owner role the login's sessions act as
-        -- ("permission denied for schema pg_catalog" vs "no schema
-        -- has been selected to create in"). The store has no state
-        -- for "a prefix without the configured schemas" -- a
-        -- nonempty store always gets them appended.
+        -- a captured path with at least one token (the parser's
+        -- token count of the RAW value) that kept NO schema besides
+        -- pg_catalog and the pg_temp alias -- every other token was
+        -- an UNRESOLVED "$user", a schema the acting identity held no
+        -- USAGE on, or an ABSENT schema (absent from the usable set
+        -- and therefore unusable exactly like a blocked one). Its
+        -- pre-migration unqualified resolution reached nothing
+        -- beyond the session's temporary schema and pg_catalog, so
+        -- appending the configured in-scope schemas would WIDEN it
+        -- (regression: a pg_catalog-only path resolved the configured
+        -- schema's table after the migration). Two cases, decided by
+        -- whether an explicit pg_temp was kept:
+        --   * the ALL-UNUSABLE rule (no pg_temp kept): the capture is
+        --     treated like an explicitly empty one (empty applied
+        --     path, canonical empty store). A kept explicit
+        --     pg_catalog is NOT stored: without an explicit pg_temp
+        --     its placement equals the implicit one, so the empty
+        --     path is resolution-equivalent for every read (verified
+        --     on a real instance: search_path = pg_catalog and the
+        --     empty path both search the temporary schema first,
+        --     then pg_catalog); only an unqualified CREATE differs,
+        --     and it fails either way for the owner role the login's
+        --     sessions act as;
+        --   * the NO-APPEND rule (an explicit pg_temp kept): the kept
+        --     order is applied AS IS, without the configured schemas.
+        --     An explicit pg_temp moves the temporary schema out of
+        --     its implicit first place -- with pg_catalog, pg_temp or
+        --     pg_temp alone the catalog is searched BEFORE the
+        --     temporary schema (verified on a real instance: a
+        --     temporary pg_class twin does NOT shadow the catalog
+        --     there, but does with the empty path), so the empty
+        --     path would let a temporary relation named like a
+        --     catalog relation shadow it (regression). The explicit
+        --     pg_catalog keeps its position for the same reason.
         IF cardinality(tokens) > 0
            AND cardinality(array_remove(array_remove(legacy, 'pg_temp'),
                                         'pg_catalog')) = 0 THEN
-            all_unusable := true;
+            IF legacy @> ARRAY['pg_temp'] THEN
+                no_append := true;
+            ELSE
+                all_unusable := true;
+            END IF;
         END IF;
     END IF;
 
@@ -1425,6 +1526,14 @@ BEGIN
             prefix := array_append(prefix, s);
         END IF;
     END LOOP;
+    -- a no-append order that lost its explicit pg_temp (only a
+    -- revoke of a schema literally named pg_temp could do that)
+    -- keeps at most pg_catalog, whose placement equals the empty
+    -- path: the all-unusable rule covers it
+    IF no_append AND NOT prefix @> ARRAY['pg_temp'] THEN
+        no_append := false;
+        all_unusable := true;
+    END IF;
 
     -- the path: the legacy prefix, then the in-scope schemas in
     -- their CURRENT configured order. The configured segment is
@@ -1432,27 +1541,33 @@ BEGIN
     -- order change applies, and an unchanged configuration
     -- reproduces the path deterministically. EXCEPT when the role's
     -- resolution is EXPLICITLY EMPTY (the empty-state rule above)
-    -- and when every captured token besides pg_catalog and pg_temp
-    -- was dropped as UNUSABLE (the all-unusable rule above): the
+    -- and when every captured token besides pg_catalog was dropped
+    -- as UNUSABLE (the all-unusable rule above): the
     -- applied path stays EMPTY -- no
     -- configured schemas and no public fallback are appended, and
     -- unqualified access keeps failing exactly as before the
-    -- migration, for every login of the role.
-    IF NOT path_empty AND NOT all_unusable THEN
+    -- migration, for every login of the role. And under the
+    -- NO-APPEND rule (an explicit pg_temp-only order, above) the
+    -- applied path is the kept order itself, without the configured
+    -- schemas -- again for every login of the role.
+    IF path_empty OR all_unusable THEN
+        sp_elems := ARRAY[]::text[];
+    ELSIF no_append THEN
+        sp_elems := prefix;
+    ELSE
         sp_elems := prefix;
         FOREACH s IN ARRAY in_scope LOOP
             IF NOT sp_elems @> ARRAY[s] THEN
                 sp_elems := array_append(sp_elems, s);
             END IF;
         END LOOP;
-    ELSE
-        sp_elems := ARRAY[]::text[];
     END IF;
 
     -- an empty element list writes the canonical empty value (''
     -- as a SQL string literal), which only the explicitly-empty and
     -- the all-unusable cases can produce -- every append path of a
-    -- capture with at least one usable token contains public
+    -- capture with at least one usable token contains public, and a
+    -- no-append path contains pg_temp
     SELECT COALESCE(string_agg(quote_ident(e), ','), quote_literal(''))
     INTO sp FROM unnest(sp_elems) AS e;
     -- the effective path: written to the login, whose connections
@@ -1473,10 +1588,17 @@ BEGIN
     -- write the empty store and make the later legacy-migration run
     -- of another login in the same role skip its capture entirely
     -- (regression: the old login silently resolved to the public
-    -- twin after its migration). THREE outcomes: an explicitly empty
+    -- twin after its migration). FOUR outcomes: an explicitly empty
     -- resolution and an ALL-UNUSABLE capture are PRESERVED as the
     -- canonical empty store (the empty-state and all-unusable rules
-    -- above); a NON-empty prefix is stored as names; an EXHAUSTED
+    -- above); a NO-APPEND order is stored as its names followed by a
+    -- trailing EMPTY element -- written as the string literal '',
+    -- flattened by PostgreSQL to "" (e.g. pg_catalog, pg_temp, "")
+    -- -- which the store branch reads back as "apply the order
+    -- without the configured schemas" (an empty name is never a
+    -- schema, so the marker cannot collide with a stored name, and
+    -- PostgreSQL accepts and ignores it in a search_path value); a
+    -- NON-empty prefix is stored as names; an EXHAUSTED
     -- prefix (every legacy entry left the configuration) RESETS the
     -- role's store setting entirely -- a
     -- present-but-empty store would read as an explicitly empty
@@ -1491,6 +1613,9 @@ BEGIN
     IF store_raw IS NOT NULL OR captured THEN
         IF path_empty OR all_unusable THEN
             store_sp := quote_literal('');
+        ELSIF no_append THEN
+            SELECT string_agg(quote_ident(e), ',') || ',' || quote_literal('')
+            INTO store_sp FROM unnest(prefix) AS e;
         ELSIF cardinality(prefix) = 0 THEN
             store_sp := NULL;
         ELSE

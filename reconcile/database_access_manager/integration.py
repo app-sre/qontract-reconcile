@@ -843,10 +843,15 @@ def _process_db_access(
                     # under the same name, so a job that succeeded on
                     # another endpoint would otherwise settle and
                     # publish the current endpoint's address with the
-                    # password that was set on the old one
+                    # password that was set on the old one. The admin
+                    # secret is reread: it may have moved since the
+                    # read at the start of this reconcile
+                    current_admin_connection = _admin_connection(
+                        oc, namespace_name, admin_secret_name
+                    )
                     if job_digest == _configuration_digest(
                         db_access
-                    ) and _same_endpoint(job_connection, admin_connection):
+                    ) and _same_endpoint(job_connection, current_admin_connection):
                         # the job ran the current configuration: settle.
                         # The confirmed application supersedes the
                         # pending marker -- what was applied is known,

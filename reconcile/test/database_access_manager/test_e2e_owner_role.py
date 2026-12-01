@@ -128,6 +128,11 @@ if TYPE_CHECKING:
 # | P22 | An explicit pg_temp in the legacy path (last or first) | The pg_temp alias keeps its relative position in the stored prefix (never a physical pg_temp_N): a session's temporary orders table never shadows public.orders behind public, pg_temp, and still wins for pg_temp, public. | `test_explicit_pg_temp_keeps_its_position` |
 # | P23 | A whitespace-only raw search path (server-wide unquoted ' ') | A raw value parsing to zero tokens is explicitly empty: the unqualified query keeps failing after the migration and a rerun, the store holds the canonical empty value; a quoted " " stays a one-schema path. | `test_whitespace_only_search_path_is_explicitly_empty` |
 # | P24 | A legacy path whose only usable token is an explicit pg_catalog (alone, or with an absent or no-USAGE schema) | The capture counts as all-unusable: the applied path stays empty and the store holds the canonical empty value (resolution-equivalent to pg_catalog for reads); the unqualified query keeps failing after the migration, a rerun and for a rotation login, never resolving the configured schema's table. | `test_pg_catalog_only_search_path_preserves_empty_resolution` |
+# | P25 | A legacy path whose only kept tokens are an explicit pg_temp and optionally pg_catalog (pg_catalog, pg_temp / pg_temp / pg_temp, pg_catalog) | The explicit order is applied without the configured schemas and stored with a trailing "" no-append marker: a temporary pg_class twin resolves exactly as before (catalog for pg_catalog, pg_temp and pg_temp; the twin for pg_temp, pg_catalog) and configured-schema tables stay unreachable after the migration, a rerun and for a rotation login. | `test_explicit_pg_temp_only_path_keeps_catalog_order` |
+# | P26 | An overlength search_path token (quoted 70-byte ASCII, multibyte boundary; exact 63-byte control) | Tokens are clipped like identifiers (63 bytes, never splitting a multibyte character) before the usability test: the long schema keeps winning after the migration and a rerun, and the store holds the truncated name. | `test_overlength_search_path_token_is_truncated_like_postgres` |
+# | P27 | A raw path with EMPTY quoted elements (from SET search_path = '', public: leading, between names, trailing) | Empty quoted elements are skipped like PostgreSQL skips them: the native resolution (public, or the marker schema) survives the migration, a rerun and a rotation login, the configured schema never wins, and a user's trailing "" is never stored as the no-append marker. | `test_empty_quoted_search_path_elements_are_skipped` |
+# | O22 | A database DAM creates in role mode, unrelated login with CONNECT via PUBLIC | PUBLIC's CREATE on schema public is revoked in the fresh database (red on 13/14, no-op on 15+): the unrelated login connects but cannot create a table in public; the DAM login keeps creating role-owned tables; an adopted database keeps its schema ACL. | `test_fresh_database_public_schema_closed_to_unrelated_logins` |
+# | O23 | A fresh database whose public schema the executor does not own (PG13/14 template1 owned by the bootstrap superuser) | The job still succeeds and emits an explicit WARNING with the manual REVOKE; PUBLIC keeps CREATE on 13/14; no warning and no PUBLIC CREATE on 15+. | `test_fresh_database_public_create_warns_when_executor_cannot_revoke` |
 
 
 # test passwords (annotated for the secret scanner; not secrets)
@@ -140,6 +145,9 @@ O21_OLD_LOGIN_PASSWORD = "O21OldPw2"  # notsecret
 P18_ROTATION_PASSWORD = "P18Rotation2"  # notsecret
 P20_ROTATION_PASSWORD = "P20Rotation2"  # notsecret
 P24_ROTATION_PASSWORD = "P24Rotation2"  # notsecret
+P25_ROTATION_PASSWORD = "P25Rotation2"  # notsecret
+O22_INTRUDER_PASSWORD = "O22Intruder2"  # notsecret
+P27_ROTATION_PASSWORD = "P27Rotation2"  # notsecret
 
 
 # ─── helpers ──────────────────────────────────────────────────────────────
@@ -10059,3 +10067,629 @@ def test_pg_catalog_only_search_path_preserves_empty_resolution(
     )
     _run_provision(pg, build_script(rotation_config), password=P24_ROTATION_PASSWORD)
     assert_unqualified_fails(f"{login}2", P24_ROTATION_PASSWORD, "rotation login")
+
+
+# ─── 23. review round 10: pg_temp-only paths, truncation, public CREATE ────
+
+
+@dataclasses.dataclass(frozen=True)
+class _PgTempOnlySpec:
+    """One path whose only kept tokens are pg_catalog/pg_temp (P25)."""
+
+    variant: str
+    setting_value: str
+    expected: str
+    forbidden: str
+    expected_store: str
+
+
+_PG_TEMP_ONLY_SPECS = [
+    pytest.param(
+        _PgTempOnlySpec(
+            variant="catalog_temp",
+            setting_value="pg_catalog, pg_temp",
+            expected="pg_class",
+            forbidden="ct-temp-twin",
+            expected_store='search_path=pg_catalog, pg_temp, ""',
+        ),
+        id="pg-catalog-pg-temp",
+    ),
+    pytest.param(
+        _PgTempOnlySpec(
+            variant="temp",
+            setting_value="pg_temp",
+            expected="pg_class",
+            forbidden="ct-temp-twin",
+            expected_store='search_path=pg_temp, ""',
+        ),
+        id="pg-temp-alone",
+    ),
+    pytest.param(
+        _PgTempOnlySpec(
+            variant="temp_catalog",
+            setting_value="pg_temp, pg_catalog",
+            expected="ct-temp-twin",
+            forbidden="pg_class",
+            expected_store='search_path=pg_temp, pg_catalog, ""',
+        ),
+        id="pg-temp-pg-catalog",
+    ),
+]
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("postgres", PG_VERSIONS, indirect=True)
+@pytest.mark.parametrize("spec", _PG_TEMP_ONLY_SPECS)
+def test_explicit_pg_temp_only_path_keeps_catalog_order(
+    postgres: PostgresContainer, spec: _PgTempOnlySpec
+) -> None:
+    """P25 — A path of only pg_catalog/pg_temp keeps its explicit order.
+
+    A legacy path whose only kept tokens are ``pg_catalog`` and an
+    explicit ``pg_temp`` resolves no user table unqualified, but its
+    ORDER matters for catalog names: an explicit ``pg_temp`` moves
+    the session's temporary schema out of its implicit first place,
+    so with ``pg_catalog, pg_temp`` or ``pg_temp`` alone a temporary
+    table named ``pg_class`` does NOT shadow the catalog (verified on
+    a real instance; ``pg_temp, pg_catalog`` and the empty path search
+    the temporary schema first). The all-unusable rule applied the
+    EMPTY path to such captures, so after the migration the temporary
+    twin shadowed the catalog (regression).
+
+    Required behavior: the explicit order is preserved without the
+    configured schemas appended -- the store marks it with a trailing
+    empty element (``""``) so reruns and rotation logins apply the
+    same order. Unqualified configured-schema tables stay unreachable
+    and the catalog-vs-temp resolution is unchanged after the
+    migration, an unchanged rerun and for a rotation login.
+    ``pg_temp, pg_catalog`` is the control (same resolution as the
+    empty path, green before and after the fix).
+    """
+    pg = postgres
+    db = f"pg_temp_only_{spec.variant}_db"
+    login = f"pto{spec.variant.replace('_', '')}_app"
+    role = f"pto{spec.variant.replace('_', '')}_own"
+    _create_database(pg, db)
+
+    # the configured schema's twin (first in the access list) and a
+    # public decoy: either would be reachable if the configured
+    # schemas were appended
+    result = pg.exec_psql(
+        EXECUTOR,
+        db,
+        "CREATE SCHEMA pto_sales; "
+        "CREATE TABLE pto_sales.orders (id int, note text); "
+        "INSERT INTO pto_sales.orders VALUES (1, 'pto-sales'); "
+        "CREATE TABLE public.orders (id int, note text); "
+        "INSERT INTO public.orders VALUES (1, 'pto-public');",
+    )
+    assert result.returncode == 0, result.stderr
+
+    access: list[tuple[str, tuple[str, ...]]] = [
+        ("pto_sales", ("SELECT", "INSERT")),
+        ("public", ("SELECT", "INSERT")),
+    ]
+    legacy_config = make_db_access(database=db, username=login, access=access)
+    _run_provision(pg, build_script(legacy_config))
+
+    # TEMP back for PUBLIC (legacy provisioning revoked it): the
+    # oracle creates a temporary table before AND after the switch
+    result = pg.exec_psql(
+        EXECUTOR,
+        db,
+        f"GRANT TEMP ON DATABASE {db} TO PUBLIC; "
+        f"ALTER ROLE {login} IN DATABASE {db} "
+        f"SET search_path TO {spec.setting_value};",
+    )
+    assert result.returncode == 0, result.stderr
+
+    # the oracle: a temporary pg_class twin with a distinguishing
+    # marker row; the catalog answers 'pg_class', the twin its marker
+    oracle_sql = (
+        "CREATE TEMP TABLE pg_class (relname text); "
+        "INSERT INTO pg_temp.pg_class VALUES ('ct-temp-twin'); "
+        "SELECT '<' || string_agg(DISTINCT relname, ',') || '>' FROM pg_class "
+        "WHERE relname IN ('pg_class', 'ct-temp-twin');"
+    )
+
+    def assert_resolution(user: str, password: str, where: str) -> None:
+        result = pg.login(user, password, db, oracle_sql)
+        assert result.returncode == 0, f"{where}: {result.stderr}"
+        assert f"<{spec.expected}>" in result.stdout, f"{where}: {result.stdout}"
+        assert f"<{spec.forbidden}>" not in result.stdout, f"{where}: {result.stdout}"
+        result = pg.login(user, password, db, "SELECT note FROM orders WHERE id = 1;")
+        assert result.returncode != 0, (
+            f"{where}: an unqualified user table became reachable: {result.stdout}"
+        )
+        assert 'relation "orders" does not exist' in result.stderr
+
+    assert_resolution(login, DB_PASSWORD, "before the switch")
+
+    role_config = make_db_access(database=db, username=login, role=role, access=access)
+    _run_provision(pg, build_script(role_config, legacy_config))
+    assert_resolution(login, DB_PASSWORD, "after the switch")
+    assert _stored_search_path(pg, db, role) == spec.expected_store
+
+    _run_provision(pg, build_script(role_config))
+    assert_resolution(login, DB_PASSWORD, "after an unchanged rerun")
+    assert _stored_search_path(pg, db, role) == spec.expected_store
+
+    rotation_config = make_db_access(
+        database=db, username=f"{login}2", role=role, access=access
+    )
+    _run_provision(pg, build_script(rotation_config), password=P25_ROTATION_PASSWORD)
+    assert_resolution(f"{login}2", P25_ROTATION_PASSWORD, "rotation login")
+
+
+@dataclasses.dataclass(frozen=True)
+class _TruncationSpec:
+    """One overlength search_path token variant (P26)."""
+
+    variant: str
+    schema: str
+    raw_token: str
+
+
+_TRUNCATION_SPECS = [
+    pytest.param(
+        _TruncationSpec(
+            variant="overlength",
+            schema="tr-" + "a" * 60,
+            raw_token="tr-" + "a" * 60 + "TAILxyz",
+        ),
+        id="overlength-ascii",
+    ),
+    pytest.param(
+        _TruncationSpec(
+            variant="exact",
+            schema="tr-" + "a" * 60,
+            raw_token="tr-" + "a" * 60,
+        ),
+        id="exact-63-bytes",
+    ),
+    pytest.param(
+        _TruncationSpec(
+            variant="multibyte",
+            schema="mb-" + "m" * 59,
+            raw_token="mb-" + "m" * 59 + "äzz",
+        ),
+        id="multibyte-boundary",
+    ),
+]
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("postgres", PG_VERSIONS, indirect=True)
+@pytest.mark.parametrize("spec", _TRUNCATION_SPECS)
+def test_overlength_search_path_token_is_truncated_like_postgres(
+    postgres: PostgresContainer, spec: _TruncationSpec
+) -> None:
+    """P26 — Overlength path tokens are truncated like PostgreSQL does.
+
+    PostgreSQL truncates every search_path element to NAMEDATALEN-1
+    (63) bytes before the lookup, never splitting a multibyte
+    character (verified on a real instance: a quoted 70-byte token
+    resolves the schema named by its first 63 bytes, and a token whose
+    63-byte cut would split ``ä`` resolves the 62-byte prefix). The
+    settlement compared the FULL token against the captured usable
+    set, so the overlength token dropped out and the unqualified query
+    read the public decoy after the migration (regression).
+
+    Required behavior: each parsed token is clipped exactly like an
+    identifier before the usability test; the long schema keeps
+    winning after the migration and an unchanged rerun, and the store
+    holds the truncated name. The exact 63-byte token is the control
+    (green before and after the fix).
+    """
+    pg = postgres
+    db = f"truncation_{spec.variant}_db"
+    login = f"tn{spec.variant}_app"
+    role = f"tn{spec.variant}_own"
+    _create_database(pg, db)
+
+    result = pg.exec_psql(
+        EXECUTOR,
+        db,
+        f"CREATE SCHEMA {_qi(spec.schema)}; "
+        f"CREATE TABLE {_qi(spec.schema)}.orders (id int, note text); "
+        f"INSERT INTO {_qi(spec.schema)}.orders VALUES (1, 'tn-long'); "
+        f"GRANT USAGE ON SCHEMA {_qi(spec.schema)} TO PUBLIC; "
+        f"GRANT SELECT ON {_qi(spec.schema)}.orders TO PUBLIC; "
+        "CREATE TABLE public.orders (id int, note text); "
+        "INSERT INTO public.orders VALUES (1, 'tn-public');",
+    )
+    assert result.returncode == 0, result.stderr
+
+    access: list[tuple[str, tuple[str, ...]]] = [("public", ("SELECT", "INSERT"))]
+    legacy_config = make_db_access(database=db, username=login, access=access)
+    _run_provision(pg, build_script(legacy_config))
+
+    # a STRING literal: an SQL identifier would be truncated by the
+    # scanner before it reaches the setting
+    raw_literal = spec.raw_token.replace("'", "''")
+    result = pg.exec_psql(
+        EXECUTOR,
+        db,
+        f"ALTER ROLE {login} IN DATABASE {db} "
+        f"SET search_path TO '{raw_literal}', public;",
+    )
+    assert result.returncode == 0, result.stderr
+
+    # the premises pinned: the schema name is at most 63 bytes, and
+    # the raw value carries the full, untruncated token
+    assert len(spec.schema.encode()) <= 63
+    result = pg.login(
+        login,
+        DB_PASSWORD,
+        db,
+        "SELECT pg_catalog.current_setting('search_path');",
+    )
+    assert result.returncode == 0, result.stderr
+    assert _qi(spec.raw_token) in result.stdout, result.stdout
+
+    _assert_unqualified_marker(
+        pg,
+        db,
+        login,
+        DB_PASSWORD,
+        "tn-long",
+        forbidden=("tn-public",),
+        where="before the switch",
+    )
+
+    role_config = make_db_access(database=db, username=login, role=role, access=access)
+    _run_provision(pg, build_script(role_config, legacy_config))
+    _assert_unqualified_marker(
+        pg,
+        db,
+        login,
+        DB_PASSWORD,
+        "tn-long",
+        forbidden=("tn-public",),
+        where="after the switch",
+    )
+    assert (
+        _stored_search_path(pg, db, role) == f"search_path={_qi(spec.schema)}, public"
+    )
+
+    _run_provision(pg, build_script(role_config))
+    _assert_unqualified_marker(
+        pg,
+        db,
+        login,
+        DB_PASSWORD,
+        "tn-long",
+        forbidden=("tn-public",),
+        where="after an unchanged rerun",
+    )
+
+
+def _public_schema_create_entries(pg: PostgresContainer, db: str) -> str:
+    """How many PUBLIC CREATE entries schema public's ACL carries."""
+    return pg.query(
+        EXECUTOR,
+        db,
+        "SELECT count(*) FROM pg_namespace n "
+        "CROSS JOIN LATERAL aclexplode(n.nspacl) AS a "
+        "WHERE n.nspname = 'public' AND a.grantee = 0 "
+        "AND a.privilege_type = 'CREATE'",
+    )
+
+
+@pytest.fixture
+def postgres_executor_owns_template_public(
+    request: pytest.FixtureRequest,
+    container_engine: str,
+    _pg_hba_conf: Path,
+) -> Generator[PostgresContainer]:
+    """A container whose template1 public schema the executor owns on
+    PostgreSQL 13/14, like an RDS master user: every new database's
+    public schema then belongs to the executor (PostgreSQL 15+ keeps
+    its pg_database_owner default, which the creating executor holds
+    anyway)."""
+    version = getattr(request, "param", "16")
+    for container in _start_postgres(
+        container_engine,
+        version,
+        _container_test_suffix(request.node.name),
+        _pg_hba_conf,
+    ):
+        if int(version) < 15:
+            result = container.exec_psql(
+                "postgres",
+                "template1",
+                f"ALTER SCHEMA public OWNER TO {EXECUTOR};",
+            )
+            assert result.returncode == 0, result.stderr
+        yield container
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize(
+    "postgres_executor_owns_template_public", PG_VERSIONS, indirect=True
+)
+def test_fresh_database_public_schema_closed_to_unrelated_logins(
+    postgres_executor_owns_template_public: PostgresContainer,
+) -> None:
+    """O22 — A database DAM creates closes schema public to other logins.
+
+    Role mode keeps CONNECT for PUBLIC on the databases it creates. On
+    PostgreSQL 13/14 a fresh database's public schema also grants
+    CREATE to PUBLIC, so ANY login of the instance could create
+    objects in the new database (PostgreSQL 15+ dropped that default).
+
+    Required behavior: the fresh-database branch revokes PUBLIC's
+    CREATE on schema public in the new database. An unrelated login
+    still connects (CONNECT via PUBLIC) but cannot create a table in
+    public; the DAM login keeps creating its tables there as the owner
+    role, also after an unchanged rerun. An adopted, pre-existing
+    database stays untouched (the fresh-only PUBLIC policy). Red on
+    13/14 only; 15-18 pass before and after the fix.
+    """
+    pg = postgres_executor_owns_template_public
+    result = pg.exec_psql(
+        "postgres",
+        "postgres",
+        f"CREATE ROLE o22_intruder LOGIN PASSWORD '{O22_INTRUDER_PASSWORD}';",
+    )
+    assert result.returncode == 0, result.stderr
+
+    # an ADOPTED database: it exists before DAM runs
+    _create_database(pg, "o22_adopted")
+    adopted_entries = _public_schema_create_entries(pg, "o22_adopted")
+
+    fresh_script = _render_provision(
+        "o22_fresh",
+        "o22_app",
+        role="o22_own",
+        access_list="public|ALL",
+        schemas_csv="public",
+    )
+    _run_provision(pg, fresh_script)
+    _run_provision(
+        pg,
+        _render_provision(
+            "o22_adopted",
+            "o22_app2",
+            role="o22_own2",
+            access_list="public|ALL",
+            schemas_csv="public",
+        ),
+    )
+
+    def assert_fresh_database_closed(where: str) -> None:
+        result = pg.login(
+            "o22_intruder", O22_INTRUDER_PASSWORD, "o22_fresh", "SELECT 'in';"
+        )
+        assert result.returncode == 0, f"{where}: {result.stderr}"
+        result = pg.login(
+            "o22_intruder",
+            O22_INTRUDER_PASSWORD,
+            "o22_fresh",
+            "CREATE TABLE public.intruder_t (id int);",
+        )
+        assert result.returncode != 0, (
+            f"{where}: an unrelated login created a table in schema public"
+        )
+        assert "permission denied for schema public" in result.stderr
+        assert _public_schema_create_entries(pg, "o22_fresh") == "0", where
+
+    assert_fresh_database_closed("after the first run")
+
+    # the DAM login keeps working: unqualified DDL lands in public and
+    # belongs to the owner role
+    result = pg.login(
+        "o22_app",
+        DB_PASSWORD,
+        "o22_fresh",
+        "CREATE TABLE app_t (id int); INSERT INTO app_t VALUES (1); "
+        "SELECT count(*) FROM public.app_t;",
+    )
+    assert result.returncode == 0, result.stderr
+    assert (
+        pg.query(
+            EXECUTOR,
+            "o22_fresh",
+            "SELECT tableowner FROM pg_tables "
+            "WHERE schemaname = 'public' AND tablename = 'app_t'",
+        )
+        == "o22_own"
+    )
+
+    _run_provision(pg, fresh_script)
+    assert_fresh_database_closed("after an unchanged rerun")
+
+    # the adopted database keeps its schema ACL (fresh-only policy)
+    assert _public_schema_create_entries(pg, "o22_adopted") == adopted_entries
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("postgres", PG_VERSIONS, indirect=True)
+def test_fresh_database_public_create_warns_when_executor_cannot_revoke(
+    postgres: PostgresContainer,
+) -> None:
+    """O23 — An executor that does not own schema public gets a warning.
+
+    In the default fixture the bootstrap superuser owns template1's
+    public schema, so on PostgreSQL 13/14 every new database's public
+    schema belongs to it and the non-superuser executor cannot revoke
+    PUBLIC's CREATE (PostgreSQL only warns "no privileges could be
+    revoked"). The job still succeeds -- CREATE DATABASE already
+    committed, so failing could not be repaired by a retry -- and
+    emits an explicit WARNING with the manual fix; PUBLIC keeps
+    CREATE. On 15+ the public schema never grants CREATE to PUBLIC:
+    no warning, no PUBLIC CREATE entry.
+    """
+    pg = postgres
+    result = _run_provision(
+        pg,
+        _render_provision(
+            "o23_fresh",
+            "o23_app",
+            role="o23_own",
+            access_list="public|ALL",
+            schemas_csv="public",
+        ),
+    )
+    warned = "PUBLIC keeps CREATE on schema public in the new database" in (
+        result.stderr
+    )
+    entries = _public_schema_create_entries(pg, "o23_fresh")
+    if int(pg.version) < 15:
+        assert warned, result.stderr
+        assert entries == "1"
+    else:
+        assert not warned, result.stderr
+        assert entries == "0"
+
+
+@dataclasses.dataclass(frozen=True)
+class _EmptyElementSpec:
+    """One raw path with empty quoted elements (P27)."""
+
+    variant: str
+    setting_value: str
+    raw_value: str
+    expected: str
+    forbidden: tuple[str, ...]
+    expected_store: str
+
+
+_EMPTY_ELEMENT_SPECS = [
+    pytest.param(
+        _EmptyElementSpec(
+            variant="leading",
+            setting_value="'', public",
+            raw_value='"", public',
+            expected="ee-public",
+            forbidden=("ee-sales", "ee-marker"),
+            expected_store="search_path=public",
+        ),
+        id="leading-empty",
+    ),
+    pytest.param(
+        _EmptyElementSpec(
+            variant="between",
+            setting_value="'', ee_mk, '', public",
+            raw_value='"", ee_mk, "", public',
+            expected="ee-marker",
+            forbidden=("ee-sales", "ee-public"),
+            expected_store="search_path=ee_mk, public",
+        ),
+        id="empty-between-names",
+    ),
+    pytest.param(
+        _EmptyElementSpec(
+            variant="trailing",
+            setting_value="public, ''",
+            raw_value='public, ""',
+            expected="ee-public",
+            forbidden=("ee-sales", "ee-marker"),
+            expected_store="search_path=public",
+        ),
+        id="trailing-empty",
+    ),
+]
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("postgres", PG_VERSIONS, indirect=True)
+@pytest.mark.parametrize("spec", _EMPTY_ELEMENT_SPECS)
+def test_empty_quoted_search_path_elements_are_skipped(
+    postgres: PostgresContainer, spec: _EmptyElementSpec
+) -> None:
+    """P27 — Empty quoted path elements are skipped like PostgreSQL does.
+
+    ``SET search_path = '', public`` stores the raw value
+    ``"", public``. PostgreSQL accepts an empty QUOTED element in any
+    position and skips it during the lookup (verified on a real
+    instance: ``"", public`` resolves public, ``"", sales, "", public``
+    resolves sales). The parser rejected an empty element before a
+    comma as invalid syntax, the capture kept no token, and the
+    configured schemas replaced the path: the unqualified query read
+    the configured schema's twin after the migration (regression).
+
+    Required behavior: empty quoted elements are skipped in every
+    position; the native resolution survives the migration, an
+    unchanged rerun and a rotation login. The trailing variant
+    (``public, ""``, green before the fix) pins that a user's trailing
+    empty element is never taken for the store's no-append marker: the
+    capture branch ignores it, the stored prefix is plain ``public``
+    and the configured schemas are still appended.
+    """
+    pg = postgres
+    db = f"empty_element_{spec.variant}_db"
+    login = f"ee{spec.variant}_app"
+    role = f"ee{spec.variant}_own"
+    _create_database(pg, db)
+
+    # the configured schema's twin (first in the access list, so it
+    # wins if the captured path is lost), the public twin and a marker
+    # schema readable through PUBLIC grants before and after the switch
+    result = pg.exec_psql(
+        EXECUTOR,
+        db,
+        "CREATE SCHEMA ee_sales; "
+        "CREATE TABLE ee_sales.orders (id int, note text); "
+        "INSERT INTO ee_sales.orders VALUES (1, 'ee-sales'); "
+        "CREATE SCHEMA ee_mk; "
+        "CREATE TABLE ee_mk.orders (id int, note text); "
+        "INSERT INTO ee_mk.orders VALUES (1, 'ee-marker'); "
+        "GRANT USAGE ON SCHEMA ee_mk TO PUBLIC; "
+        "GRANT SELECT ON ee_mk.orders TO PUBLIC; "
+        "CREATE TABLE public.orders (id int, note text); "
+        "INSERT INTO public.orders VALUES (1, 'ee-public');",
+    )
+    assert result.returncode == 0, result.stderr
+
+    access: list[tuple[str, tuple[str, ...]]] = [
+        ("ee_sales", ("SELECT", "INSERT")),
+        ("public", ("SELECT", "INSERT")),
+    ]
+    legacy_config = make_db_access(database=db, username=login, access=access)
+    _run_provision(pg, build_script(legacy_config))
+
+    result = pg.exec_psql(
+        EXECUTOR,
+        db,
+        f"ALTER ROLE {login} IN DATABASE {db} SET search_path = {spec.setting_value};",
+    )
+    assert result.returncode == 0, result.stderr
+
+    # the premise pinned: the raw value carries the empty elements
+    result = pg.login(
+        login,
+        DB_PASSWORD,
+        db,
+        "SELECT '[' || pg_catalog.current_setting('search_path') || ']';",
+    )
+    assert result.returncode == 0, result.stderr
+    assert f"[{spec.raw_value}]" in result.stdout, result.stdout
+
+    def assert_marker(user: str, password: str, where: str) -> None:
+        _assert_unqualified_marker(
+            pg,
+            db,
+            user,
+            password,
+            spec.expected,
+            forbidden=spec.forbidden,
+            where=where,
+        )
+
+    assert_marker(login, DB_PASSWORD, "before the switch")
+
+    role_config = make_db_access(database=db, username=login, role=role, access=access)
+    _run_provision(pg, build_script(role_config, legacy_config))
+    assert_marker(login, DB_PASSWORD, "after the switch")
+    assert _stored_search_path(pg, db, role) == spec.expected_store
+
+    _run_provision(pg, build_script(role_config))
+    assert_marker(login, DB_PASSWORD, "after an unchanged rerun")
+    assert _stored_search_path(pg, db, role) == spec.expected_store
+
+    rotation_config = make_db_access(
+        database=db, username=f"{login}2", role=role, access=access
+    )
+    _run_provision(pg, build_script(rotation_config), password=P27_ROTATION_PASSWORD)
+    assert_marker(f"{login}2", P27_ROTATION_PASSWORD, "rotation login")
