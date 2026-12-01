@@ -133,6 +133,7 @@ class KeycloakApi:
         user_agent: str = DEFAULT_USER_AGENT,
         *,
         require_https: bool = False,
+        proxy: str | None = None,
     ) -> None:
         """Initialize the Keycloak API client.
 
@@ -152,6 +153,9 @@ class KeycloakApi:
                 that pass a tenant-supplied Keycloak instance URL should set this to True
                 as an SSRF guard. Redirect-following needs no separate guard: httpx2.Client
                 already defaults to follow_redirects=False.
+            proxy: Optional proxy URL used for this client's requests only (e.g.
+                "http://squid.corp.redhat.com:3128"), instead of process-wide
+                HTTPS_PROXY variables. None connects directly.
         """
         _ = hooks
         if require_https and not url.startswith("https://"):
@@ -166,7 +170,7 @@ class KeycloakApi:
             },
             timeout=timeout,
             follow_redirects=False,
-            transport=httpx2.HTTPTransport(retries=max_retries),
+            transport=httpx2.HTTPTransport(retries=max_retries, proxy=proxy),
         )
         self._raw = RawKeycloakClient(self._client)
 

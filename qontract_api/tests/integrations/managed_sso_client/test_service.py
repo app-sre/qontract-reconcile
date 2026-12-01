@@ -1057,7 +1057,10 @@ def test_delete_builds_throwaway_client_when_realm_absent_from_keycloak_instance
 
     assert result.status == TaskStatus.SUCCESS
     mock_api_cls.assert_called_once_with(
-        url=management.issuer, initial_access_token="", require_https=True
+        url=management.issuer,
+        initial_access_token="",
+        require_https=True,
+        proxy=None,
     )
     mock_api_cls.return_value.delete_client.assert_called_once_with(
         client_id="my-app-old-bot", registration_access_token="reg-token"
