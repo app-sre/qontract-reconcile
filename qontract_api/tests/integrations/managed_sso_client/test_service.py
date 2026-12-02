@@ -1090,7 +1090,36 @@ def test_delete_treats_404_as_already_deleted(
     assert mock_secret_manager.delete.call_count == 2
 
 
-def test_delete_reraises_non_404_401_errors(
+def test_delete_401_reraises_and_keeps_secrets(
+    service: ManagedSsoClientService,
+    mock_secret_manager: MagicMock,
+    mock_keycloak: MagicMock,
+) -> None:
+    """A 401 must keep the vault secrets.
+
+    A 401 means the registration access token is invalid, not that the
+    client is gone. The vault secrets must survive so the client can be
+    reconciled again once the token issue is resolved. Deleting the secrets
+    here orphans the Keycloak client.
+    """
+    import httpx2
+
+    management = _management("my-app-old-bot")
+    mock_secret_manager.list.return_value = ["my-app-old-bot"]
+    mock_secret_manager.read_all.return_value = management.model_dump()
+    response = MagicMock()
+    response.status_code = httpx2.codes.UNAUTHORIZED
+    mock_keycloak.delete_client.side_effect = httpx2.HTTPStatusError(
+        "unauthorized", request=MagicMock(), response=response
+    )
+
+    result = service.reconcile([], dry_run=False)
+
+    assert result.status == TaskStatus.FAILED
+    mock_secret_manager.delete.assert_not_called()
+
+
+def test_delete_reraises_non_404_errors(
     service: ManagedSsoClientService,
     mock_secret_manager: MagicMock,
     mock_keycloak: MagicMock,

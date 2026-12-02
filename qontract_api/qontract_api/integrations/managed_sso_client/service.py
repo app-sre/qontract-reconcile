@@ -330,10 +330,12 @@ class ManagedSsoClientService:
                     registration_access_token=management.registration_access_token,
                 )
             except httpx2.HTTPStatusError as e:
-                if e.response.status_code not in {
-                    httpx2.codes.UNAUTHORIZED,
-                    httpx2.codes.NOT_FOUND,
-                }:
+                # Only a 404 proves the client is gone on Keycloak. A 401
+                # means the registration access token is invalid (e.g.
+                # invalidated by an IdP migration) while the client still
+                # exists - re-raise so the vault secrets survive and the
+                # client is not orphaned.
+                if e.response.status_code != httpx2.codes.NOT_FOUND:
                     raise
                 logger.warning(
                     f"Failed to delete managed SSO client {client_id}, treating as "

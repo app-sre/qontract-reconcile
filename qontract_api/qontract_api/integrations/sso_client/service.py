@@ -217,10 +217,11 @@ class SsoClientService:
                 registration_access_token=secret_data.registration_access_token,
             )
         except httpx2.HTTPStatusError as e:
-            if e.response.status_code not in {
-                httpx2.codes.UNAUTHORIZED,
-                httpx2.codes.NOT_FOUND,
-            }:
+            # Only a 404 proves the client is gone on Keycloak. A 401 means
+            # the registration access token is invalid (e.g. invalidated by an
+            # IdP migration) while the client still exists - re-raise so the
+            # vault secret survives and the client is not orphaned.
+            if e.response.status_code != httpx2.codes.NOT_FOUND:
                 raise
             logger.warning(
                 f"Failed to delete SSO client {action.sso_client_id}, "
