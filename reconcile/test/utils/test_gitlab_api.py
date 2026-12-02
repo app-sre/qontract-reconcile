@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock, create_autospec
 
 import pytest
-from gitlab.exceptions import GitlabGetError
+from gitlab.exceptions import GitlabGetError, GitlabListError
 from gitlab.v4.objects import (
     CurrentUser,
     Group,
@@ -134,6 +134,27 @@ def test_get_project_hooks_does_not_retry_permanent_lookup_errors(
 
     assert exc_info.value.response_code == response_code
     mocked_gl.projects.get.assert_called_once()
+
+
+@pytest.mark.parametrize("response_code", [403, 404])
+def test_get_project_hooks_does_not_retry_permanent_list_errors(
+    response_code: int,
+    mocked_gitlab_api: GitLabApi,
+    mocked_gl: Mock,
+    patch_sleep: None,
+) -> None:
+    mocked_gl.projects.get.reset_mock()
+    hooks_list = mocked_gl.projects.get.return_value.hooks.list
+    hooks_list.side_effect = GitlabListError(
+        "hooks unavailable", response_code=response_code
+    )
+
+    with pytest.raises(PermanentProjectHookLookupError) as exc_info:
+        mocked_gitlab_api.get_project_hooks("http://some-url/group/project")
+
+    assert exc_info.value.response_code == response_code
+    mocked_gl.projects.get.assert_called_once()
+    hooks_list.assert_called_once()
 
 
 def test_gitlab_api_init(

@@ -22,6 +22,7 @@ from gitlab import (
     Gitlab,
     GitlabCreateError,
     GitlabGetError,
+    GitlabListError,
 )
 from gitlab.const import (
     DEVELOPER_ACCESS,
@@ -630,7 +631,7 @@ class GitLabApi:
         try:
             p = self.gl.projects.get(repo)
             return p.hooks.list(per_page=100, get_all=True)
-        except GitlabGetError as e:
+        except (GitlabGetError, GitlabListError) as e:
             if e.response_code not in {403, 404}:
                 raise
             raise PermanentProjectHookLookupError(
