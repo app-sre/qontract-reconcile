@@ -54,6 +54,14 @@ class VaultConnectionError(Exception):
 
 SECRET_VERSION_LATEST = "LATEST"
 
+# Vault reports "not deleted" either as an empty deletion_time or as the
+# zero timestamp, depending on the API version.
+_VAULT_ZERO_DELETION_TIME = "0001-01-01T00:00:00Z"
+
+
+def _is_deleted(deletion_time: Any) -> bool:
+    return bool(deletion_time) and deletion_time != _VAULT_ZERO_DELETION_TIME
+
 
 class VaultClient:
     """
@@ -274,7 +282,12 @@ class VaultClient:
                 version=hvac_version,
             )
         except InvalidPath:
-            msg = f"version '{version}' not found for secret with path '{path}'."
+            details = self.__v2_version_not_found_details(
+                mount_point, read_path, version
+            )
+            msg = (
+                f"version '{version}' not found for secret with path '{path}'.{details}"
+            )
             raise SecretVersionNotFoundError(msg) from None
         except hvac.exceptions.Forbidden:
             msg = f"permission denied accessing secret '{path}'"
@@ -286,6 +299,74 @@ class VaultClient:
         secret_version = secret["data"]["metadata"]["version"]
         return data, secret_version
 
+    def __v2_version_not_found_details(
+        self, mount_point: str, read_path: str, version: str
+    ) -> str:
+        """Best-effort diagnostic details for a version-not-found error.
+
+        Reads the secret's metadata to report which versions exist and
+        whether the requested version or the secret itself is
+        deleted/destroyed. A flat "version not found" is otherwise
+        indistinguishable across a soft-deleted version, a destroyed
+        version, a version that never existed and a secret whose
+        metadata is gone entirely.
+
+        This is diagnostic-only enrichment: any failure while reading
+        or parsing the metadata degrades to a note about it, so it can
+        never mask the original error.
+        """
+        try:
+            metadata = self._client.secrets.kv.v2.read_metadata(
+                mount_point=mount_point, path=read_path
+            )
+        except InvalidPath:
+            return (
+                " the secret's metadata was not found either: the secret,"
+                " its mount, or its path does not exist in vault"
+            )
+        except Exception as e:
+            return f" the secret's metadata could not be read: {e!s}"
+
+        try:
+            return self.__format_v2_metadata_details(version, metadata)
+        except Exception as e:
+            return f" the secret's metadata could not be parsed: {e!s}"
+
+    @staticmethod
+    def __format_v2_metadata_details(version: str, metadata: Any) -> str:
+        data = (metadata or {}).get("data") or {}
+        versions: dict[str, Any] = data.get("versions") or {}
+
+        details = ""
+        if version != SECRET_VERSION_LATEST:
+            requested = versions.get(version)
+            if requested is None:
+                details += f" requested version {version} does not exist."
+            elif requested.get("destroyed"):
+                details += f" requested version {version} is destroyed."
+            elif _is_deleted(requested.get("deletion_time")):
+                details += (
+                    f" requested version {version} was soft-deleted"
+                    f" at {requested.get('deletion_time')}."
+                )
+
+        existing = []
+        for num in sorted(versions, key=int):
+            entry = versions[num] or {}
+            states = []
+            if entry.get("destroyed"):
+                states.append("destroyed")
+            if _is_deleted(entry.get("deletion_time")):
+                states.append(f"soft-deleted at {entry.get('deletion_time')}")
+            existing.append(f"{num} ({', '.join(states)})" if states else num)
+
+        details += (
+            f" secret metadata: current version {data.get('current_version')},"
+            f" total versions {data.get('total_versions')},"
+            f" existing versions: {', '.join(existing) if existing else 'none'}."
+        )
+        return details
+
     def _read_all_v1(self, path: str) -> Any:
         try:
             secret = self._client.read(path)
@@ -294,9 +375,39 @@ class VaultClient:
             raise SecretAccessForbiddenError(msg) from None
 
         if secret is None or not isinstance(secret, dict) or "data" not in secret:
-            raise SecretNotFoundError(path)
+            details = self.__v1_not_found_details(path)
+            raise SecretNotFoundError(f"secret not found at path '{path}'.{details}")
 
         return secret["data"]
+
+    def __v1_not_found_details(self, path: str) -> str:
+        """Best-effort diagnostic details for a v1 secret-not-found error.
+
+        KV v1 has no versions and no secret metadata, so there is no
+        equivalent of the KV v2 version-state enrichment. The best
+        available signal is listing the parent path: sibling entries
+        prove the path exists and the secret itself is missing (deleted
+        or mistyped), while an empty listing suggests the path or mount
+        is wrong entirely.
+
+        This is diagnostic-only enrichment: any failure while listing
+        degrades to a note about it, so it can never mask the original
+        error.
+        """
+        parent = path.rsplit("/", 1)[0] if "/" in path else None
+        if not parent:
+            return ""
+        try:
+            listing = self._list(parent)
+        except Exception as e:
+            return f" the contents of '{parent}' could not be listed: {e!s}"
+        entries = (listing or {}).get("keys") or []
+        if entries:
+            return (
+                f" entries found under '{parent}': {', '.join(sorted(entries))}."
+                " the secret itself is missing or was deleted"
+            )
+        return f" no entries found under '{parent}': the path or mount does not exist"
 
     @retry()
     def read(self, secret: Mapping[str, Any]) -> Any:
