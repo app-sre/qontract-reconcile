@@ -142,6 +142,7 @@ class GitlabOwnersService:
             secret_manager=self.secret_manager,
             settings=self.settings,
             ssl_verify=instance.ssl_verify,
+            resolved_token=token,
         ) as gitlab_client:
             for repo in instance.repos:
                 try:
@@ -325,6 +326,8 @@ class GitlabOwnersService:
         lgtms: set[str],
         gitlab_client: Any,
     ) -> tuple[bool, dict[str, ChangeReport]]:
+        # An empty changed-path set is never approved. The legacy integration
+        # removed the label and posted no report in that case.
         approved = bool(change_owners_map)
         report: dict[str, ChangeReport] = {}
 
