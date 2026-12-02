@@ -281,6 +281,11 @@ def _locked_error_log(msg: str) -> None:
         logging.error(msg)
 
 
+def _locked_warning_log(msg: str) -> None:
+    with _log_lock:
+        logging.warning(msg)
+
+
 class FetchRouteError(Exception):
     def __init__(self, msg: Any):
         super().__init__("error fetching route: " + str(msg))
@@ -628,7 +633,7 @@ def fetch_openshift_resource(
                 secret_reader=secret_reader,
             )
         except (SecretVersionNotFoundError, SecretVersionIsNoneError) as e:
-            raise FetchSecretError(e) from None
+            raise FetchSecretError(e) from e
     elif provider == "route":
         path = resource["resource"]["path"]
         _locked_debug_log(f"Processing {provider}: {path}")
@@ -730,6 +735,86 @@ def fetch_current_state(
         )
 
 
+def _add_desired_resource_to_inventory(
+    ri: ResourceInventory,
+    cluster: str,
+    namespace: str,
+    openshift_resource: OR,
+    privileged: bool,
+) -> None:
+    try:
+        ri.add_desired_resource(
+            cluster,
+            namespace,
+            openshift_resource,
+            privileged,
+        )
+    except KeyError:
+        # This is failing because in the managed_type loop (where the
+        # `initialize_resource_type` method was called), this specific
+        # combination was not initialized, meaning that it shouldn't be
+        # managed. But someone is trying to add it via app-interface
+        ri.register_error()
+        msg = f"[{cluster}/{namespace}] unknown kind: {openshift_resource.kind}. hint: is it missing from managedResourceTypes?"
+        _locked_error_log(msg)
+    except ResourceKeyExistsError:
+        # This is failing because an attempt to add
+        # a desired resource with the same name and
+        # the same type was already added previously
+        ri.register_error()
+        msg = f"[{cluster}/{namespace}] desired item already exists: {openshift_resource.kind}/{openshift_resource.name}."
+        _locked_error_log(msg)
+    except ResourceNotManagedError:
+        # This is failing because the resource name is
+        # not in the list of resource names that are managed
+        ri.register_error()
+        msg = f"[{cluster}/{namespace}] desired item is not managed: {openshift_resource.kind}/{openshift_resource.name}."
+        _locked_error_log(msg)
+
+
+def _skip_secret_with_missing_vault_version(
+    oc: OCClient,
+    ri: ResourceInventory,
+    cluster: str,
+    namespace: str,
+    resource: Mapping[str, Any],
+    privileged: bool,
+) -> None:
+    """Handle a vault-secret whose version is missing in vault.
+
+    Called by the openshift-vault-secrets integration when a referenced
+    vault secret version is missing (e.g. after a tenant-side secret
+    deletion). Instead of failing the whole integration, log a warning and
+    register the currently deployed Secret - if any - as the desired state,
+    so that it is left unchanged and not deleted. Other resources continue
+    to be reconciled.
+    """
+    path = resource["path"]
+    version = resource["version"]
+    rn = resource["name"]
+    name = path.split("/")[-1] if rn is None else rn
+    _locked_warning_log(
+        f"[{cluster}/{namespace}] vault secret version '{version}' not found "
+        f"for path '{path}'. skipping Secret '{name}'. the currently deployed "
+        "Secret, if any, is left unchanged."
+    )
+    try:
+        items = oc.get_items("Secret", namespace=namespace, resource_names=[name])
+    except StatusCodeError as e:
+        # fail closed: if the current state of the Secret can not be
+        # determined, skipping it would risk deleting it
+        ri.register_error()
+        _locked_error_log(f"[{cluster}/{namespace}] {e!s}")
+        return
+    for item in items:
+        openshift_resource = OR(
+            item, QONTRACT_INTEGRATION, QONTRACT_INTEGRATION_VERSION
+        )
+        _add_desired_resource_to_inventory(
+            ri, cluster, namespace, openshift_resource, privileged
+        )
+
+
 def fetch_desired_state(
     oc: OCClient,
     ri: ResourceInventory,
@@ -752,7 +837,6 @@ def fetch_desired_state(
         )
     except (
         FetchResourceError,
-        FetchSecretError,
         FetchRouteError,
         UnknownProviderError,
     ) as e:
@@ -760,38 +844,28 @@ def fetch_desired_state(
         msg = f"[{cluster}/{namespace}] {e!s}"
         _locked_error_log(msg)
         return
+    except FetchSecretError as e:
+        # a missing vault secret version should not hard-fail the
+        # openshift-vault-secrets integration: skip the affected Secret
+        # and keep reconciling the other resources. the missing version
+        # is still an error for every other integration.
+        if (
+            QONTRACT_INTEGRATION == "openshift-vault-secrets"
+            and resource["provider"] == "vault-secret"
+            and isinstance(e.__cause__, SecretVersionNotFoundError)
+        ):
+            _skip_secret_with_missing_vault_version(
+                oc, ri, cluster, namespace, resource, privileged
+            )
+            return
+        ri.register_error()
+        msg = f"[{cluster}/{namespace}] {e!s}"
+        _locked_error_log(msg)
+        return
     # add to inventory
-    try:
-        ri.add_desired_resource(
-            cluster,
-            namespace,
-            openshift_resource,
-            privileged,
-        )
-    except KeyError:
-        # This is failing because in the managed_type loop (where the
-        # `initialize_resource_type` method was called), this specific
-        # combination was not initialized, meaning that it shouldn't be
-        # managed. But someone is trying to add it via app-interface
-        ri.register_error()
-        msg = f"[{cluster}/{namespace}] unknown kind: {openshift_resource.kind}. hint: is it missing from managedResourceTypes?"
-        _locked_error_log(msg)
-        return
-    except ResourceKeyExistsError:
-        # This is failing because an attempt to add
-        # a desired resource with the same name and
-        # the same type was already added previously
-        ri.register_error()
-        msg = f"[{cluster}/{namespace}] desired item already exists: {openshift_resource.kind}/{openshift_resource.name}."
-        _locked_error_log(msg)
-        return
-    except ResourceNotManagedError:
-        # This is failing because the resource name is
-        # not in the list of resource names that are managed
-        ri.register_error()
-        msg = f"[{cluster}/{namespace}] desired item is not managed: {openshift_resource.kind}/{openshift_resource.name}."
-        _locked_error_log(msg)
-        return
+    _add_desired_resource_to_inventory(
+        ri, cluster, namespace, openshift_resource, privileged
+    )
 
 
 def fetch_states(

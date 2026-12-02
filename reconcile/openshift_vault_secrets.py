@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 QONTRACT_INTEGRATION = "openshift-vault-secrets"
-QONTRACT_INTEGRATION_VERSION = make_semver(1, 9, 3)
+QONTRACT_INTEGRATION_VERSION = make_semver(1, 10, 0)
 PROVIDERS = ["vault-secret"]
 
 

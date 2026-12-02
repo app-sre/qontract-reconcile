@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import logging
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -31,6 +32,7 @@ from reconcile.utils import oc
 from reconcile.utils.exceptions import AppInterfaceSettingsError
 from reconcile.utils.openshift_resource import OpenshiftResource as OR
 from reconcile.utils.openshift_resource import ResourceInventory
+from reconcile.utils.vault import SecretVersionNotFoundError
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -291,6 +293,153 @@ def test_desired_state_uses_supplied_reader(
     })
 
 
+@pytest.fixture
+def deployed_secret() -> dict[str, Any]:
+    return {
+        "kind": "Secret",
+        "apiVersion": "v1",
+        "metadata": {"name": "example"},
+        "type": "Opaque",
+        "data": {"key": "b2xk"},
+    }
+
+
+def test_desired_state_missing_vault_version_skips_secret(
+    oc_cs1_mock: MagicMock,
+    secret_reader: MagicMock,
+    vault_resource: Mapping[str, str | None],
+    deployed_secret: dict[str, Any],
+    mocker: MockerFixture,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    mocker.patch.object(orb, "QONTRACT_INTEGRATION", "openshift-vault-secrets")
+    secret_reader.read_all.side_effect = SecretVersionNotFoundError(
+        "version '1' not found for secret with path 'example/secret'."
+    )
+    oc_cs1_mock.get_items.return_value = [deployed_secret]
+    ri = ResourceInventory()
+    ri.initialize_resource_type("cs1", "ns1", "Secret")
+
+    with caplog.at_level(logging.WARNING, logger="reconcile.openshift_resources_base"):
+        orb.fetch_states(
+            spec=ob.DesiredStateSpec(
+                oc=oc_cs1_mock,
+                cluster="cs1",
+                namespace="ns1",
+                resource=vault_resource,
+                parent={},
+            ),
+            ri=ri,
+            cache=orb.Jinja2TemplateCache(),
+            repo_url=REPO_URL,
+            secret_reader=secret_reader,
+        )
+
+    # no error registered: the integration keeps reconciling
+    assert not ri.has_error_registered()
+    # the deployed Secret is preserved as the desired state, so that
+    # it is not deleted by the differ
+    _, _, _, resources = next(iter(ri))
+    assert resources["desired"]["example"].body["data"] == {"key": "b2xk"}
+    oc_cs1_mock.get_items.assert_called_once_with(
+        "Secret", namespace="ns1", resource_names=["example"]
+    )
+    assert any(
+        "vault secret version '1' not found" in message for message in caplog.messages
+    )
+
+
+def test_desired_state_missing_vault_version_secret_not_deployed(
+    oc_cs1_mock: MagicMock,
+    secret_reader: MagicMock,
+    vault_resource: Mapping[str, str | None],
+    mocker: MockerFixture,
+) -> None:
+    mocker.patch.object(orb, "QONTRACT_INTEGRATION", "openshift-vault-secrets")
+    secret_reader.read_all.side_effect = SecretVersionNotFoundError("not found")
+    oc_cs1_mock.get_items.return_value = []
+    ri = ResourceInventory()
+    ri.initialize_resource_type("cs1", "ns1", "Secret")
+
+    orb.fetch_states(
+        spec=ob.DesiredStateSpec(
+            oc=oc_cs1_mock,
+            cluster="cs1",
+            namespace="ns1",
+            resource=vault_resource,
+            parent={},
+        ),
+        ri=ri,
+        cache=orb.Jinja2TemplateCache(),
+        repo_url=REPO_URL,
+        secret_reader=secret_reader,
+    )
+
+    assert not ri.has_error_registered()
+    _, _, _, resources = next(iter(ri))
+    assert len(resources["desired"]) == 0
+
+
+def test_desired_state_missing_vault_version_oc_error_fails_closed(
+    oc_cs1_mock: MagicMock,
+    secret_reader: MagicMock,
+    vault_resource: Mapping[str, str | None],
+    mocker: MockerFixture,
+) -> None:
+    mocker.patch.object(orb, "QONTRACT_INTEGRATION", "openshift-vault-secrets")
+    secret_reader.read_all.side_effect = SecretVersionNotFoundError("not found")
+    oc_cs1_mock.get_items.side_effect = oc.StatusCodeError("boom")
+    ri = ResourceInventory()
+    ri.initialize_resource_type("cs1", "ns1", "Secret")
+
+    orb.fetch_states(
+        spec=ob.DesiredStateSpec(
+            oc=oc_cs1_mock,
+            cluster="cs1",
+            namespace="ns1",
+            resource=vault_resource,
+            parent={},
+        ),
+        ri=ri,
+        cache=orb.Jinja2TemplateCache(),
+        repo_url=REPO_URL,
+        secret_reader=secret_reader,
+    )
+
+    # if the current state can not be determined, the integration
+    # must fail rather than risk deleting the Secret
+    assert ri.has_error_registered()
+
+
+def test_desired_state_missing_vault_version_still_fails_other_integrations(
+    oc_cs1_mock: MagicMock,
+    secret_reader: MagicMock,
+    vault_resource: Mapping[str, str | None],
+    mocker: MockerFixture,
+) -> None:
+    mocker.patch.object(orb, "QONTRACT_INTEGRATION", "openshift-resources")
+    secret_reader.read_all.side_effect = SecretVersionNotFoundError("not found")
+    ri = ResourceInventory()
+    ri.initialize_resource_type("cs1", "ns1", "Secret")
+
+    orb.fetch_states(
+        spec=ob.DesiredStateSpec(
+            oc=oc_cs1_mock,
+            cluster="cs1",
+            namespace="ns1",
+            resource=vault_resource,
+            parent={},
+        ),
+        ri=ri,
+        cache=orb.Jinja2TemplateCache(),
+        repo_url=REPO_URL,
+        secret_reader=secret_reader,
+    )
+
+    assert ri.has_error_registered()
+    oc_cs1_mock.get_items.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("provider", "resource_type"),
     [
@@ -450,6 +599,13 @@ def oc_cs1(mocker: MockerFixture) -> oc.OCClient:
         "Template": ["template.openshift.io/v1"],
         "Subscription": ["apps.open-cluster-management.io/v1", "operators.coreos.com"],
     }
+    client.get_items.return_value = []
+    return client
+
+
+@pytest.fixture
+def oc_cs1_mock(mocker: MockerFixture) -> MagicMock:
+    client = mocker.patch("reconcile.utils.oc.OCNative", autospec=True)
     client.get_items.return_value = []
     return client
 
