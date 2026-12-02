@@ -8,7 +8,7 @@ from qontract_utils.differ import diff_iterables
 from reconcile import queries
 from reconcile.jenkins_job_builder import init_jjb
 from reconcile.utils.defer import defer
-from reconcile.utils.gitlab_api import GitLabApi
+from reconcile.utils.gitlab_api import GitLabApi, PermanentProjectHookLookupError
 from reconcile.utils.secret_reader import SecretReader
 
 if TYPE_CHECKING:
@@ -30,6 +30,12 @@ def get_hooks_to_add(
     for project_url, desired_hooks in desired_state.items():
         try:
             current_hooks = gl.get_project_hooks(project_url)
+        except PermanentProjectHookLookupError as e:
+            logging.warning(
+                "Unable to list hooks for %s: %s; skipping creation", project_url, e
+            )
+            diff[project_url] = []
+            continue
         except Exception:
             logging.exception(
                 "Unable to list hooks for %s; skipping creation", project_url

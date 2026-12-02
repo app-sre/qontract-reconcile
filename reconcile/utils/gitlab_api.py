@@ -72,6 +72,10 @@ DEFAULT_MAIN_BRANCH = "master"
 MAX_PER_PAGE = 100
 
 
+class PermanentProjectHookLookupError(GitlabGetError):
+    """A project hook lookup that cannot be fixed by retrying."""
+
+
 class MRState:
     """
     Data class to help users selecting the correct Merge Request state.
@@ -618,13 +622,22 @@ class GitLabApi:
             return None
         return user[0]
 
-    @retry()
+    @retry(no_retry_exceptions=(PermanentProjectHookLookupError,))
     def get_project_hooks(self, repo_url: str) -> list[ProjectHook]:
         repo = repo_url.removeprefix(self.server).strip("/")
         # A failed project lookup must not look like an empty hook list: callers
         # would create every desired hook again during a GitLab API outage.
-        p = self.gl.projects.get(repo)
-        return p.hooks.list(per_page=100, get_all=True)
+        try:
+            p = self.gl.projects.get(repo)
+            return p.hooks.list(per_page=100, get_all=True)
+        except GitlabGetError as e:
+            if e.response_code not in {403, 404}:
+                raise
+            raise PermanentProjectHookLookupError(
+                e.error_message,
+                response_code=e.response_code,
+                response_body=e.response_body,
+            ) from e
 
     def create_project_hook(self, repo_url: str, data: Mapping) -> None:
         p = self.get_project(repo_url)

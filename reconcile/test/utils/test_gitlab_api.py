@@ -41,7 +41,12 @@ from gitlab.v4.objects import (
 )
 from requests.exceptions import ConnectTimeout
 
-from reconcile.utils.gitlab_api import Assignment, Comment, GitLabApi
+from reconcile.utils.gitlab_api import (
+    Assignment,
+    Comment,
+    GitLabApi,
+    PermanentProjectHookLookupError,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -102,12 +107,33 @@ def test_get_project_hooks_fails_closed_when_project_lookup_is_degraded(
     mocked_gl: Mock,
     patch_sleep: None,
 ) -> None:
+    mocked_gl.projects.get.reset_mock()
     mocked_gl.projects.get.side_effect = GitlabGetError(
         "too many requests", response_code=429
     )
 
     with pytest.raises(GitlabGetError, match="too many requests"):
         mocked_gitlab_api.get_project_hooks("http://some-url/group/project")
+    assert mocked_gl.projects.get.call_count == 3
+
+
+@pytest.mark.parametrize("response_code", [403, 404])
+def test_get_project_hooks_does_not_retry_permanent_lookup_errors(
+    response_code: int,
+    mocked_gitlab_api: GitLabApi,
+    mocked_gl: Mock,
+    patch_sleep: None,
+) -> None:
+    mocked_gl.projects.get.reset_mock()
+    mocked_gl.projects.get.side_effect = GitlabGetError(
+        "project unavailable", response_code=response_code
+    )
+
+    with pytest.raises(PermanentProjectHookLookupError) as exc_info:
+        mocked_gitlab_api.get_project_hooks("http://some-url/group/project")
+
+    assert exc_info.value.response_code == response_code
+    mocked_gl.projects.get.assert_called_once()
 
 
 def test_gitlab_api_init(

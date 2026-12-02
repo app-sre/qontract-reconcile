@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from reconcile import jenkins_webhooks, jenkins_webhooks_cleaner
+from reconcile.utils.gitlab_api import PermanentProjectHookLookupError
 
 if TYPE_CHECKING:
     from pytest_mock import MockerFixture
@@ -112,6 +113,24 @@ def test_jenkins_webhooks_skips_creation_when_listing_fails(
     jenkins_webhooks.run(dry_run=dry_run)
 
     gl.create_project_hook.assert_not_called()
+
+
+def test_jenkins_webhooks_logs_permanent_lookup_without_traceback(
+    mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+) -> None:
+    gl = mocker.Mock()
+    gl.get_project_hooks.side_effect = PermanentProjectHookLookupError(
+        "forbidden", response_code=403
+    )
+    desired = {PROJECT_URL: [{"job_url": JOB_URL, "trigger": ["mr"]}]}
+
+    result = jenkins_webhooks.get_hooks_to_add(desired, gl)
+
+    assert result == {PROJECT_URL: []}
+    assert any(
+        record.levelname == "WARNING" and record.exc_info is None
+        for record in caplog.records
+    )
 
 
 @pytest.fixture

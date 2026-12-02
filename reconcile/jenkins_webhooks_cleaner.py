@@ -11,7 +11,7 @@ from reconcile.typed_queries.app_interface_vault_settings import (
 )
 from reconcile.typed_queries.jenkins import get_jenkins_instances
 from reconcile.utils.defer import defer
-from reconcile.utils.gitlab_api import GitLabApi
+from reconcile.utils.gitlab_api import GitLabApi, PermanentProjectHookLookupError
 from reconcile.utils.secret_reader import create_secret_reader
 
 if TYPE_CHECKING:
@@ -192,6 +192,13 @@ def run(dry_run: bool, defer: Callable | None = None) -> None:
                         deleting_hook_id = None
                     seen.remove(existing)
                 seen.append(hook)
+        except PermanentProjectHookLookupError as e:
+            logging.warning(
+                "Unable to inspect Jenkins webhooks for %s: %s; "
+                "continuing with next repository",
+                repo,
+                e,
+            )
         except Exception:
             if deleting_hook_id is not None:
                 logging.exception(
