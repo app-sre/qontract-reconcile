@@ -32,8 +32,8 @@ Adopt a **server-owned integration state** model for qontract-api integrations t
 
 1. **Client contract:** Reconcile `-api` integrations send **`state_ref`**, **desired state**, and **`dry_run`** only; persisted integration state lives on the server (no client state I/O).
 2. **StateRef:** Each integration registers a fixed server-side reference mapped to a stable persistence key (typically an S3 object path). **Default for greenfield integrations:** `state/<integration>-api/...`. Map StateRef to a **legacy S3 key** only when cutover or rollback requires that object (e.g. `ldap-groups.managed_groups` → `state/ldap-groups/managed_groups` for ldap-groups).
-3. **StateStore:** qontract-api provides load/save with a **per-StateRef lock** so only one worker mutates a given state's persistence at a time. Locks use a bounded lease; **save** runs only while the holder still owns the lock (renewal, stale-holder recovery, and fencing are defined in StateStore implementation). External API mutations started under a lock must not commit after the worker loses the lease; StateStore defines how in-flight calls are cancelled, ignored, or generation-checked (implementation detail).
-4. **Worker flow:** On task execution: acquire lock → load persisted state → reconcile external API using the loaded state as the current managed set → **reduce** only **applied** actions into new state → save (skip save on dry-run) → release lock. When `dry_run` is true, skip external mutations; **applied actions** are empty and persisted state is unchanged.
+3. **StateStore:** qontract-api provides load/save with a **per-StateRef write lock** so only one worker mutates a given state's persistence at a time on the **apply** path (Decision item 4). Locks use a bounded lease; **save** runs only while the holder still owns the lock (renewal, stale-holder recovery, and fencing are defined in StateStore implementation). External API mutations started under a lock must not commit after the worker loses the lease; StateStore defines how in-flight calls are cancelled, ignored, or generation-checked (implementation detail).
+4. **Worker flow:** **Apply** (`dry_run` false): acquire per-StateRef **write** lock → load persisted state → reconcile with external mutations → **reduce** applied actions → save → release lock. **Dry-run** (`dry_run` true): load persisted state **without** the write lock → read-only reconcile (no external mutations, no reduce/save) → return planned actions; persisted state unchanged. Dry-runs may run concurrently with each other and with apply workers; they use a point-in-time snapshot and do not take the writer slot.
 5. **Reducer:** Each integration defines a pure function `(old_state, applied_actions) → new_state`. **Applied actions** are those that succeeded against the external API in that run when `dry_run` is false. Transitions depend on that integration's action model and state schema (a sorted managed-key set is a common shape; see **Implementation Guidelines**).
 6. **Crash safety:** Use two-phase state updates when a crash mid-task could confuse the next run. **Creates:** update persisted state **before** the external create (next run re-checks before creating again). **Deletes:** update persisted state **after** the external delete succeeds. **Updates:** no special ordering unless the integration doc says otherwise. Integration docs define pending-state or idempotent lookup for create recovery and state cleanup when delete succeeded but save failed. Document crash recovery in the integration doc (see **Implementation Guidelines**).
 
@@ -45,7 +45,7 @@ Adopt a **server-owned integration state** model for qontract-api integrations t
 
 ### End-to-end reconcile flow
 
-Illustrates Decision items 1–4 and registration and ownership: one stateful reconcile POST from the `-api` client through router enqueue, worker lock, state load/save, and external reconcile. Client result retrieval follows ADR-003 (POST returns a task id; client polls GET for completion).
+Illustrates Decision items 1–4 and registration and ownership: one stateful reconcile POST from the `-api` client through router enqueue, worker apply vs dry-run paths, state load/save, and external reconcile. Client result retrieval follows ADR-003 (POST returns a task id; client polls GET for completion).
 
 ```mermaid
 sequenceDiagram
@@ -68,16 +68,17 @@ sequenceDiagram
     R-->>C: 202 Accepted + task_id
     Note over C,W: Client polls while worker runs
     C->>R: GET task status
-    W->>L: acquire lock
-    W->>B: load state
     alt dry_run
+        W->>B: load state
         W->>E: read-only reconcile
     else apply
+        W->>L: acquire lock
+        W->>B: load state
         W->>E: apply actions
         W->>W: reducer(state, applied_actions)
         W->>B: save state
+        W->>L: release lock
     end
-    W->>L: release lock
     R-->>C: result when complete
 ```
 
@@ -85,12 +86,13 @@ sequenceDiagram
 
 - **Client:** `state_ref`, desired state, and `dry_run` only; not backend credentials or server-resolved persistence keys.
 - **qontract-api (router):** resolves the registered state definition from `state_ref` and payload, rejects `state_ref` not registered for this integration, authorizes (OPA when enabled), resolves credentials, enqueues a task with a concrete StateRef.
-- **Worker:** per-StateRef lock spans load → reconcile → reduce → save.
+- **Worker (apply):** per-StateRef **write** lock spans load → reconcile → reduce → save.
+- **Worker (dry-run):** load persisted state without the write lock; read-only reconcile; no save. Snapshot may lag an in-flight apply; dry-run does not take the writer slot.
 
 ### Key Points
 
 - **Server-owned state:** qontract-api loads, updates, and saves integration state.
-- **One writer per StateRef:** A per-StateRef lock covers load → reconcile → reduce → save so concurrent workers cannot corrupt the same persisted state.
+- **One writer per StateRef (apply):** On the apply path, a per-StateRef **write** lock covers load → reconcile → reduce → save so concurrent apply workers cannot corrupt the same persisted state. Dry-run does not acquire that lock.
 - **Applied actions only:** New persisted state is produced only from actions that actually succeeded in that run (integration-specific reducer).
 
 ## Alternatives Considered
@@ -169,7 +171,7 @@ qontract-api owns integration state: StateRef registration, StateStore load/save
 ### Checklist
 
 - [ ] Register each state by `(integration, state_name)` → persistence key; document mapping, global vs partitioned layout, and permitted endpoints in the integration doc.
-- [ ] **Celery task:** lock → load state → pass loaded state into L3 reconcile → reconcile → reduce → save; skip save when `dry_run` is true; on dry-run, applied actions are empty and persisted state is unchanged.
+- [ ] **Celery task:** apply: write lock → load → L3 reconcile → reduce → save; dry-run: load without write lock → read-only reconcile (no save); applied actions empty on dry-run and persisted state unchanged.
 - [ ] **L3 service** returns **applied actions** from reconcile (ADR-014); reducer is pure over `(state, applied_actions)`.
 - [ ] Document two-phase state rules for crash-sensitive operations, if any (Decision item 6).
 - [ ] Add or change routes/models, then regenerate OpenAPI and `qontract_api_client` (do not hand-edit generated files).
