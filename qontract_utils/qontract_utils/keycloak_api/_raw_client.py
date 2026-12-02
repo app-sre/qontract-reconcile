@@ -143,12 +143,13 @@ class RawClientRepresentation(BaseModel):
 class RawKeycloakClient:
     """Thin httpx2-based Keycloak client - request building and pydantic (de)serialization only."""
 
-    # Keycloak's browser error-page text proving a client does not exist
-    # (verified against RHBK 26 / auth.redhat.com). Matching only this exact
-    # text keeps the probe fail-safe: any other response - a redirect_uri
-    # rejection, a rendered login page, an unrecognized error variant -
-    # reports the client as existing.
+    # Keycloak's browser error-page texts that settle a client's existence
+    # (verified against RHBK 26 / auth.redhat.com). Only these exact texts
+    # count as evidence - any other response raises instead, so an
+    # unavailable or unrecognizable probe is never mistaken for a verified
+    # answer.
     CLIENT_NOT_FOUND_TEXT = "Client not found"
+    REDIRECT_URI_REJECTED_TEXT = "Invalid parameter: redirect_uri"
 
     # Placeholder redirect for the existence probe: syntactically valid (an
     # invalid one would make Keycloak reject redirect_uri before the client
@@ -222,8 +223,12 @@ class RawKeycloakClient:
         redirect_uri, Keycloak rejects an existing client with 'Invalid
         parameter: redirect_uri' (or renders the login page / redirects for
         permissive redirect configs) and a missing client with the 'Client
-        not found' error page. Both are plain 400s, so the page text is the
-        only discriminator.
+        not found' error page.
+
+        Only interpretable outcomes return a verdict. Any other response -
+        an unavailable endpoint (e.g. 503), an unrecognized error page -
+        raises httpx2.HTTPStatusError, so a failed probe is never mistaken
+        for a verified answer.
         """
         response = self._client.get(
             "/protocol/openid-connect/auth",
@@ -233,4 +238,20 @@ class RawKeycloakClient:
                 "redirect_uri": self.PROBE_REDIRECT_URI,
             },
         )
-        return self.CLIENT_NOT_FOUND_TEXT not in response.text
+        if response.status_code == httpx2.codes.BAD_REQUEST:
+            if self.CLIENT_NOT_FOUND_TEXT in response.text:
+                return False
+            if self.REDIRECT_URI_REJECTED_TEXT in response.text:
+                return True
+        elif response.is_success or response.is_redirect:
+            # Keycloak proceeded past client resolution - a missing client
+            # always yields the 'Client not found' error page instead.
+            return True
+        response.raise_for_status()
+        raise httpx2.HTTPStatusError(
+            f"Keycloak authorize-endpoint existence probe for client "
+            f"{client_id!r} returned an uninterpretable response "
+            f"({response.status_code})",
+            request=response.request,
+            response=response,
+        )

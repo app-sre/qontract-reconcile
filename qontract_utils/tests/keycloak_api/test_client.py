@@ -340,6 +340,31 @@ def test_delete_client_401_with_existing_client_raises(
     assert "still exists" in str(exc_info.value)
 
 
+def test_delete_client_401_propagates_probe_failure(httpserver: HTTPServer) -> None:
+    """A failed probe must propagate, not masquerade as verified existence.
+
+    If the authorize endpoint itself is unavailable (e.g. 503), the delete
+    must fail with that real error - not with KeycloakDeleteUnauthorizedError
+    claiming the client was verified to exist.
+    """
+    api = _make_api(httpserver, initial_access_token="initial-token")
+    httpserver.expect_request(
+        f"{REGISTER_PATH}/live-client", method="DELETE"
+    ).respond_with_data(status=401)
+    httpserver.expect_request(AUTHORIZE_PATH, method="GET").respond_with_data(
+        status=503,
+        response_data="<html><body>Service Unavailable</body></html>",
+        content_type="text/html",
+    )
+
+    with pytest.raises(httpx2.HTTPStatusError) as exc_info:
+        api.delete_client(
+            client_id="live-client", registration_access_token="reg-token"
+        )
+
+    assert exc_info.value.response.status_code == 503
+
+
 def test_delete_client_reraises_other_errors(httpserver: HTTPServer) -> None:
     api = _make_api(httpserver, initial_access_token="initial-token")
     httpserver.expect_request(
@@ -390,6 +415,50 @@ def test_client_exists_true_on_rendered_login_page(httpserver: HTTPServer) -> No
     )
 
     assert api.client_exists("live-client") is True
+
+
+def test_client_exists_true_on_redirect_to_login(httpserver: HTTPServer) -> None:
+    api = _make_api(httpserver, initial_access_token="initial-token")
+    httpserver.expect_request(AUTHORIZE_PATH, method="GET").respond_with_data(
+        status=302, headers={"Location": "/login"}
+    )
+
+    assert api.client_exists("live-client") is True
+
+
+def test_client_exists_raises_on_unavailable_probe(httpserver: HTTPServer) -> None:
+    """A failed probe must not be mistaken for a verified answer.
+
+    An unavailable authorize endpoint (e.g. 503) proves nothing about the
+    client - propagating the real error keeps the failure honest instead
+    of reporting verified existence.
+    """
+    api = _make_api(httpserver, initial_access_token="initial-token")
+    httpserver.expect_request(AUTHORIZE_PATH, method="GET").respond_with_data(
+        status=503,
+        response_data="<html><body>Service Unavailable</body></html>",
+        content_type="text/html",
+    )
+
+    with pytest.raises(httpx2.HTTPStatusError) as exc_info:
+        api.client_exists("any-client")
+
+    assert exc_info.value.response.status_code == 503
+
+
+def test_client_exists_raises_on_uninterpretable_400(httpserver: HTTPServer) -> None:
+    """A 400 page that is neither known error page proves nothing either."""
+    api = _make_api(httpserver, initial_access_token="initial-token")
+    httpserver.expect_request(AUTHORIZE_PATH, method="GET").respond_with_data(
+        status=400,
+        response_data="<html><body>Blocked by a WAF</body></html>",
+        content_type="text/html",
+    )
+
+    with pytest.raises(httpx2.HTTPStatusError) as exc_info:
+        api.client_exists("any-client")
+
+    assert exc_info.value.response.status_code == 400
 
 
 def test_client_exists_works_without_initial_access_token(

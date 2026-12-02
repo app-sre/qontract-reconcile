@@ -285,6 +285,9 @@ class KeycloakApi:
 
         Probes the public browser authorize endpoint - see
         RawKeycloakClient.client_exists for the response discrimination.
+        Raises httpx2.HTTPStatusError when the probe itself fails or returns
+        an uninterpretable response, so callers never mistake a failed probe
+        for a verified answer.
         """
         return self._raw.client_exists(client_id)
 
