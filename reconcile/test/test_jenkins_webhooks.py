@@ -247,6 +247,25 @@ def test_jenkins_webhooks_cleaner_retains_executable_duplicate(
     assert disabled.delete.call_count == (0 if dry_run else 1)
 
 
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("order", [(0, 1, 2), (0, 2, 1), (2, 0, 1)])
+def test_jenkins_webhooks_cleaner_removes_all_disabled_duplicates(
+    dry_run: bool, order: tuple[int, int, int], cleaner_gl: tuple[Mock, Mock]
+) -> None:
+    gl, _ = cleaner_gl
+    disabled_a = make_hook(JOB_URL, mr=True, note=True, alert_status="disabled")
+    disabled_b = make_hook(JOB_URL + "/", mr=True, note=True, alert_status="disabled")
+    executable = make_hook(JOB_URL, mr=True, note=True)
+    hooks = [disabled_a, disabled_b, executable]
+    gl.get_project_hooks.return_value = [hooks[index] for index in order]
+
+    jenkins_webhooks_cleaner.run(dry_run=dry_run)
+
+    executable.delete.assert_not_called()
+    for disabled in (disabled_a, disabled_b):
+        assert disabled.delete.call_count == (0 if dry_run else 1)
+
+
 def test_jenkins_webhooks_cleaner_preserves_disabled_duplicates(
     cleaner_gl: tuple[Mock, Mock],
 ) -> None:

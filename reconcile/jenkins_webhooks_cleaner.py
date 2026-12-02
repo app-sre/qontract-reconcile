@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections import defaultdict
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
@@ -107,7 +108,7 @@ def run(dry_run: bool, defer: Callable | None = None) -> None:
     repos = queries.get_repos(server=gl.server)
 
     for repo in repos:
-        seen_hooks: dict[HookKey, list[ProjectHook]] = {}
+        seen_hooks: defaultdict[HookKey, list[ProjectHook]] = defaultdict(list)
         details: dict[int, ProjectHook] = {}
         hook_id: int | None = None
         deleting_hook_id: int | None = None
@@ -135,7 +136,7 @@ def run(dry_run: bool, defer: Callable | None = None) -> None:
                 if current_key is None:
                     continue
 
-                seen = seen_hooks.setdefault(current_key, [])
+                seen = seen_hooks[current_key]
                 if not seen:
                     seen.append(hook)
                     continue
@@ -144,31 +145,53 @@ def run(dry_run: bool, defer: Callable | None = None) -> None:
                 candidate_key = _managed_hook_key(
                     candidate_detail, current_prefixes, complete=True
                 )
-                for existing in seen:
-                    existing_detail = _get_details(existing, details)
-                    existing_key = _managed_hook_key(
-                        existing_detail, current_prefixes, complete=True
-                    )
-                    if candidate_key is None or candidate_key != existing_key:
-                        continue
-                    if existing_detail.attributes.get("alert_status") == "executable":
-                        logging.info(["delete_hook", repo, hook.id, hook.url])
-                        if not dry_run:
-                            deleting_hook_id = hook.id
-                            hook.delete()
-                            deleting_hook_id = None
-                        break
-                    if candidate_detail.attributes.get("alert_status") == "executable":
-                        logging.info(["delete_hook", repo, existing.id, existing.url])
-                        if not dry_run:
-                            deleting_hook_id = existing.id
-                            existing.delete()
-                            deleting_hook_id = None
-                        seen.remove(existing)
-                        seen.append(hook)
-                        break
-                else:
+                if candidate_key is None:
                     seen.append(hook)
+                    continue
+
+                matches = [
+                    existing
+                    for existing in seen
+                    if _managed_hook_key(
+                        _get_details(existing, details), current_prefixes, complete=True
+                    )
+                    == candidate_key
+                ]
+                if not matches:
+                    seen.append(hook)
+                    continue
+
+                executable = next(
+                    (
+                        existing
+                        for existing in matches
+                        if _get_details(existing, details).attributes.get(
+                            "alert_status"
+                        )
+                        == "executable"
+                    ),
+                    None,
+                )
+                if executable is not None:
+                    logging.info(["delete_hook", repo, hook.id, hook.url])
+                    if not dry_run:
+                        deleting_hook_id = hook.id
+                        hook.delete()
+                        deleting_hook_id = None
+                    continue
+
+                if candidate_detail.attributes.get("alert_status") != "executable":
+                    seen.append(hook)
+                    continue
+
+                for existing in matches:
+                    logging.info(["delete_hook", repo, existing.id, existing.url])
+                    if not dry_run:
+                        deleting_hook_id = existing.id
+                        existing.delete()
+                        deleting_hook_id = None
+                    seen.remove(existing)
+                seen.append(hook)
         except Exception:
             if deleting_hook_id is not None:
                 logging.exception(
