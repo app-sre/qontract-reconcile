@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections import defaultdict
 from typing import TYPE_CHECKING
 
 import gitlab
@@ -40,17 +41,19 @@ def check_pipeline_health(
     Return False if the `consecutive_failure_limit` most recent SHAs each
     had at least one pipeline end in FAILED.
     """
-    # pipelines arrive newest-first; dict preserves first-seen order, so
-    # keys are ordered newest SHA first.
-    sha_failed: dict[str, bool] = {}
-    for p in pipelines:
-        sha_failed.setdefault(p.sha, False)
-        if p.status in PIPELINE_FAILURE_STATUSES:
-            sha_failed[p.sha] = True
-    failure_window = list(sha_failed.values())[:consecutive_failure_limit]
+    # pipelines arrive newest-first; recent_shas keeps first-seen order,
+    # so it is ordered newest SHA first.
+    sha_failed: defaultdict[str, bool] = defaultdict(bool)
+    recent_shas: list[str] = []
+    for pipeline in pipelines:
+        if pipeline.sha not in sha_failed:
+            recent_shas.append(pipeline.sha)
+        sha_failed[pipeline.sha] |= pipeline.status in PIPELINE_FAILURE_STATUSES
+
+    failure_window = recent_shas[:consecutive_failure_limit]
     if len(failure_window) < consecutive_failure_limit:
         return True
-    return not all(failure_window)
+    return not all(sha_failed[sha] for sha in failure_window)
 
 
 def run_error_healthcheck(
