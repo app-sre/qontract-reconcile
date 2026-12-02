@@ -17,6 +17,7 @@ from functools import cache, wraps
 from subprocess import Popen
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Self, TextIO, cast
+from urllib.parse import quote
 
 import urllib3
 from kubernetes.client import (
@@ -579,18 +580,41 @@ class OCCli:
 
     @OCDecorators.process_reconcile_time
     def delete(
-        self, namespace: str, kind: str, name: str, cascade: bool = True
+        self,
+        namespace: str,
+        kind: str,
+        name: str,
+        cascade: bool = True,
+        uid_precondition: str | None = None,
     ) -> OCProcessReconcileTimeDecoratorMsg:
-        cmd = [
-            "delete",
-            "-n",
-            namespace,
-            kind,
-            name,
-        ]
-        if not cascade:
-            cmd.append("--cascade=orphan")
-        self._run(cmd)
+        if uid_precondition is not None:
+            if kind != "Secret":
+                raise ValueError("UID-preconditioned deletion only supports Secret")
+            resource_path = (
+                f"/api/v1/namespaces/{quote(namespace, safe='')}/"
+                f"secrets/{quote(name, safe='')}"
+            )
+            delete_options = {
+                "apiVersion": "v1",
+                "kind": "DeleteOptions",
+                "preconditions": {"uid": uid_precondition},
+                "propagationPolicy": "Background" if cascade else "Orphan",
+            }
+            self._run(
+                ["delete", "--raw", resource_path, "-f", "-"],
+                stdin=json_dumps(delete_options),
+            )
+        else:
+            cmd = [
+                "delete",
+                "-n",
+                namespace,
+                kind,
+                name,
+            ]
+            if not cascade:
+                cmd.append("--cascade=orphan")
+            self._run(cmd)
         resource = OR({"kind": kind, "metadata": {"name": name}}, "", "")
         return self._msg_to_process_reconcile_time(namespace, resource)
 

@@ -10,7 +10,7 @@ import yaml
 
 from reconcile import openshift_base as ob
 from reconcile import openshift_vault_secrets as sut
-from reconcile.utils.oc import FieldIsImmutableError
+from reconcile.utils.oc import FieldIsImmutableError, StatusCodeError
 from reconcile.utils.openshift_resource import OpenshiftResource, ResourceInventory
 
 if TYPE_CHECKING:
@@ -48,6 +48,28 @@ def _managed_secret(name: str) -> OpenshiftResource:
         integration_version=sut.QONTRACT_INTEGRATION_VERSION,
         validate_k8s_object=False,
     ).annotate(canonicalize=False)
+
+
+def _namespace(uid: str = "namespace-uid") -> dict[str, Any]:
+    return {"apiVersion": "v1", "kind": "Namespace", "metadata": {"uid": uid}}
+
+
+def _stable_namespace(
+    oc: MagicMock,
+    namespace_uid: str = "namespace-uid",
+    secret_uid: str = "secret-uid",
+) -> None:
+    oc.get.side_effect = lambda _namespace, kind, _name: _namespace_object_for_kind(
+        kind, namespace_uid, secret_uid
+    )
+
+
+def _namespace_object_for_kind(
+    kind: str, namespace_uid: str, secret_uid: str
+) -> dict[str, Any]:
+    if kind == "Secret":
+        return {"apiVersion": "v1", "kind": "Secret", "metadata": {"uid": secret_uid}}
+    return _namespace(namespace_uid)
 
 
 @pytest.mark.parametrize(
@@ -181,6 +203,37 @@ def test_deletion_detector_ignores_unrelated_reference_forms() -> None:
     "pod_spec",
     [
         pytest.param(
+            {"containers": [], "volumes": [{"projected": {}}]},
+            id="projected-sources-missing",
+        ),
+        pytest.param(
+            {"containers": [], "volumes": [{"projected": {"sources": None}}]},
+            id="projected-sources-null",
+        ),
+        pytest.param(
+            {"containers": [], "volumes": [{"projected": {"sources": []}}]},
+            id="projected-sources-empty",
+        ),
+        pytest.param(
+            {"containers": [], "imagePullSecrets": [{}]},
+            id="image-pull-name-missing",
+        ),
+        pytest.param(
+            {"containers": [], "imagePullSecrets": [{"name": ""}]},
+            id="image-pull-name-empty",
+        ),
+    ],
+)
+def test_deletion_detector_accepts_kubernetes_no_reference_shapes(
+    pod_spec: dict[str, Any],
+) -> None:
+    assert sut.get_secret_references_for_deletion_guard(pod_spec) == set()
+
+
+@pytest.mark.parametrize(
+    "pod_spec",
+    [
+        pytest.param(
             {"containers": [], "volumes": [{"secret": {}}]},
             id="secret-name-missing",
         ),
@@ -203,8 +256,8 @@ def test_deletion_detector_ignores_unrelated_reference_forms() -> None:
             id="env-from-not-object",
         ),
         pytest.param(
-            {"containers": [], "imagePullSecrets": [{}]},
-            id="image-pull-name-missing",
+            {"containers": [], "imagePullSecrets": [{"name": None}]},
+            id="image-pull-name-not-string",
         ),
         pytest.param({"containers": "invalid"}, id="containers-not-list"),
     ],
@@ -220,9 +273,10 @@ def test_secret_in_use_gate_blocks_live_consumer(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     oc = MagicMock()
+    _stable_namespace(oc)
     oc.get_items.return_value = [_pod("consumer", SECRET_NAME)]
 
-    assert not sut.SecretInUseDeletionGate().is_delete_allowed(
+    assert not sut.SecretInUseDeletionGate().get_deletion_decision(
         oc=oc,
         cluster="cluster",
         namespace="namespace",
@@ -236,9 +290,10 @@ def test_secret_in_use_gate_blocks_live_consumer(
 @pytest.mark.parametrize("phase", ["Failed", "Succeeded"])
 def test_secret_in_use_gate_ignores_terminal_pods(phase: str) -> None:
     oc = MagicMock()
+    _stable_namespace(oc)
     oc.get_items.return_value = [_pod("consumer", SECRET_NAME, phase)]
 
-    assert sut.SecretInUseDeletionGate().is_delete_allowed(
+    assert sut.SecretInUseDeletionGate().get_deletion_decision(
         oc=oc,
         cluster="cluster",
         namespace="namespace",
@@ -252,9 +307,10 @@ def test_secret_in_use_gate_blocks_every_non_terminal_phase(
     phase: str | None,
 ) -> None:
     oc = MagicMock()
+    _stable_namespace(oc)
     oc.get_items.return_value = [_pod("consumer", SECRET_NAME, phase)]
 
-    assert not sut.SecretInUseDeletionGate().is_delete_allowed(
+    assert not sut.SecretInUseDeletionGate().get_deletion_decision(
         oc=oc,
         cluster="cluster",
         namespace="namespace",
@@ -265,23 +321,62 @@ def test_secret_in_use_gate_blocks_every_non_terminal_phase(
 
 def test_secret_in_use_gate_allows_verified_unreferenced_secret() -> None:
     oc = MagicMock()
+    _stable_namespace(oc)
     oc.get_items.return_value = [_pod("consumer", "another-secret")]
 
-    assert sut.SecretInUseDeletionGate().is_delete_allowed(
+    decision = sut.SecretInUseDeletionGate().get_deletion_decision(
         oc=oc,
         cluster="cluster",
         namespace="namespace",
         resource_type="Secret",
         resource_name=SECRET_NAME,
     )
+    assert decision
+    assert decision.uid_precondition == "secret-uid"
 
 
 def test_secret_in_use_gate_preserves_inventory_failure() -> None:
     oc = MagicMock()
+    _stable_namespace(oc)
     oc.get_items.side_effect = RuntimeError("sensitive provider detail")
 
     with pytest.raises(RuntimeError, match="sensitive provider detail"):
-        sut.SecretInUseDeletionGate().is_delete_allowed(
+        sut.SecretInUseDeletionGate().get_deletion_decision(
+            oc=oc,
+            cluster="cluster",
+            namespace="namespace",
+            resource_type="Secret",
+            resource_name=SECRET_NAME,
+        )
+
+
+def test_secret_in_use_gate_rejects_missing_namespace() -> None:
+    oc = MagicMock()
+    oc.get.side_effect = StatusCodeError("namespace not found")
+
+    with pytest.raises(StatusCodeError, match="namespace not found"):
+        sut.SecretInUseDeletionGate().get_deletion_decision(
+            oc=oc,
+            cluster="cluster",
+            namespace="namespace",
+            resource_type="Secret",
+            resource_name=SECRET_NAME,
+        )
+
+    oc.get_items.assert_not_called()
+
+
+def test_secret_in_use_gate_rejects_namespace_recreated_during_inventory() -> None:
+    oc = MagicMock()
+    oc.get.side_effect = [
+        _namespace("before"),
+        {"metadata": {"uid": "secret-uid"}},
+        _namespace("after"),
+    ]
+    oc.get_items.return_value = []
+
+    with pytest.raises(sut.PodInventoryChangedError):
+        sut.SecretInUseDeletionGate().get_deletion_decision(
             oc=oc,
             cluster="cluster",
             namespace="namespace",
@@ -293,7 +388,7 @@ def test_secret_in_use_gate_preserves_inventory_failure() -> None:
 def test_secret_in_use_gate_ignores_non_secret_deletions() -> None:
     oc = MagicMock()
 
-    assert sut.SecretInUseDeletionGate().is_delete_allowed(
+    assert sut.SecretInUseDeletionGate().get_deletion_decision(
         oc=oc,
         cluster="cluster",
         namespace="namespace",
@@ -310,10 +405,18 @@ def test_regular_delete_checks_final_inventory_immediately_before_delete(
     events: list[str] = []
     oc = MagicMock()
 
+    def get(_namespace_name: str | None, kind: str, _name: str) -> dict[str, Any]:
+        if kind == "Secret":
+            events.append("secret-identity")
+            return {"metadata": {"uid": "secret-uid"}}
+        events.append("namespace-identity")
+        return _namespace()
+
     def get_items(*_args: Any, **_kwargs: Any) -> list[Any]:
         events.append("inventory")
         return []
 
+    oc.get.side_effect = get
     oc.get_items.side_effect = get_items
     oc.delete.side_effect = lambda *args, **kwargs: events.append("delete")
     oc_map = MagicMock()
@@ -330,13 +433,26 @@ def test_regular_delete_checks_final_inventory_immediately_before_delete(
         deletion_gate=sut.SecretInUseDeletionGate(),
     )
 
-    assert events == (["inventory"] if dry_run else ["inventory", "delete"])
+    expected = [
+        "namespace-identity",
+        "secret-identity",
+        "inventory",
+        "namespace-identity",
+    ]
+    if not dry_run:
+        expected.append("delete")
+    assert events == expected
+    if not dry_run:
+        oc.delete.assert_called_once_with(
+            "namespace", "Secret", SECRET_NAME, uid_precondition="secret-uid"
+        )
 
 
 def test_regular_delete_fails_closed_without_exposing_inventory_error(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     oc = MagicMock()
+    _stable_namespace(oc)
     oc.get_items.side_effect = RuntimeError("sensitive provider detail")
     oc_map = MagicMock()
     oc_map.get_cluster.return_value = oc
@@ -359,8 +475,11 @@ def test_regular_delete_fails_closed_without_exposing_inventory_error(
     assert "sensitive provider detail" not in caplog.text
 
 
-def test_regular_delete_fails_closed_on_malformed_supported_reference() -> None:
+def test_regular_delete_fails_closed_on_malformed_supported_reference(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     oc = MagicMock()
+    _stable_namespace(oc)
     oc.get_items.return_value = [
         {
             "metadata": {"name": "malformed-consumer"},
@@ -383,6 +502,52 @@ def test_regular_delete_fails_closed_on_malformed_supported_reference() -> None:
         )
 
     oc.delete.assert_not_called()
+    assert "pod_index=0" in caplog.text
+    assert "field=spec.volumes[0].secret.secretName" in caplog.text
+
+
+def test_uid_precondition_prevents_deleting_recreated_secret() -> None:
+    ri = ResourceInventory()
+    current = _managed_secret(SECRET_NAME)
+    oc = MagicMock()
+    _stable_namespace(oc, secret_uid="original-secret-uid")
+    oc.get_items.return_value = []
+    oc.delete.side_effect = StatusCodeError("UID precondition conflict")
+    oc_map = MagicMock()
+    oc_map.get_cluster.return_value = oc
+    options = ob.ApplyOptions(
+        dry_run=False,
+        no_dry_run_skip_compare=False,
+        wait_for_namespace=False,
+        recycle_pods=True,
+        take_over=False,
+        override_enable_deletion=None,
+        caller=None,
+        all_callers=None,
+        privileged=False,
+        enable_deletion=True,
+        deletion_gate=sut.SecretInUseDeletionGate(),
+    )
+
+    actions = ob.handle_deleted_resources(
+        oc_map=oc_map,
+        ri=ri,
+        deleted_resources={SECRET_NAME: current},
+        cluster="cluster",
+        namespace="namespace",
+        resource_type="Secret",
+        options=options,
+    )
+
+    assert actions == []
+    assert ri.has_error_registered()
+    assert ri.has_deletion_blocking_error_registered()
+    oc.delete.assert_called_once_with(
+        "namespace",
+        "Secret",
+        SECRET_NAME,
+        uid_precondition="original-secret-uid",
+    )
 
 
 def test_deletion_guard_is_snapshot_based_not_atomic() -> None:
@@ -390,6 +555,7 @@ def test_deletion_guard_is_snapshot_based_not_atomic() -> None:
     pods: list[dict[str, Any]] = []
     events: list[str] = []
     oc = MagicMock()
+    _stable_namespace(oc)
 
     def get_items(*_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
         events.append("inventory")
@@ -422,6 +588,7 @@ def test_deletion_guard_is_snapshot_based_not_atomic() -> None:
 def test_immutable_secret_replacement_checks_immediately_before_delete() -> None:
     events: list[str] = []
     oc = MagicMock()
+    _stable_namespace(oc)
     oc.project_exists.return_value = True
 
     def apply(*args: Any, **kwargs: Any) -> None:
@@ -456,6 +623,7 @@ def test_immutable_secret_replacement_checks_immediately_before_delete() -> None
 
 def test_immutable_secret_replacement_is_blocked_for_live_consumer() -> None:
     oc = MagicMock()
+    _stable_namespace(oc)
     oc.project_exists.return_value = True
     oc.apply.side_effect = FieldIsImmutableError
     oc.get_items.return_value = [_pod("consumer", SECRET_NAME)]
@@ -487,6 +655,7 @@ def test_blocked_secret_does_not_prevent_later_safe_secret_check() -> None:
     ri.add_current("cluster", "namespace", "Secret", "referenced", referenced)
     ri.add_current("cluster", "namespace", "Secret", "safe", safe)
     oc = MagicMock()
+    _stable_namespace(oc)
     oc.get_items.return_value = [_pod("consumer", "referenced")]
     oc_map = MagicMock()
     oc_map.get_cluster.return_value = oc
@@ -500,7 +669,9 @@ def test_blocked_secret_does_not_prevent_later_safe_secret_check() -> None:
     )
 
     assert [action["name"] for action in actions] == ["safe"]
-    assert ri.has_error_registered(cluster="cluster")
+    assert ri.has_error_registered()
+    assert not ri.has_error_registered(cluster="cluster")
+    assert not ri.has_deletion_blocking_error_registered()
     assert oc.get_items.call_count == 2
 
 
@@ -512,6 +683,7 @@ def test_inventory_failure_stops_later_mutations_in_realization_item() -> None:
     ri.add_current("cluster", "namespace", "Secret", "first", first)
     ri.add_current("cluster", "namespace", "Secret", "second", second)
     oc = MagicMock()
+    _stable_namespace(oc)
     oc.get_items.side_effect = RuntimeError("inventory unavailable")
     oc_map = MagicMock()
     oc_map.get_cluster.return_value = oc
@@ -525,15 +697,108 @@ def test_inventory_failure_stops_later_mutations_in_realization_item() -> None:
     )
 
     assert actions == []
-    assert ri.has_error_registered(cluster="cluster")
+    assert ri.has_error_registered()
+    assert not ri.has_error_registered(cluster="cluster")
+    assert not ri.has_deletion_blocking_error_registered()
     oc.delete.assert_not_called()
     oc.get_items.assert_called_once()
 
 
-def test_mr_215615_base_to_head_replay_blocks_unsafe_deletion(
-    caplog: pytest.LogCaptureFixture,
+@pytest.mark.parametrize(
+    ("safe_cluster", "safe_namespace"),
+    [
+        pytest.param("cluster", "safe-namespace", id="same-cluster"),
+        pytest.param("other-cluster", "safe-namespace", id="other-cluster"),
+    ],
+)
+def test_blocked_item_does_not_suppress_independently_checked_deletion(
+    safe_cluster: str,
+    safe_namespace: str,
 ) -> None:
-    """Replay App-Interface MR 215615 through the real deletion boundary."""
+    ri = ResourceInventory()
+    ri.initialize_resource_type("cluster", "blocked-namespace", "Secret")
+    ri.add_current(
+        "cluster",
+        "blocked-namespace",
+        "Secret",
+        "referenced",
+        _managed_secret("referenced"),
+    )
+    ri.initialize_resource_type(safe_cluster, safe_namespace, "Secret")
+    ri.add_current(
+        safe_cluster,
+        safe_namespace,
+        "Secret",
+        "safe",
+        _managed_secret("safe"),
+    )
+    oc = MagicMock()
+    oc.get.side_effect = lambda _ignored_namespace, _kind, name: _namespace(
+        f"uid-{name}"
+    )
+    oc.get_items.side_effect = lambda _kind, namespace: (
+        [_pod("consumer", "referenced")] if namespace == "blocked-namespace" else []
+    )
+    oc_map = MagicMock()
+    oc_map.get_cluster.return_value = oc
+
+    actions = ob.realize_data(
+        dry_run=False,
+        oc_map=oc_map,
+        ri=ri,
+        thread_pool_size=1,
+        deletion_gate=sut.SecretInUseDeletionGate(),
+    )
+
+    assert [action["name"] for action in actions] == ["safe"]
+    assert ri.has_error_registered()
+    assert not ri.has_deletion_blocking_error_registered()
+    oc.delete.assert_called_once_with(
+        safe_namespace, "Secret", "safe", uid_precondition="uid-safe"
+    )
+
+
+def test_inventory_failure_does_not_suppress_independent_item() -> None:
+    ri = ResourceInventory()
+    for namespace, name in (("unavailable", "first"), ("available", "second")):
+        ri.initialize_resource_type("cluster", namespace, "Secret")
+        ri.add_current("cluster", namespace, "Secret", name, _managed_secret(name))
+    oc = MagicMock()
+    oc.get.side_effect = lambda _ignored_namespace, _kind, name: _namespace(
+        f"uid-{name}"
+    )
+
+    def get_items(_kind: str, namespace: str) -> list[Any]:
+        if namespace == "unavailable":
+            raise RuntimeError("inventory unavailable")
+        return []
+
+    oc.get_items.side_effect = get_items
+    oc_map = MagicMock()
+    oc_map.get_cluster.return_value = oc
+
+    actions = ob.realize_data(
+        dry_run=False,
+        oc_map=oc_map,
+        ri=ri,
+        thread_pool_size=1,
+        deletion_gate=sut.SecretInUseDeletionGate(),
+    )
+
+    assert [action["name"] for action in actions] == ["second"]
+    assert ri.has_error_registered()
+    assert not ri.has_deletion_blocking_error_registered()
+    oc.delete.assert_called_once_with(
+        "available", "Secret", "second", uid_precondition="uid-second"
+    )
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_mr_215615_base_to_head_causal_replay_blocks_unsafe_deletion(
+    caplog: pytest.LogCaptureFixture,
+    dry_run: bool,
+) -> None:
+    """Replay MR 215615's causal fixture through the real deletion boundary."""
     caplog.set_level(logging.INFO)
     base = yaml.safe_load((MR_215615_FIXTURES / "mr_215615_base.yml").read_text())
     head = yaml.safe_load((MR_215615_FIXTURES / "mr_215615_head.yml").read_text())
@@ -561,7 +826,7 @@ def test_mr_215615_base_to_head_replay_blocks_unsafe_deletion(
     baseline_oc_map = MagicMock()
     baseline_oc_map.get_cluster.return_value = baseline_oc
     baseline_options = ob.ApplyOptions(
-        dry_run=True,
+        dry_run=dry_run,
         no_dry_run_skip_compare=False,
         wait_for_namespace=False,
         recycle_pods=True,
@@ -582,16 +847,21 @@ def test_mr_215615_base_to_head_replay_blocks_unsafe_deletion(
         options=baseline_options,
     )
     assert [action["name"] for action in baseline_actions] == [secret_name]
+    if dry_run:
+        baseline_oc.delete.assert_not_called()
+    else:
+        baseline_oc.delete.assert_called_once_with(base["name"], "Secret", secret_name)
 
     protected_ri = ResourceInventory()
     protected_oc = MagicMock()
+    _stable_namespace(protected_oc)
     protected_oc.get_items.return_value = [
         _pod("playbook-dispatcher-api-abc123", secret_name)
     ]
     protected_oc_map = MagicMock()
     protected_oc_map.get_cluster.return_value = protected_oc
     protected_options = ob.ApplyOptions(
-        dry_run=True,
+        dry_run=dry_run,
         no_dry_run_skip_compare=False,
         wait_for_namespace=False,
         recycle_pods=True,
@@ -614,7 +884,9 @@ def test_mr_215615_base_to_head_replay_blocks_unsafe_deletion(
     )
 
     assert protected_actions == []
-    assert protected_ri.has_error_registered(cluster=base["cluster"])
+    assert protected_ri.has_error_registered()
+    assert not protected_ri.has_error_registered(cluster=base["cluster"])
+    assert not protected_ri.has_deletion_blocking_error_registered()
     protected_oc.delete.assert_not_called()
     logging.info(
         "MR 215615 replay: base=%s head=%s removed=%s baseline=delete "
@@ -628,6 +900,12 @@ def test_mr_215615_base_to_head_replay_blocks_unsafe_deletion(
 def test_run_enables_gate_only_for_openshift_vault_secrets(
     mocker: MockerFixture,
 ) -> None:
+    mocker.patch.object(sut.orb, "QONTRACT_INTEGRATION", sut.orb.QONTRACT_INTEGRATION)
+    mocker.patch.object(
+        sut.orb,
+        "QONTRACT_INTEGRATION_VERSION",
+        sut.orb.QONTRACT_INTEGRATION_VERSION,
+    )
     run = mocker.patch.object(sut.orb, "run", autospec=True)
 
     sut.run(dry_run=True)

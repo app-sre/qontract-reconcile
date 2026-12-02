@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
 from subprocess import CompletedProcess
@@ -1571,6 +1572,58 @@ def test_delete_project_command_selection(
     mock_run.assert_called_once()
     actual_command = mock_run.call_args[0][0]
     assert actual_command == expected_command
+
+
+def test_delete_secret_with_uid_precondition_uses_atomic_raw_delete(
+    oc_cli: OCCli,
+    mocker: MockerFixture,
+) -> None:
+    run = mocker.patch.object(oc_cli, "_run", return_value=b"deleted")
+
+    oc_cli.delete.__wrapped__(  # type: ignore[attr-defined]
+        oc_cli,
+        namespace="namespace",
+        kind="Secret",
+        name="managed-secret",
+        uid_precondition="secret-uid",
+    )
+
+    run.assert_called_once_with(
+        [
+            "delete",
+            "--raw",
+            "/api/v1/namespaces/namespace/secrets/managed-secret",
+            "-f",
+            "-",
+        ],
+        stdin=mocker.ANY,
+    )
+    assert json.loads(run.call_args.kwargs["stdin"]) == {
+        "apiVersion": "v1",
+        "kind": "DeleteOptions",
+        "preconditions": {"uid": "secret-uid"},
+        "propagationPolicy": "Background",
+    }
+
+
+def test_uid_precondition_rejects_unsupported_resource_kind(
+    oc_cli: OCCli,
+    mocker: MockerFixture,
+) -> None:
+    run = mocker.patch.object(oc_cli, "_run")
+
+    with pytest.raises(
+        ValueError, match="UID-preconditioned deletion only supports Secret"
+    ):
+        oc_cli.delete.__wrapped__(  # type: ignore[attr-defined]
+            oc_cli,
+            namespace="namespace",
+            kind="ConfigMap",
+            name="config",
+            uid_precondition="config-uid",
+        )
+
+    run.assert_not_called()
 
 
 @pytest.mark.parametrize(

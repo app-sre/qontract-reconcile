@@ -34,9 +34,14 @@ Revision 2 separates the two consumer contracts:
   `get_secret_references_for_deletion_guard()` detector.
 - The detector is passed to generic reconciliation through a narrow
   `ResourceDeletionGate` protocol; unrelated integrations do not enable it.
-- The selected OpenShift client is passed into the gate, so the final Pod list is
-  performed immediately before the corresponding `oc delete` without another
-  client lookup or unrelated external I/O.
+- The selected OpenShift client is passed into the gate. The Pod list is
+  bracketed by live Namespace UID reads immediately before the corresponding
+  `oc delete`, so a missing or recreated namespace cannot be mistaken for an
+  empty inventory.
+- The gate captures the existing Secret UID before inventory and the delete API
+  request carries it as a Kubernetes `DeleteOptions` UID precondition. A Secret
+  or Namespace replacement after inventory therefore yields a conflict instead
+  of deleting the replacement object.
 - Inventory, RBAC, or supported-reference parsing failures fail closed and register
   an integration error. Error logs retain resource context without raw provider
   details.
@@ -44,7 +49,8 @@ Revision 2 separates the two consumer contracts:
   invoke the same gate.
 - A referenced Secret is omitted while later independently verified Secrets still
   receive their own checks. A failed prerequisite stops later mutations in that
-  realization item.
+  realization item, reports the integration as failed, and does not suppress a
+  separate item's own fail-closed check.
 
 ## Consumer contract matrix
 
@@ -85,21 +91,33 @@ parameterized tests, and caller-level gate tests in the same changeset.
 
 ## Proof boundary and concurrency contract
 
-Trusted inputs are Kubernetes Pod objects returned by the target cluster. A
-present supported form with an invalid shape or missing name is ambiguous and
-blocks deletion. Terminal Pods (`Succeeded` and `Failed`) do not block; all other
+Trusted inputs are Kubernetes Namespace, Secret, and Pod objects returned by the
+target cluster. Each inventory requires the same non-empty Namespace UID before
+and after listing Pods and a non-empty Secret UID captured before the list. A
+missing object, changed Namespace UID, inventory/RBAC error, or malformed
+supported reference fails closed.
+
+Kubernetes accepts projected volumes with missing, null, or empty `sources` and
+its canonical Secret-name visitor skips missing or empty `imagePullSecrets`
+names. Those shapes contain no reference and are accepted. Other present
+supported forms with an invalid shape or missing required name are ambiguous and
+block deletion. Terminal Pods (`Succeeded` and `Failed`) do not block; all other
 or missing phases do.
 
 Inline CSI `nodePublishSecretRef` is a same-namespace `LocalObjectReference` and
 is included. Secret references owned by a PersistentVolume have a different,
 cluster-scoped lifecycle and are outside this Pod-spec detector.
 
-The control is snapshot-based, not atomic. Kubernetes provides no transaction
-that both lists Pods and deletes a Secret, so a Pod may be admitted after the
-final inventory and before deletion. The supported guarantee is:
+The Pod-reference control is snapshot-based, not atomic. Kubernetes provides no
+transaction that both lists Pods and deletes a Secret, so a Pod may be admitted
+after the final inventory and before deletion. Object identity is atomic: the API
+server enforces the captured Secret UID as a delete precondition. The supported
+guarantee is:
 
-> Deletion is blocked when the last successful Pod inventory immediately before
-> the delete contains a non-terminal Pod with a supported reference to the Secret.
+> Deletion is blocked unless the last successful Pod inventory immediately before
+> the delete was collected within one stable Namespace identity and contains no
+> non-terminal Pod with a supported reference to the Secret. The delete can only
+> affect the exact Secret object whose UID was captured before that inventory.
 
 Continuous protection would require an admission or coordination mechanism that
 orders Pod admission against Secret deletion. A finalizer or delete precondition
@@ -112,8 +130,12 @@ The repository tests retain:
 - every detector path, optional references, malformed supported inputs, terminal
   and non-terminal Pods, unrelated resources, and inventory failures;
 - ordinary deletion and immutable replacement ordering and denial;
-- the App-Interface MR `!215615` base/head replay showing baseline deletion and
-  revision-2 blocking;
+- atomic UID-preconditioned deletion, including a simulated replacement conflict
+  that cannot report a delete action;
+- a compact causal fixture derived from App-Interface MR `!215615`, replayed at
+  the deletion boundary in both dry-run and mutating modes, showing the baseline
+  delete call and revision-2 blocking (this is not a full production desired- and
+  current-state replay);
 - the #5912 `thanos-querier`/`quayio` replay plus the complete negative matrix for
   reference forms that planned-resource validation must continue to ignore;
 - positive controls proving planned-resource validation still recognizes direct
