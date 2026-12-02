@@ -1,5 +1,6 @@
 """Tests for health check endpoints."""
 
+import inspect
 from http import HTTPStatus
 from unittest.mock import Mock
 
@@ -23,6 +24,20 @@ def test_liveness_probe(client: TestClient) -> None:
     assert response.status_code == HTTPStatus.OK
     data = response.json()
     assert data["status"] == "healthy"
+
+
+def test_liveness_probe_is_not_threadpool_bound(client: TestClient) -> None:
+    """The liveness probe must not depend on the worker threadpool.
+
+    A sync endpoint runs on the threadpool, so a burst of slow external API
+    calls would make the probe fail and get a healthy pod restarted.
+    """
+    route = next(
+        route
+        for route in client.app.routes  # type: ignore[attr-defined]
+        if getattr(route, "path", None) == "/health/live"
+    )
+    assert inspect.iscoroutinefunction(route.endpoint)  # type: ignore[attr-defined]
 
 
 def test_readiness_probe_without_cache(client: TestClient) -> None:

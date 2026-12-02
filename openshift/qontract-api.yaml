@@ -132,7 +132,10 @@ objects:
                   path: /health/live
                   port: ${{QAPI_APP_PORT}}
                 periodSeconds: 15
-                timeoutSeconds: 5
+                timeoutSeconds: 10
+                # Tolerate transient stalls (e.g. a burst of slow external API
+                # calls) instead of restarting an otherwise healthy pod.
+                failureThreshold: 5
               startupProbe:
                 tcpSocket:
                   port: ${{QAPI_APP_PORT}}
@@ -335,7 +338,10 @@ objects:
                   path: /health/live
                   port: ${{QAPI_APP_PORT}}
                 periodSeconds: 15
-                timeoutSeconds: 5
+                timeoutSeconds: 10
+                # Tolerate transient stalls (e.g. a burst of slow external API
+                # calls) instead of restarting an otherwise healthy pod.
+                failureThreshold: 5
               startupProbe:
                 tcpSocket:
                   port: ${{QAPI_APP_PORT}}

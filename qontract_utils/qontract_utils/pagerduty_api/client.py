@@ -152,6 +152,11 @@ class PagerDutyApi:
 
         # Initialize PagerDuty client
         self._client = RestApiV2Client(api_key=token)
+        # The pagerduty client always sends its own class-level timeout, so a
+        # per-instance value has to be set on the instance to take effect.
+        # Without it, a slow or hanging PagerDuty endpoint blocks the caller
+        # for the library default instead of the configured `timeout`.
+        self._client.timeout = timeout
 
     @invoke_with_hooks(
         lambda self: PagerDutyApiCallContext(method="users.get", verb="GET", id=self.id)

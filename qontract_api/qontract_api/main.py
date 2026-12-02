@@ -172,8 +172,14 @@ def root() -> Response:
 
 
 @app.get("/health/live", operation_id="liveness", tags=["Health"])
-def liveness() -> dict[str, str]:
-    """Liveness probe - returns 200 if service is running."""
+async def liveness() -> dict[str, str]:
+    """Liveness probe - returns 200 if service is running.
+
+    Deliberately `async def`: sync endpoints are executed on the worker
+    threadpool, so a liveness probe implemented as a sync endpoint reports
+    threadpool saturation (e.g. several slow external API calls) instead of
+    process health and gets the container restarted while it is merely busy.
+    """
     return {
         "status": "healthy",
         "service": settings.app_name,

@@ -38,6 +38,9 @@ def test_pagerduty_api_defaults(mock_pagerduty_client: MagicMock) -> None:
 
     assert api.id == "instance"
     assert api._timeout == TIMEOUT
+    # The pagerduty client sends its own instance timeout, so the configured
+    # value has to reach the client, otherwise requests are unbounded by us.
+    assert api._client.timeout == TIMEOUT
 
 
 def test_pagerduty_api_custom_timeout(mock_pagerduty_client: MagicMock) -> None:
@@ -49,6 +52,7 @@ def test_pagerduty_api_custom_timeout(mock_pagerduty_client: MagicMock) -> None:
     )
 
     assert api._timeout == 15
+    assert api._client.timeout == 15
 
 
 def test_pagerduty_api_client_created_with_token(

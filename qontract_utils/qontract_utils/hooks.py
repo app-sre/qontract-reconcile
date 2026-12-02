@@ -169,9 +169,74 @@ class RetryConfig:
     wait_exp_base: int = 2
 
 
+_HTTP_SERVER_ERROR_MIN = 500
+# 408 (request timeout) and 429 (rate limited) are client errors but transient.
+_RETRYABLE_STATUS_CODES = frozenset({408, 429})
+
+
+def http_status_code(exc: BaseException) -> int | None:
+    """Extract an HTTP status code from an API error, if it carries one.
+
+    Different clients surface HTTP failures differently (httpx/httpx2
+    ``HTTPStatusError``, ``clientele`` ``HTTPStatusError``, ``pagerduty``
+    ``HttpError``), but they all keep either a ``response`` object with a
+    ``status_code`` or a ``status_code`` attribute on the exception itself.
+
+    Args:
+        exc: Exception raised by an API client
+
+    Returns:
+        The HTTP status code, or None if the error is not HTTP-related
+        (connection error, timeout, ...).
+    """
+    response = getattr(exc, "response", None)
+    status_code = getattr(response, "status_code", None)
+    if isinstance(status_code, int):
+        return status_code
+
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int):
+        return status_code
+
+    return None
+
+
+def is_retryable_error(exc: BaseException) -> bool:
+    """Decide whether an API error can succeed when retried.
+
+    Permanent client errors are never retried: ``401``/``403`` (invalid or
+    missing credential) and other ``4xx`` responses cannot start succeeding a
+    few seconds later. Retrying them keeps a caller busy for the whole retry
+    budget (~45s by default) on an error that is guaranteed to fail, which is
+    how a single dead third-party credential turns into an unresponsive
+    service instead of one failed request.
+
+    ``408`` and ``429`` are retried because they are explicitly transient, as
+    is any error without an HTTP status (connection reset, timeout, ...).
+
+    Args:
+        exc: Exception raised by an API client
+
+    Returns:
+        True if the call should be retried, False if it should fail fast.
+
+    Examples:
+        >>> is_retryable_error(ConnectionError())
+        True
+    """
+    status_code = http_status_code(exc)
+    if status_code is None:
+        return True
+
+    return (
+        status_code >= _HTTP_SERVER_ERROR_MIN or status_code in _RETRYABLE_STATUS_CODES
+    )
+
+
 # Public constant for clients to explicitly disable retry
 NO_RETRY_CONFIG = RetryConfig(on=Exception, attempts=1)
-DEFAULT_RETRY_CONFIG = RetryConfig(on=Exception)
+# Do not retry errors that cannot succeed - see is_retryable_error()
+DEFAULT_RETRY_CONFIG = RetryConfig(on=is_retryable_error)
 
 
 class Hooks(BaseModel, frozen=True):
