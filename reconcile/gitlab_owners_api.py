@@ -107,21 +107,28 @@ class GitlabOwnersIntegration(
     ) -> GitlabOwnersInstanceConfig:
         """Build the desired repo list for the managed instance."""
         repos: list[GitlabOwnersRepoConfig] = []
-        seen_urls: set[str] = set()
+        seen: dict[str, bool] = {}
         for component in code_components:
             owners_settings = component.gitlab_repo_owners
             if owners_settings is None or not owners_settings.enabled:
                 continue
             if not _repo_belongs_to_instance(instance.url, component.url):
                 continue
-            if component.url in seen_urls:
+
+            persistent_lgtm = bool(owners_settings.persistent_lgtm)
+            if component.url in seen:
+                if seen[component.url] != persistent_lgtm:
+                    raise IntegrationError(
+                        f"{component.url}: conflicting persistentLgtm values "
+                        "across code components"
+                    )
                 continue
 
-            seen_urls.add(component.url)
+            seen[component.url] = persistent_lgtm
             repos.append(
                 GitlabOwnersRepoConfig(
                     url=component.url,
-                    persistent_lgtm=bool(owners_settings.persistent_lgtm),
+                    persistent_lgtm=persistent_lgtm,
                 )
             )
 

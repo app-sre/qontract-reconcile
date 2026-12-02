@@ -95,6 +95,21 @@ def test_build_owners_map_aborts_on_read_error() -> None:
         build_owners_map(client, ref="main")
 
 
+def test_build_owners_map_aborts_on_alias_read_error() -> None:
+    """Abort the build when the alias file cannot be read."""
+    client = _client(
+        files={
+            "OWNERS": "approvers:\n  - root\n",
+            "OWNERS_ALIASES": "aliases: {}\n",
+        },
+        paths=["OWNERS", "OWNERS_ALIASES"],
+    )
+    client.read_errors.add("OWNERS_ALIASES")
+
+    with pytest.raises(RuntimeError, match="OWNERS_ALIASES"):
+        build_owners_map(client, ref="main")
+
+
 def test_build_owners_map_only_reads_files_named_owners() -> None:
     """Ignore other files, including OWNERS_ALIASES, when building the map."""
     client = _client(
