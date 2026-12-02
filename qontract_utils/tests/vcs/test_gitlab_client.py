@@ -657,7 +657,7 @@ def test_get_ref_commit_sha(
 
     assert gitlab_api.get_ref_commit_sha("main") == "abc123"
     _project(mock_gitlab_client).commits.list.assert_called_once_with(
-        ref_name="main", per_page=1
+        ref_name="main", per_page=1, get_all=False
     )
 
 

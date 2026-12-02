@@ -270,7 +270,7 @@ class GitLabRepoApi:
         Raises:
             ValueError: if the ref has no commits.
         """
-        commits = self._project.commits.list(ref_name=ref, per_page=1)
+        commits = self._project.commits.list(ref_name=ref, per_page=1, get_all=False)
         if not commits:
             raise ValueError(f"Ref {ref} has no commits in {self.project_id}")
 
