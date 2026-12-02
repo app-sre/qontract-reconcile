@@ -7,6 +7,7 @@ import httpx2
 import pytest
 from jose import jwt
 from qontract_utils.keycloak_api import KeycloakSsoClient
+from qontract_utils.keycloak_api.client import KeycloakDeleteUnauthorizedError
 
 from qontract_api.cache.base import CacheBackend
 from qontract_api.config import Settings
@@ -291,29 +292,36 @@ def test_reconcile_delete_executes_and_removes_secret(
     assert delete_call.args[0].path == f"{VAULT_TARGET.path}/obsolete-client"
 
 
-def test_reconcile_delete_swallows_401(
+def test_reconcile_delete_unauthorized_keeps_secret(
     service: SsoClientService,
     mock_secret_manager: MagicMock,
     mock_keycloak_instance: MagicMock,
 ) -> None:
+    """KeycloakDeleteUnauthorizedError must keep the vault secret.
+
+    Raised when Keycloak answers 401 and the client provably still exists
+    (stale registration access token). The vault secret must survive so the
+    client can be reconciled again once the token issue is resolved -
+    deleting the secret here orphans the Keycloak client.
+    """
     mock_secret_manager.list.return_value = ["obsolete-client"]
     mock_secret_manager.read_all.side_effect = _read_all_dispatch(_stored_sso_client())
-    response = MagicMock(status_code=401)
-    mock_keycloak_instance.delete_client.side_effect = httpx2.HTTPStatusError(
-        "unauthorized", request=MagicMock(), response=response
+    mock_keycloak_instance.delete_client.side_effect = KeycloakDeleteUnauthorizedError(
+        "Keycloak refused to delete client 'obsolete-client' with 401 "
+        "Unauthorized while the client still exists"
     )
 
     result = service.reconcile(
         "prod", [], [KEYCLOAK_SECRET], VAULT_TARGET, dry_run=False
     )
 
-    assert result.status == TaskStatus.SUCCESS
-    assert result.errors == []
-    assert result.applied_count == 1
-    mock_secret_manager.delete.assert_called_once()
+    assert result.status == TaskStatus.FAILED
+    assert len(result.errors) == 1
+    assert result.applied_count == 0
+    mock_secret_manager.delete.assert_not_called()
 
 
-def test_reconcile_delete_reraises_non_401_as_error(
+def test_reconcile_delete_error_keeps_secret(
     service: SsoClientService,
     mock_secret_manager: MagicMock,
     mock_keycloak_instance: MagicMock,
