@@ -249,6 +249,37 @@ def test_jenkins_webhooks_cleaner_continues_after_failed_delete(
 
 
 @pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize(
+    ("error", "level"),
+    [
+        (RuntimeError("GitLab unavailable"), "ERROR"),
+        (PermanentProjectHookLookupError("forbidden", response_code=403), "WARNING"),
+    ],
+)
+def test_jenkins_webhooks_cleaner_continues_after_listing_failure(
+    dry_run: bool,
+    error: Exception,
+    level: str,
+    cleaner_gl: tuple[Mock, Mock],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    gl, repos_query = cleaner_gl
+    other_repo = PROJECT_URL + "-other"
+    repos_query.return_value = [PROJECT_URL, other_repo]
+    later = make_hook("https://old-jenkins.example.com/project/later", push=True)
+    gl.get_project_hooks.side_effect = [error, [later]]
+
+    jenkins_webhooks_cleaner.run(dry_run=dry_run)
+
+    assert gl.get_project_hooks.call_count == 2
+    assert later.delete.call_count == (0 if dry_run else 1)
+    assert any(
+        PROJECT_URL in record.getMessage() and record.levelname == level
+        for record in caplog.records
+    )
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
 @pytest.mark.parametrize("disabled_first", [True, False])
 def test_jenkins_webhooks_cleaner_retains_executable_duplicate(
     dry_run: bool, disabled_first: bool, cleaner_gl: tuple[Mock, Mock]
