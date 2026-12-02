@@ -80,6 +80,14 @@ class ValidationErrorJobFailedError(Exception):
     pass
 
 
+class ResourceDeletionBlockedError(Exception):
+    """Raised when an integration-owned gate rejects a resource deletion."""
+
+
+class ResourceDeletionGateCheckError(Exception):
+    """Raised when an integration-owned deletion gate cannot complete its check."""
+
+
 @dataclass
 class BaseStateSpec:
     oc: OCClient = field(compare=False, repr=False)
@@ -133,6 +141,53 @@ class PrivilegeResolver(Protocol):
         resource_type: str,
         current: OR,
     ) -> bool: ...
+
+
+class ResourceDeletionGate(Protocol):
+    """Integration-owned validation immediately before a resource deletion."""
+
+    def is_delete_allowed(
+        self,
+        *,
+        oc: OCCli,
+        cluster: str,
+        namespace: str,
+        resource_type: str,
+        resource_name: str,
+    ) -> bool: ...
+
+
+def is_delete_allowed(
+    deletion_gate: ResourceDeletionGate | None,
+    *,
+    oc: OCCli,
+    cluster: str,
+    namespace: str,
+    resource_type: str,
+    resource_name: str,
+) -> bool:
+    """Evaluate a deletion gate and fail closed without leaking error details."""
+    if deletion_gate is None:
+        return True
+
+    try:
+        return deletion_gate.is_delete_allowed(
+            oc=oc,
+            cluster=cluster,
+            namespace=namespace,
+            resource_type=resource_type,
+            resource_name=resource_name,
+        )
+    except Exception as e:
+        logging.error(
+            "[%s/%s] Deletion blocked: unable to validate %s/%s deletion (%s)",
+            cluster,
+            namespace,
+            resource_type,
+            resource_name,
+            type(e).__name__,
+        )
+        raise ResourceDeletionGateCheckError from None
 
 
 @dataclass(frozen=True)
@@ -459,6 +514,7 @@ def apply(
     wait_for_namespace: bool,
     recycle_pods: bool = True,
     privileged: bool = False,
+    deletion_gate: ResourceDeletionGate | None = None,
 ) -> None:
     logging.info([
         "apply",
@@ -509,6 +565,15 @@ def apply(
             # sure they're safe.
             if resource_type not in {"Route", "Service", "Secret", "Job"}:
                 raise
+            if not is_delete_allowed(
+                deletion_gate,
+                oc=oc,
+                cluster=cluster,
+                namespace=namespace,
+                resource_type=resource_type,
+                resource_name=resource.name,
+            ):
+                raise ResourceDeletionBlockedError from None
             oc.delete(namespace=namespace, kind=resource_type, name=resource.name)
             oc.apply(namespace=namespace, resource=annotated)
         except DeploymentFieldIsImmutableError:
@@ -640,6 +705,7 @@ def delete(
     name: str,
     enable_deletion: bool,
     privileged: bool = False,
+    deletion_gate: ResourceDeletionGate | None = None,
 ) -> None:
     logging.info([
         "delete",
@@ -656,6 +722,15 @@ def delete(
 
     try:
         oc = oc_map.get_cluster(cluster, privileged)
+        if not is_delete_allowed(
+            deletion_gate,
+            oc=oc,
+            cluster=cluster,
+            namespace=namespace,
+            resource_type=resource_type,
+            resource_name=name,
+        ):
+            raise ResourceDeletionBlockedError from None
         if not dry_run:
             oc.delete(namespace, resource_type, name)
     except OCLogMsg as ex:
@@ -687,6 +762,7 @@ class ApplyOptions:
     privileged: bool | None
     enable_deletion: bool | None
     privilege_resolver: PrivilegeResolver | None = None
+    deletion_gate: ResourceDeletionGate | None = None
 
 
 def should_apply(
@@ -975,16 +1051,7 @@ def handle_deleted_resources(
                     resource_type=resource_type,
                     current=current,
                 )
-            action = {
-                "action": ACTION_DELETED,
-                "cluster": cluster,
-                "namespace": namespace,
-                "kind": resource_type,
-                "name": name,
-                "privileged": options.privileged,
-            }
-            actions.append(action)
-            delete_action(
+            deletion_allowed = delete_action(
                 oc_map=oc_map,
                 ri=ri,
                 cluster=cluster,
@@ -993,6 +1060,15 @@ def handle_deleted_resources(
                 resource_name=name,
                 options=options,
             )
+            if deletion_allowed:
+                actions.append({
+                    "action": ACTION_DELETED,
+                    "cluster": cluster,
+                    "namespace": namespace,
+                    "kind": resource_type,
+                    "name": name,
+                    "privileged": options.privileged,
+                })
 
     return actions
 
@@ -1017,8 +1093,11 @@ def apply_action(
             wait_for_namespace=options.wait_for_namespace,
             recycle_pods=options.recycle_pods,
             privileged=bool(options.privileged),
+            deletion_gate=options.deletion_gate,
         )
 
+    except ResourceDeletionBlockedError:
+        ri.register_error(cluster=cluster)
     except StatusCodeError as e:
         ri.register_error()
         err = (
@@ -1038,7 +1117,7 @@ def delete_action(
     resource_type: str,
     resource_name: str,
     options: ApplyOptions,
-) -> None:
+) -> bool:
     try:
         delete(
             dry_run=options.dry_run,
@@ -1049,11 +1128,16 @@ def delete_action(
             name=resource_name,
             enable_deletion=bool(options.enable_deletion),
             privileged=bool(options.privileged),
+            deletion_gate=options.deletion_gate,
         )
+    except ResourceDeletionBlockedError:
+        ri.register_error(cluster=cluster)
+        return False
     except StatusCodeError as e:
         ri.register_error()
         msg = f"[{cluster}/{namespace}] {e!s}"
         logging.error(msg)
+    return True
 
 
 def _realize_resource_data(
@@ -1069,6 +1153,7 @@ def _realize_resource_data(
     override_enable_deletion: bool,
     recycle_pods: bool,
     privilege_resolver: PrivilegeResolver | None = None,
+    deletion_gate: ResourceDeletionGate | None = None,
 ) -> list[dict[str, Any]]:
     options = ApplyOptions(
         dry_run=dry_run,
@@ -1082,10 +1167,15 @@ def _realize_resource_data(
         privileged=False,
         enable_deletion=False,
         privilege_resolver=privilege_resolver,
+        deletion_gate=deletion_gate,
     )
-    return _realize_resource_data_3way_diff(
-        ri_item=ri_item, oc_map=oc_map, ri=ri, options=options
-    )
+    try:
+        return _realize_resource_data_3way_diff(
+            ri_item=ri_item, oc_map=oc_map, ri=ri, options=options
+        )
+    except ResourceDeletionGateCheckError:
+        ri.register_error(cluster=ri_item[0])
+        return []
 
 
 def _realize_resource_data_3way_diff(
@@ -1188,6 +1278,7 @@ def realize_data(
     override_enable_deletion: bool | None = None,
     recycle_pods: bool = True,
     privilege_resolver: PrivilegeResolver | None = None,
+    deletion_gate: ResourceDeletionGate | None = None,
 ) -> list[dict[str, Any]]:
     """
     Realize the current state to the desired state.
@@ -1209,6 +1300,7 @@ def realize_data(
     :param privilege_resolver: optional thread-safe policy for eligible deletions,
         including dry runs. Exceptions propagate. Deletion defaults to ordinary
         access; apply still uses the desired state's ``use_admin_token`` map.
+    :param deletion_gate: optional integration-owned just-in-time deletion check
     """
     args = locals()
     del args["thread_pool_size"]

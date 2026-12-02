@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import logging
 from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from deepdiff import DeepHash
@@ -13,9 +15,225 @@ from reconcile.utils.semver_helper import make_semver
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from reconcile.utils.oc import OCCli
+
 QONTRACT_INTEGRATION = "openshift-vault-secrets"
 QONTRACT_INTEGRATION_VERSION = make_semver(1, 9, 3)
 PROVIDERS = ["vault-secret"]
+TERMINAL_POD_PHASES = frozenset({"Failed", "Succeeded"})
+
+
+class SecretReferenceParseError(ValueError):
+    """A supported Pod Secret-reference form is malformed or ambiguous."""
+
+
+def _mapping(value: object, location: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise SecretReferenceParseError(f"{location} must be an object")
+    return value
+
+
+def _sequence_field(
+    parent: Mapping[str, Any],
+    field: str,
+    location: str,
+    *,
+    required: bool = False,
+) -> Sequence[Any]:
+    if field not in parent:
+        if required:
+            raise SecretReferenceParseError(f"{location}.{field} is required")
+        return ()
+    value = parent[field]
+    if not isinstance(value, Sequence) or isinstance(value, str | bytes):
+        raise SecretReferenceParseError(f"{location}.{field} must be a list")
+    return value
+
+
+def _string_field(parent: Mapping[str, Any], field: str, location: str) -> str:
+    value = parent.get(field)
+    if not isinstance(value, str) or not value:
+        raise SecretReferenceParseError(
+            f"{location}.{field} must be a non-empty string"
+        )
+    return value
+
+
+def _optional_reference_name(
+    parent: Mapping[str, Any], field: str, location: str
+) -> str | None:
+    if field not in parent:
+        return None
+    reference = _mapping(parent[field], f"{location}.{field}")
+    return _string_field(reference, "name", f"{location}.{field}")
+
+
+def get_secret_references_for_deletion_guard(
+    pod_spec: Mapping[str, Any],
+) -> frozenset[str]:
+    """Return every supported same-namespace Secret reference in a Pod spec.
+
+    This deliberately has a broader contract than
+    ``OCCli.get_resources_used_in_pod_spec``. It is private to the Vault Secret
+    deletion policy so adding safety-relevant paths cannot change planned
+    resource validation or Pod recycling behavior.
+    """
+    spec = _mapping(pod_spec, "spec")
+    references: set[str] = set()
+
+    for volume_index, raw_volume in enumerate(_sequence_field(spec, "volumes", "spec")):
+        location = f"spec.volumes[{volume_index}]"
+        volume = _mapping(raw_volume, location)
+
+        if "secret" in volume:
+            secret = _mapping(volume["secret"], f"{location}.secret")
+            references.add(_string_field(secret, "secretName", f"{location}.secret"))
+
+        if "projected" in volume:
+            projected = _mapping(volume["projected"], f"{location}.projected")
+            for source_index, raw_source in enumerate(
+                _sequence_field(
+                    projected,
+                    "sources",
+                    f"{location}.projected",
+                    required=True,
+                )
+            ):
+                source_location = f"{location}.projected.sources[{source_index}]"
+                source = _mapping(raw_source, source_location)
+                if "secret" in source:
+                    secret = _mapping(source["secret"], f"{source_location}.secret")
+                    references.add(
+                        _string_field(secret, "name", f"{source_location}.secret")
+                    )
+
+        if "azureFile" in volume:
+            azure_file = _mapping(volume["azureFile"], f"{location}.azureFile")
+            references.add(
+                _string_field(azure_file, "secretName", f"{location}.azureFile")
+            )
+
+        for plugin in (
+            "cephfs",
+            "cinder",
+            "flexVolume",
+            "iscsi",
+            "rbd",
+            "scaleIO",
+            "storageos",
+        ):
+            if plugin not in volume:
+                continue
+            plugin_source = _mapping(volume[plugin], f"{location}.{plugin}")
+            if secret_name := _optional_reference_name(
+                plugin_source, "secretRef", f"{location}.{plugin}"
+            ):
+                references.add(secret_name)
+
+        if "csi" in volume:
+            csi = _mapping(volume["csi"], f"{location}.csi")
+            if secret_name := _optional_reference_name(
+                csi, "nodePublishSecretRef", f"{location}.csi"
+            ):
+                references.add(secret_name)
+
+    for container_field in (
+        "containers",
+        "initContainers",
+        "ephemeralContainers",
+    ):
+        for container_index, raw_container in enumerate(
+            _sequence_field(
+                spec,
+                container_field,
+                "spec",
+                required=container_field == "containers",
+            )
+        ):
+            location = f"spec.{container_field}[{container_index}]"
+            container = _mapping(raw_container, location)
+            for source_index, raw_source in enumerate(
+                _sequence_field(container, "envFrom", location)
+            ):
+                source_location = f"{location}.envFrom[{source_index}]"
+                source = _mapping(raw_source, source_location)
+                if secret_name := _optional_reference_name(
+                    source, "secretRef", source_location
+                ):
+                    references.add(secret_name)
+            for env_index, raw_env in enumerate(
+                _sequence_field(container, "env", location)
+            ):
+                env_location = f"{location}.env[{env_index}]"
+                env = _mapping(raw_env, env_location)
+                if "valueFrom" not in env:
+                    continue
+                value_from = _mapping(env["valueFrom"], f"{env_location}.valueFrom")
+                if secret_name := _optional_reference_name(
+                    value_from,
+                    "secretKeyRef",
+                    f"{env_location}.valueFrom",
+                ):
+                    references.add(secret_name)
+
+    for reference_index, raw_reference in enumerate(
+        _sequence_field(spec, "imagePullSecrets", "spec")
+    ):
+        location = f"spec.imagePullSecrets[{reference_index}]"
+        reference = _mapping(raw_reference, location)
+        references.add(_string_field(reference, "name", location))
+
+    return frozenset(references)
+
+
+class SecretInUseDeletionGate:
+    """Protect managed Secrets referenced by non-terminal Pods."""
+
+    def is_delete_allowed(
+        self,
+        *,
+        oc: OCCli,
+        cluster: str,
+        namespace: str,
+        resource_type: str,
+        resource_name: str,
+    ) -> bool:
+        if resource_type != "Secret":
+            return True
+
+        consumers: list[str] = []
+        for pod_index, raw_pod in enumerate(oc.get_items("Pod", namespace=namespace)):
+            pod_location = f"pods[{pod_index}]"
+            pod = _mapping(raw_pod, pod_location)
+            status = _mapping(pod.get("status") or {}, f"{pod_location}.status")
+            phase = status.get("phase")
+            if phase is not None and not isinstance(phase, str):
+                raise SecretReferenceParseError(
+                    f"{pod_location}.status.phase must be a string"
+                )
+            if phase in TERMINAL_POD_PHASES:
+                continue
+            spec = _mapping(pod.get("spec"), f"{pod_location}.spec")
+            if resource_name not in get_secret_references_for_deletion_guard(spec):
+                continue
+            metadata = _mapping(pod.get("metadata"), f"{pod_location}.metadata")
+            consumers.append(
+                f"Pod/{_string_field(metadata, 'name', f'{pod_location}.metadata')}"
+            )
+
+        if not consumers:
+            return True
+
+        logging.error(
+            "[%s/%s] Deletion blocked: Secret %s is referenced by %s. "
+            "Remove the reference, complete the workload rollout, wait for old "
+            "Pods to terminate, and retry.",
+            cluster,
+            namespace,
+            resource_name,
+            ", ".join(consumers),
+        )
+        return False
 
 
 def run(
@@ -36,6 +254,7 @@ def run(
         providers=PROVIDERS,
         cluster_name=cluster_name,
         namespace_name=namespace_name,
+        deletion_gate=SecretInUseDeletionGate(),
     )
 
 
