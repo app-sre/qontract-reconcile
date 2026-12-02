@@ -365,6 +365,26 @@ def test_missing_owners_skips_approval() -> None:
     assert client.mutations == []
 
 
+def test_merge_request_with_no_changed_paths_is_not_approved() -> None:
+    """An empty change map is never approved, matching the legacy integration."""
+    client = FakeVcsClient(
+        merge_requests=[_mr(labels=[APPROVED_LABEL])],
+        changed_paths={1: []},
+        notes={1: [_note(created_at=NOW + timedelta(minutes=1))]},
+    )
+
+    result = _service(client).reconcile([_instance()], dry_run=False)
+
+    assert result.actions == [
+        GitlabOwnersActionRemoveLabel(
+            repo_url="https://gitlab.example.com/group/project",
+            merge_request_iid=1,
+            label=APPROVED_LABEL,
+        )
+    ]
+    assert client.mutations == [("remove_label", 1, APPROVED_LABEL)]
+
+
 def test_merge_request_without_commits_is_skipped() -> None:
     """An MR with no commits is skipped entirely."""
     client = FakeVcsClient(

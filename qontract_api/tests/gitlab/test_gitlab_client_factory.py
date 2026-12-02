@@ -88,6 +88,25 @@ def test_factory_wires_expected_client_kwargs(
     )
 
 
+def test_factory_uses_resolved_token_without_reading_secret(
+    mock_gitlab_api_cls: MagicMock,
+    mock_cache: MagicMock,
+    mock_secret_manager: MagicMock,
+    mock_settings: Settings,
+) -> None:
+    create_gitlab_workspace_client(
+        secret=_SECRET,
+        url="https://gitlab.example.com",
+        cache=mock_cache,
+        secret_manager=mock_secret_manager,
+        settings=mock_settings,
+        resolved_token="pre-resolved-token",
+    )
+
+    mock_secret_manager.read.assert_not_called()
+    assert mock_gitlab_api_cls.call_args.kwargs["token"] == "pre-resolved-token"
+
+
 def test_factory_cache_key_uses_url(
     mock_gitlab_api_cls: MagicMock,
     mock_cache: MagicMock,
