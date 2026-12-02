@@ -155,6 +155,20 @@ def test_compile_desired_state_matches_url_boundaries_and_deduplicates() -> None
     assert [repo.url for repo in desired.repos] == [duplicate]
 
 
+def test_compile_desired_state_rejects_conflicting_persistent_lgtm() -> None:
+    integration = make_integration()
+    url = "https://gitlab.example.com/group/project"
+
+    with pytest.raises(IntegrationError, match="conflicting persistentLgtm"):
+        integration.compile_desired_state(
+            make_instance(),
+            [
+                make_component(url, persistent_lgtm=False),
+                make_component(url, persistent_lgtm=True),
+            ],
+        )
+
+
 def test_compile_desired_state_skips_components_without_owners_settings() -> None:
     integration = make_integration()
     component = AppCodeComponentsV1(

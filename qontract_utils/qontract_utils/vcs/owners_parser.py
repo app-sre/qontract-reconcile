@@ -18,6 +18,10 @@ from qontract_utils.vcs.models import OwnersFileData, RepoOwners
 logger = logging.getLogger(__name__)
 
 
+class OwnersAliasesParseError(Exception):
+    """Raised when OWNERS_ALIASES exists but cannot be parsed."""
+
+
 class OwnersFileSourceProtocol(Protocol):
     """Minimal VCS client surface needed to read OWNERS files."""
 
@@ -102,6 +106,19 @@ class OwnersParser:
         if not raw_owners:
             return None
 
+        if self._aliases is None:
+            try:
+                self._aliases = self._get_aliases()
+            except OwnersAliasesParseError as e:
+                # A malformed alias file is treated like a malformed OWNERS
+                # file: skip this directory. Read failures are not caught here
+                # and propagate to abort the map build.
+                logger.warning(
+                    f"Non-parsable OWNERS_ALIAS file: "
+                    f"{self._repo_url}/OWNERS_ALIASES - {e}"
+                )
+                return None
+
         try:
             owners_data = self._parse_owners_file(raw_owners)
 
@@ -114,7 +131,7 @@ class OwnersParser:
             )
         except Exception as e:  # ruff: ignore[blind-except]
             logger.warning(
-                f"Non-parsable OWNERS_ALIAS file: {self._repo_url}/OWNERS_ALIASES - {e}"
+                f"Non-parsable OWNERS file: {self._repo_url}/{owners_file} - {e}"
             )
             return None
 
@@ -178,13 +195,22 @@ class OwnersParser:
         if not raw_aliases:
             return {}
 
-        aliases_data = self._yaml.load(raw_aliases)
+        try:
+            return self._parse_aliases(raw_aliases)
+        except (TypeError, ValueError, yaml.YAMLError) as e:
+            raise OwnersAliasesParseError(str(e)) from e
 
+    def _parse_aliases(self, content: str) -> dict[str, list[str]]:
+        """Parse OWNERS_ALIASES content into alias mappings."""
+        aliases_data = self._yaml.load(content)
         if not aliases_data:
             return {}
 
         if not isinstance(aliases_data, dict):
             raise TypeError("OWNERS_ALIASES file content is not a dictionary")
 
-        # OWNERS_ALIASES format: {"aliases": {"alias-name": ["user1", "user2"]}}
-        return aliases_data.get("aliases", {})
+        aliases = aliases_data.get("aliases", {})
+        if not isinstance(aliases, dict):
+            raise TypeError("OWNERS_ALIASES aliases field is not a dictionary")
+
+        return aliases

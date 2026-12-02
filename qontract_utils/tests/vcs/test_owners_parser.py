@@ -408,3 +408,42 @@ def test_parse_owners_file_propagates_read_errors(
 
     with pytest.raises(RuntimeError, match="server error"):
         parser.parse_owners_file("/OWNERS")
+
+
+def test_parse_owners_file_propagates_alias_read_errors(
+    mock_vcs_client: Mock,
+) -> None:
+    """Test alias read failures are not mistaken for missing files."""
+
+    def get_file_side_effect(path: str, ref: str) -> str | None:
+        if path == "OWNERS":
+            return "approvers:\n  - alice\n"
+        if path == "OWNERS_ALIASES":
+            raise RuntimeError("alias read failed")
+        return None
+
+    mock_vcs_client.get_file.side_effect = get_file_side_effect
+
+    parser = OwnersParser(vcs_client=mock_vcs_client, ref="master")
+
+    with pytest.raises(RuntimeError, match="alias read failed"):
+        parser.parse_owners_file("/OWNERS")
+
+
+def test_parse_owners_file_returns_none_for_invalid_aliases(
+    mock_vcs_client: Mock,
+) -> None:
+    """Test malformed aliases skip the directory instead of aborting."""
+
+    def get_file_side_effect(path: str, ref: str) -> str | None:
+        if path == "OWNERS":
+            return "approvers:\n  - alice\n"
+        if path == "OWNERS_ALIASES":
+            return "- not\n- a\n- mapping\n"
+        return None
+
+    mock_vcs_client.get_file.side_effect = get_file_side_effect
+
+    parser = OwnersParser(vcs_client=mock_vcs_client, ref="master")
+
+    assert parser.parse_owners_file("/OWNERS") is None
