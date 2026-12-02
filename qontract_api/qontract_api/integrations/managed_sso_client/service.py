@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-import httpx2
 from qontract_utils.keycloak_api import KeycloakApi
 from qontract_utils.secret_reader import SecretNotFoundError
 
@@ -324,23 +323,15 @@ class ManagedSsoClientService:
                 settings=self.settings,
             )
         try:
-            try:
-                keycloak.delete_client(
-                    client_id=management.client_id,
-                    registration_access_token=management.registration_access_token,
-                )
-            except httpx2.HTTPStatusError as e:
-                # Only a 404 proves the client is gone on Keycloak. A 401
-                # means the registration access token is invalid (e.g.
-                # invalidated by an IdP migration) while the client still
-                # exists - re-raise so the vault secrets survive and the
-                # client is not orphaned.
-                if e.response.status_code != httpx2.codes.NOT_FOUND:
-                    raise
-                logger.warning(
-                    f"Failed to delete managed SSO client {client_id}, treating as "
-                    f"already deleted: {e}. Continuing to delete Vault secrets."
-                )
+            # delete_client is idempotent for clients that are already gone
+            # and raises KeycloakDeleteUnauthorizedError when Keycloak
+            # answers 401 while the client still exists (stale registration
+            # access token) - the vault secrets must survive that case, or
+            # the client is orphaned.
+            keycloak.delete_client(
+                client_id=management.client_id,
+                registration_access_token=management.registration_access_token,
+            )
         finally:
             if owns_keycloak:
                 keycloak.close()

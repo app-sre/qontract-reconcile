@@ -143,6 +143,19 @@ class RawClientRepresentation(BaseModel):
 class RawKeycloakClient:
     """Thin httpx2-based Keycloak client - request building and pydantic (de)serialization only."""
 
+    # Keycloak's browser error-page text proving a client does not exist
+    # (verified against RHBK 26 / auth.redhat.com). Matching only this exact
+    # text keeps the probe fail-safe: any other response - a redirect_uri
+    # rejection, a rendered login page, an unrecognized error variant -
+    # reports the client as existing.
+    CLIENT_NOT_FOUND_TEXT = "Client not found"
+
+    # Placeholder redirect for the existence probe: syntactically valid (an
+    # invalid one would make Keycloak reject redirect_uri before the client
+    # lookup) but guaranteed to match no client's registered redirects
+    # (.invalid TLD, RFC 2606).
+    PROBE_REDIRECT_URI = "https://client-existence-probe.invalid/callback"
+
     def __init__(self, client: httpx2.Client) -> None:
         self._client = client
 
@@ -201,3 +214,23 @@ class RawKeycloakClient:
             headers={"Authorization": f"Bearer {registration_access_token}"},
         )
         _raise_for_status(response)
+
+    def client_exists(self, client_id: str) -> bool:
+        """Probe whether a client exists via the public browser authorize endpoint.
+
+        Needs no credentials: with a syntactically valid but unregistered
+        redirect_uri, Keycloak rejects an existing client with 'Invalid
+        parameter: redirect_uri' (or renders the login page / redirects for
+        permissive redirect configs) and a missing client with the 'Client
+        not found' error page. Both are plain 400s, so the page text is the
+        only discriminator.
+        """
+        response = self._client.get(
+            "/protocol/openid-connect/auth",
+            params={
+                "client_id": client_id,
+                "response_type": "code",
+                "redirect_uri": self.PROBE_REDIRECT_URI,
+            },
+        )
+        return self.CLIENT_NOT_FOUND_TEXT not in response.text
