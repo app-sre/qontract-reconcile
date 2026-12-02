@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock, create_autospec
 
 import pytest
+from gitlab.const import PipelineStatus
 from gitlab.exceptions import GitlabGetError
 from gitlab.v4.objects import (
     CurrentUser,
@@ -41,7 +42,7 @@ from gitlab.v4.objects import (
 )
 from requests.exceptions import ConnectTimeout
 
-from reconcile.utils.gitlab_api import Assignment, Comment, GitLabApi
+from reconcile.utils.gitlab_api import Assignment, Comment, GitLabApi, usable_sha_status
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -929,3 +930,131 @@ def test_commit_methods_add_branch_prefix(
     assert project.commits.create.call_args.args[0]["branch"] == (
         "qontract-reconcile-app-interface-reporter-abc123"
     )
+
+
+# --- usable_sha_status: multiple usable pipelines for the same sha ---
+
+
+def _pipeline(
+    status: str,
+    sha: str,
+    *,
+    source: str = "external",
+) -> Mock:
+    pipeline = create_autospec(ProjectMergeRequestPipeline, status=status)
+    pipeline.sha = sha
+    pipeline.source = source
+    return pipeline
+
+
+def test_usable_sha_status_single_pipeline_returns_its_status() -> None:
+    pipelines = [_pipeline(PipelineStatus.SUCCESS, "sha1", source="external")]
+    assert usable_sha_status(pipelines, "sha1") == PipelineStatus.SUCCESS
+
+
+def test_usable_sha_status_all_success_returns_success() -> None:
+    """A native GitLab pipeline and an external one (Jenkins) both reporting
+    for the same sha, both SUCCESS: the sha is usable."""
+    pipelines = [
+        _pipeline(PipelineStatus.SUCCESS, "sha1", source="merge_request_event"),
+        _pipeline(PipelineStatus.SUCCESS, "sha1", source="external"),
+    ]
+    assert usable_sha_status(pipelines, "sha1") == PipelineStatus.SUCCESS
+
+
+def test_usable_sha_status_requires_all_matching_pipelines_to_succeed() -> None:
+    """Regression guard: a native GitLab pipeline reporting SUCCESS must not
+    mask a real failure from another pipeline (e.g. external Jenkins/Konflux)
+    for the same sha. Returning the first match, as this function used to,
+    is order-dependent and unsafe."""
+    pipelines = [
+        _pipeline(PipelineStatus.SUCCESS, "sha1", source="merge_request_event"),
+        _pipeline(PipelineStatus.FAILED, "sha1", source="external"),
+    ]
+    assert usable_sha_status(pipelines, "sha1") == PipelineStatus.FAILED
+
+
+def test_usable_sha_status_result_is_order_independent() -> None:
+    """Same two pipelines as above, reversed order: the result must not
+    change depending on which one the API happened to list first."""
+    pipelines = [
+        _pipeline(PipelineStatus.FAILED, "sha1", source="external"),
+        _pipeline(PipelineStatus.SUCCESS, "sha1", source="merge_request_event"),
+    ]
+    assert usable_sha_status(pipelines, "sha1") == PipelineStatus.FAILED
+
+
+def test_usable_sha_status_running_does_not_mask_failure() -> None:
+    pipelines = [
+        _pipeline(PipelineStatus.RUNNING, "sha1", source="merge_request_event"),
+        _pipeline(PipelineStatus.FAILED, "sha1", source="external"),
+    ]
+    assert usable_sha_status(pipelines, "sha1") == PipelineStatus.FAILED
+
+
+def test_usable_sha_status_success_does_not_mask_running() -> None:
+    """A still-running pipeline must not be shadowed by another, already-
+    successful one for the same sha - merging must still wait."""
+    pipelines = [
+        _pipeline(PipelineStatus.SUCCESS, "sha1", source="merge_request_event"),
+        _pipeline(PipelineStatus.RUNNING, "sha1", source="external"),
+    ]
+    assert usable_sha_status(pipelines, "sha1") == PipelineStatus.RUNNING
+
+
+def test_usable_sha_status_failed_outranks_canceled() -> None:
+    """FAILED and CANCELED share the worst severity tier and max() keeps the
+    first item of the maximal key: without an explicit tie-break, a canceled
+    pipeline listed before a failed one would mask the failure for consumers
+    that treat the two differently."""
+    pipelines = [
+        _pipeline(PipelineStatus.CANCELED, "sha1", source="merge_request_event"),
+        _pipeline(PipelineStatus.FAILED, "sha1", source="external"),
+    ]
+    assert usable_sha_status(pipelines, "sha1") == PipelineStatus.FAILED
+
+
+def test_usable_sha_status_failed_outranks_canceled_reversed_order() -> None:
+    pipelines = [
+        _pipeline(PipelineStatus.FAILED, "sha1", source="external"),
+        _pipeline(PipelineStatus.CANCELED, "sha1", source="merge_request_event"),
+    ]
+    assert usable_sha_status(pipelines, "sha1") == PipelineStatus.FAILED
+
+
+def test_usable_sha_status_failed_outranks_unrecognized_status() -> None:
+    """Unrecognized statuses (manual, scheduled, ...) also share the worst
+    severity tier and must not mask a failure either."""
+    pipelines = [
+        _pipeline("manual", "sha1", source="merge_request_event"),
+        _pipeline(PipelineStatus.FAILED, "sha1", source="external"),
+    ]
+    assert usable_sha_status(pipelines, "sha1") == PipelineStatus.FAILED
+
+
+def test_usable_sha_status_failed_outranks_unrecognized_status_reversed() -> None:
+    pipelines = [
+        _pipeline(PipelineStatus.FAILED, "sha1", source="external"),
+        _pipeline("manual", "sha1", source="merge_request_event"),
+    ]
+    assert usable_sha_status(pipelines, "sha1") == PipelineStatus.FAILED
+
+
+def test_usable_sha_status_canceled_outranks_unrecognized_status() -> None:
+    """CANCELED and unrecognized statuses (manual, scheduled, ...) share the
+    worst severity tier below FAILED: without a tie-break, row order decides
+    between them, and consumers that treat them differently (the OMM member
+    eject) would flip on API row order."""
+    pipelines = [
+        _pipeline("manual", "sha1", source="merge_request_event"),
+        _pipeline(PipelineStatus.CANCELED, "sha1", source="external"),
+    ]
+    assert usable_sha_status(pipelines, "sha1") == PipelineStatus.CANCELED
+
+
+def test_usable_sha_status_canceled_outranks_unrecognized_status_reversed() -> None:
+    pipelines = [
+        _pipeline(PipelineStatus.CANCELED, "sha1", source="external"),
+        _pipeline("manual", "sha1", source="merge_request_event"),
+    ]
+    assert usable_sha_status(pipelines, "sha1") == PipelineStatus.CANCELED

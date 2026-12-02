@@ -14,6 +14,7 @@ from reconcile.utils.github_api import GithubRepositoryApi
 from reconcile.utils.gitlab_api import (
     GitLabApi,
     MRState,
+    usable_sha_status,
 )
 
 if TYPE_CHECKING:
@@ -173,11 +174,16 @@ class VCS:
         pipelines = self._gitlab_instance.get_merge_request_pipelines(mr)
         if not pipelines:
             return MRCheckStatus.NONE
-        last_pipeline_result = pipelines[0].status
-        match last_pipeline_result:
+        # Worst status across every CI source at the MR head sha: a green
+        # native GitLab CI pipeline must not mask a failed external
+        # (Jenkins) pipeline for the same commit (APPSRE-15816 sibling
+        # site). Falls back to the newest row when the head sha has no
+        # pipelines yet, as before.
+        head_status = usable_sha_status(pipelines, mr.sha) or pipelines[0].status
+        match head_status:
             case PipelineStatus.SUCCESS:
                 return MRCheckStatus.SUCCESS
-            case PipelineStatus.RUNNING:
+            case PipelineStatus.RUNNING | PipelineStatus.PENDING:
                 return MRCheckStatus.RUNNING
             case PipelineStatus.FAILED:
                 return MRCheckStatus.FAILED
