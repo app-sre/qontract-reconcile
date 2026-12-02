@@ -345,8 +345,8 @@ class TerraformRepoIntegration(
             c = changes.current
             d = changes.desired
             if (
-                c.account.model_dump(exclude={"automation_token": {"version"}})
-                != d.account.model_dump(exclude={"automation_token": {"version"}})
+                c.account.model_dump(exclude={"automation_token"})
+                != d.account.model_dump(exclude={"automation_token"})
                 or c.name != d.name
             ):
                 raise ParameterError(
