@@ -23,6 +23,7 @@ from gitlab import (
     GitlabCreateError,
     GitlabGetError,
     GitlabListError,
+    GitlabOperationError,
 )
 from gitlab.const import (
     DEVELOPER_ACCESS,
@@ -73,7 +74,7 @@ DEFAULT_MAIN_BRANCH = "master"
 MAX_PER_PAGE = 100
 
 
-class PermanentProjectHookLookupError(GitlabGetError):
+class PermanentProjectHookLookupError(GitlabOperationError):
     """A project hook lookup that cannot be fixed by retrying."""
 
 
