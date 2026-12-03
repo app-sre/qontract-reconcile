@@ -549,6 +549,10 @@ def run(
     mr_management_enabled: bool = False,
     mr_report_file: str | None = None,
 ) -> None:
+    if mr_report_file is not None and not mr_management_enabled:
+        logging.error("--mr-report-file requires --mr-management")
+        sys.exit(1)
+
     comparison_gql_api = gql.get_api_for_sha(
         comparison_sha, QONTRACT_INTEGRATION, validate_schemas=False
     )

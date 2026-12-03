@@ -242,6 +242,33 @@ def test_run_preserves_admission_when_writing_report(
 
 
 @pytest.mark.parametrize("dry_run", [True, False])
+def test_run_rejects_report_file_without_mr_management(
+    mocker: MockerFixture,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    change_owners_gitlab: MagicMock,
+    dry_run: bool,
+) -> None:
+    mocker.patch.object(change_owners, "fetch_bundle_changes", return_value=[])
+    report_file = tmp_path / "report.md"
+
+    with pytest.raises(SystemExit, match="^1$"):
+        change_owners.run(
+            dry_run=dry_run,
+            gitlab_project_id="1",
+            gitlab_merge_request_id=2,
+            comparison_sha="comparison",
+            change_type_processing_mode=change_owners.CHANGE_TYPE_PROCESSING_MODE_AUTHORITATIVE,
+            mr_management_enabled=False,
+            mr_report_file=str(report_file),
+        )
+
+    assert "--mr-report-file requires --mr-management" in caplog.text
+    change_owners_gitlab.get_merge_request.assert_not_called()
+    assert not report_file.exists()
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
 @pytest.mark.parametrize("report_requested", [True, False])
 def test_run_label_update_failure(
     mocker: MockerFixture,
