@@ -7,13 +7,23 @@ import pytest
 from pytest_httpserver import HTTPServer
 from qontract_utils.hooks import Hooks
 from qontract_utils.keycloak_api import KeycloakApi
-from qontract_utils.keycloak_api.client import KeycloakBadRequestError
+from qontract_utils.keycloak_api.client import (
+    KeycloakBadRequestError,
+    KeycloakDeleteUnauthorizedError,
+)
 from qontract_utils.keycloak_api.models import (
     ManagedKeycloakClient,
     ManagedKeycloakProtocolMapper,
 )
 
 REGISTER_PATH = "/clients-registrations/default"
+AUTHORIZE_PATH = "/protocol/openid-connect/auth"
+
+# Keycloak's browser error pages, as served by RHBK 26 (auth.redhat.com).
+KEYCLOAK_CLIENT_NOT_FOUND_PAGE = "<html><body>Client not found</body></html>"
+KEYCLOAK_REDIRECT_URI_ERROR_PAGE = (
+    "<html><body>Invalid parameter: redirect_uri</body></html>"
+)
 
 
 def _make_api(httpserver: HTTPServer, initial_access_token: str) -> KeycloakApi:
@@ -111,6 +121,29 @@ def test_default_user_agent_identifies_qontract_utils(httpserver: HTTPServer) ->
 
     request = next(req for req, _ in httpserver.log if req.path == REGISTER_PATH)
     assert request.headers["User-Agent"].startswith("qontract-utils/")
+
+
+def test_proxy_routes_requests_through_proxy(httpserver: HTTPServer) -> None:
+    api = KeycloakApi(
+        url="http://keycloak.invalid/auth/realms/x",
+        initial_access_token="initial-token",
+        timeout=5,
+        max_retries=0,
+        proxy=httpserver.url_for(""),
+    )
+    httpserver.expect_request(
+        "/auth/realms/x/clients-registrations/default", method="POST"
+    ).respond_with_json(
+        {
+            "clientId": "my-client",
+            "secret": "s3cr3t",
+            "registrationAccessToken": "reg-token",
+        }
+    )
+
+    result = api.register_client(_managed_client())
+
+    assert result.registration_access_token == "reg-token"
 
 
 def test_custom_user_agent_overrides_default(httpserver: HTTPServer) -> None:
@@ -244,18 +277,211 @@ def test_delete_client_uses_registration_access_token(httpserver: HTTPServer) ->
     assert requests[0].headers["Authorization"] == "Bearer reg-token"
 
 
-def test_delete_client_raises_on_error(httpserver: HTTPServer) -> None:
+def test_delete_client_404_is_treated_as_already_gone(httpserver: HTTPServer) -> None:
     api = _make_api(httpserver, initial_access_token="initial-token")
-    delete_path = f"{REGISTER_PATH}/missing-client"
-    httpserver.expect_request(delete_path, method="DELETE").respond_with_data(
-        status=404
+    httpserver.expect_request(
+        f"{REGISTER_PATH}/missing-client", method="DELETE"
+    ).respond_with_data(status=404)
+
+    api.delete_client(client_id="missing-client", registration_access_token="reg-token")
+
+    # A 404 is proof enough - no authorize-endpoint probe is made.
+    assert not any(req.path == AUTHORIZE_PATH for req, _ in httpserver.log)
+
+
+def test_delete_client_401_with_gone_client_is_treated_as_already_gone(
+    httpserver: HTTPServer,
+) -> None:
+    """A 401 alone is ambiguous - Keycloak also answers it for deleted clients.
+
+    A deleted client's registration access token can never validate, so
+    Keycloak never reaches a 404 for it. Only the authorize-endpoint probe
+    ('Client not found' page) proves the client is gone.
+    """
+    api = _make_api(httpserver, initial_access_token="initial-token")
+    httpserver.expect_request(
+        f"{REGISTER_PATH}/gone-client", method="DELETE"
+    ).respond_with_data(status=401)
+    httpserver.expect_request(AUTHORIZE_PATH, method="GET").respond_with_data(
+        status=400,
+        response_data=KEYCLOAK_CLIENT_NOT_FOUND_PAGE,
+        content_type="text/html",
+    )
+
+    api.delete_client(client_id="gone-client", registration_access_token="reg-token")
+
+    probe = next(req for req, _ in httpserver.log if req.path == AUTHORIZE_PATH)
+    assert probe.args.get("client_id") == "gone-client"
+    assert probe.args.get("response_type") == "code"
+    # Must be syntactically valid or Keycloak rejects the redirect_uri before
+    # the client lookup, making the probe useless.
+    assert probe.args.get("redirect_uri", "").startswith("https://")
+
+
+def test_delete_client_401_with_existing_client_raises(
+    httpserver: HTTPServer,
+) -> None:
+    api = _make_api(httpserver, initial_access_token="initial-token")
+    httpserver.expect_request(
+        f"{REGISTER_PATH}/live-client", method="DELETE"
+    ).respond_with_data(status=401)
+    httpserver.expect_request(AUTHORIZE_PATH, method="GET").respond_with_data(
+        status=400,
+        response_data=KEYCLOAK_REDIRECT_URI_ERROR_PAGE,
+        content_type="text/html",
+    )
+
+    with pytest.raises(KeycloakDeleteUnauthorizedError) as exc_info:
+        api.delete_client(
+            client_id="live-client", registration_access_token="reg-token"
+        )
+
+    assert "live-client" in str(exc_info.value)
+    assert "still exists" in str(exc_info.value)
+
+
+def test_delete_client_401_propagates_probe_failure(httpserver: HTTPServer) -> None:
+    """A failed probe must propagate, not masquerade as verified existence.
+
+    If the authorize endpoint itself is unavailable (e.g. 503), the delete
+    must fail with that real error - not with KeycloakDeleteUnauthorizedError
+    claiming the client was verified to exist.
+    """
+    api = _make_api(httpserver, initial_access_token="initial-token")
+    httpserver.expect_request(
+        f"{REGISTER_PATH}/live-client", method="DELETE"
+    ).respond_with_data(status=401)
+    httpserver.expect_request(AUTHORIZE_PATH, method="GET").respond_with_data(
+        status=503,
+        response_data="<html><body>Service Unavailable</body></html>",
+        content_type="text/html",
     )
 
     with pytest.raises(httpx2.HTTPStatusError) as exc_info:
         api.delete_client(
-            client_id="missing-client", registration_access_token="reg-token"
+            client_id="live-client", registration_access_token="reg-token"
         )
-    assert exc_info.value.response.status_code == 404
+
+    assert exc_info.value.response.status_code == 503
+
+
+def test_delete_client_reraises_other_errors(httpserver: HTTPServer) -> None:
+    api = _make_api(httpserver, initial_access_token="initial-token")
+    httpserver.expect_request(
+        f"{REGISTER_PATH}/broken-client", method="DELETE"
+    ).respond_with_data(status=500)
+
+    with pytest.raises(httpx2.HTTPStatusError) as exc_info:
+        api.delete_client(
+            client_id="broken-client", registration_access_token="reg-token"
+        )
+    assert exc_info.value.response.status_code == 500
+
+
+#
+# client_exists
+#
+
+
+def test_client_exists_false_on_client_not_found_page(httpserver: HTTPServer) -> None:
+    api = _make_api(httpserver, initial_access_token="initial-token")
+    httpserver.expect_request(AUTHORIZE_PATH, method="GET").respond_with_data(
+        status=400,
+        response_data=KEYCLOAK_CLIENT_NOT_FOUND_PAGE,
+        content_type="text/html",
+    )
+
+    assert api.client_exists("gone-client") is False
+
+
+def test_client_exists_true_on_redirect_uri_error_page(httpserver: HTTPServer) -> None:
+    api = _make_api(httpserver, initial_access_token="initial-token")
+    httpserver.expect_request(AUTHORIZE_PATH, method="GET").respond_with_data(
+        status=400,
+        response_data=KEYCLOAK_REDIRECT_URI_ERROR_PAGE,
+        content_type="text/html",
+    )
+
+    assert api.client_exists("live-client") is True
+
+
+def test_client_exists_true_on_rendered_login_page(httpserver: HTTPServer) -> None:
+    """A client with a permissive redirect pattern renders the login page (200)."""
+    api = _make_api(httpserver, initial_access_token="initial-token")
+    httpserver.expect_request(AUTHORIZE_PATH, method="GET").respond_with_data(
+        status=200,
+        response_data="<html><body>Sign in</body></html>",
+        content_type="text/html",
+    )
+
+    assert api.client_exists("live-client") is True
+
+
+def test_client_exists_true_on_redirect_to_login(httpserver: HTTPServer) -> None:
+    api = _make_api(httpserver, initial_access_token="initial-token")
+    httpserver.expect_request(AUTHORIZE_PATH, method="GET").respond_with_data(
+        status=302, headers={"Location": "/login"}
+    )
+
+    assert api.client_exists("live-client") is True
+
+
+def test_client_exists_raises_on_unavailable_probe(httpserver: HTTPServer) -> None:
+    """A failed probe must not be mistaken for a verified answer.
+
+    An unavailable authorize endpoint (e.g. 503) proves nothing about the
+    client - propagating the real error keeps the failure honest instead
+    of reporting verified existence.
+    """
+    api = _make_api(httpserver, initial_access_token="initial-token")
+    httpserver.expect_request(AUTHORIZE_PATH, method="GET").respond_with_data(
+        status=503,
+        response_data="<html><body>Service Unavailable</body></html>",
+        content_type="text/html",
+    )
+
+    with pytest.raises(httpx2.HTTPStatusError) as exc_info:
+        api.client_exists("any-client")
+
+    assert exc_info.value.response.status_code == 503
+
+
+def test_client_exists_raises_on_uninterpretable_400(httpserver: HTTPServer) -> None:
+    """A 400 page that is neither known error page proves nothing either."""
+    api = _make_api(httpserver, initial_access_token="initial-token")
+    httpserver.expect_request(AUTHORIZE_PATH, method="GET").respond_with_data(
+        status=400,
+        response_data="<html><body>Blocked by a WAF</body></html>",
+        content_type="text/html",
+    )
+
+    with pytest.raises(httpx2.HTTPStatusError) as exc_info:
+        api.client_exists("any-client")
+
+    assert exc_info.value.response.status_code == 400
+
+
+def test_client_exists_works_without_initial_access_token(
+    httpserver: HTTPServer,
+) -> None:
+    """The probe must work on issuer-only clients (empty initial access token).
+
+    The managed-sso-client delete path builds exactly such a throwaway
+    client for a realm that no longer has any desired clients. A default
+    'Authorization: Bearer ' header for an empty token is rejected by the
+    HTTP layer outright, so no Authorization header must be set at all.
+    """
+    api = KeycloakApi(url=httpserver.url_for(""), initial_access_token="", timeout=5)
+    httpserver.expect_request(AUTHORIZE_PATH, method="GET").respond_with_data(
+        status=400,
+        response_data=KEYCLOAK_CLIENT_NOT_FOUND_PAGE,
+        content_type="text/html",
+    )
+
+    assert api.client_exists("gone-client") is False
+
+    probe = next(req for req, _ in httpserver.log if req.path == AUTHORIZE_PATH)
+    assert "Authorization" not in probe.headers
 
 
 #

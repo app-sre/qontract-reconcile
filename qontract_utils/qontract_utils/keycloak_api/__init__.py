@@ -24,6 +24,7 @@ from qontract_utils.keycloak_api.client import (
     KeycloakApi,
     KeycloakApiCallContext,
     KeycloakBadRequestError,
+    KeycloakDeleteUnauthorizedError,
 )
 from qontract_utils.keycloak_api.models import (
     KeycloakSsoClient,
@@ -36,6 +37,7 @@ __all__ = [
     "KeycloakApi",
     "KeycloakApiCallContext",
     "KeycloakBadRequestError",
+    "KeycloakDeleteUnauthorizedError",
     "KeycloakSsoClient",
     "ManagedKeycloakClient",
     "ManagedKeycloakProtocolMapper",

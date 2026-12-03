@@ -15,17 +15,98 @@ if TYPE_CHECKING:
 
 # https://docs.gitlab.com/ee/api/pipelines.html
 @pytest.mark.parametrize(
-    "pipelines, expected_status",
+    "pipelines, mr_sha, expected_status",
     [
-        ([{"status": "success"}], MRCheckStatus.SUCCESS),
-        ([{"status": "failed"}], MRCheckStatus.FAILED),
-        ([{"status": "canceled"}], MRCheckStatus.NONE),
-        ([], MRCheckStatus.NONE),
+        ([{"status": "success"}], "head", MRCheckStatus.SUCCESS),
+        ([{"status": "failed"}], "head", MRCheckStatus.FAILED),
+        ([{"status": "canceled"}], "head", MRCheckStatus.NONE),
+        ([], "head", MRCheckStatus.NONE),
+        # head sha has no pipelines yet: fall back to the newest row
+        ([{"status": "running", "sha": "old"}], "head", MRCheckStatus.RUNNING),
+        ([{"status": "success", "sha": "old"}], "head", MRCheckStatus.SUCCESS),
+        # a green native pipeline must not mask a failed external one at
+        # the head sha (APPSRE-15816 sibling site) ...
+        (
+            [
+                {"status": "success", "sha": "head"},
+                {"status": "failed", "sha": "head"},
+            ],
+            "head",
+            MRCheckStatus.FAILED,
+        ),
+        # ... regardless of which row the API happened to list first
+        (
+            [
+                {"status": "failed", "sha": "head"},
+                {"status": "success", "sha": "head"},
+            ],
+            "head",
+            MRCheckStatus.FAILED,
+        ),
+        # all sources green at the head sha
+        (
+            [
+                {"status": "success", "sha": "head"},
+                {"status": "success", "sha": "head"},
+            ],
+            "head",
+            MRCheckStatus.SUCCESS,
+        ),
+        # a still-running source at the head sha must not be shadowed by
+        # an already-successful one
+        (
+            [
+                {"status": "success", "sha": "head"},
+                {"status": "running", "sha": "head"},
+            ],
+            "head",
+            MRCheckStatus.RUNNING,
+        ),
+        # pending normalizes to running: worst-status aggregation must
+        # not map [running, pending] and [pending, running] differently
+        (
+            [
+                {"status": "pending", "sha": "head"},
+                {"status": "success", "sha": "head"},
+            ],
+            "head",
+            MRCheckStatus.RUNNING,
+        ),
+        # a failure at the head sha shadows older successful rows
+        (
+            [
+                {"status": "success", "sha": "old"},
+                {"status": "failed", "sha": "head"},
+            ],
+            "head",
+            MRCheckStatus.FAILED,
+        ),
+        # a canceled pipeline at the head sha must not mask a failed one:
+        # CANCELED and FAILED share the worst severity tier, so the
+        # worst-status aggregation needs the FAILED tie-break to stay
+        # deterministic here
+        (
+            [
+                {"status": "canceled", "sha": "head"},
+                {"status": "failed", "sha": "head"},
+            ],
+            "head",
+            MRCheckStatus.FAILED,
+        ),
+        (
+            [
+                {"status": "failed", "sha": "head"},
+                {"status": "canceled", "sha": "head"},
+            ],
+            "head",
+            MRCheckStatus.FAILED,
+        ),
     ],
 )
 def test_gitlab_mr_check_status(
     vcs_builder: Callable[[Mapping], VCS],
     pipelines: list[Mapping],
+    mr_sha: str,
     expected_status: MRCheckStatus,
 ) -> None:
     vcs = vcs_builder({
@@ -35,6 +116,7 @@ def test_gitlab_mr_check_status(
     })
 
     mr = create_autospec(spec=ProjectMergeRequest)
+    mr.sha = mr_sha
     assert vcs.get_gitlab_mr_check_status(mr=mr) == expected_status
 
 

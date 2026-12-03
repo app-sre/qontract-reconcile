@@ -101,6 +101,30 @@ class TestMergeRequestBaseProcessContractTests(TestCase):
         cli.project.mergerequests.create.assert_not_called()
 
 
+def test_mr_branch_name_has_fixed_prefix() -> None:
+    mr = DummyMergeRequest()
+
+    assert mr.branch.startswith("qontract-reconcile-")
+
+
+def test_mr_uses_prefixed_branch_name_consistently() -> None:
+    """branch creation, diff comparison and the MR source branch must
+    all use the same (prefixed) branch name"""
+    cli = build_gitlab_cli_mock(diffs=[{"path": "/data/x.yml"}])
+    mr = DummyMergeRequest()
+    mr.submit_to_gitlab(cli)
+
+    assert mr.branch.startswith("qontract-reconcile-")
+    cli.create_branch.assert_called_once_with(
+        new_branch=mr.branch, source_branch=cli.main_branch
+    )
+    cli.project.repository_compare.assert_called_once_with(
+        from_=cli.main_branch, to=mr.branch
+    )
+    mr_data = cli.project.mergerequests.create.call_args.args[0]
+    assert mr_data["source_branch"] == mr.branch
+
+
 @pytest.mark.parametrize(
     "aliases, expected_aliases",
     [

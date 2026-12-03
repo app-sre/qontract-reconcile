@@ -12,7 +12,7 @@ from gitlab.exceptions import GitlabError
 from jinja2 import Template
 
 from reconcile.utils.constants import PROJ_ROOT
-from reconcile.utils.gitlab_api import GitLabApi
+from reconcile.utils.gitlab_api import BRANCH_NAME_PREFIX, GitLabApi
 from reconcile.utils.json import json_dumps
 from reconcile.utils.mr.labels import DO_NOT_MERGE_HOLD
 from reconcile.utils.sqs_gateway import SQSGateway
@@ -65,7 +65,7 @@ class MergeRequestBase(ABC):
         self.labels: Iterable[str] = [DO_NOT_MERGE_HOLD]
 
         random_id = str(uuid4())[:6]
-        self.branch = f"{self.name}-{random_id}"
+        self.branch = f"{BRANCH_NAME_PREFIX}{self.name}-{random_id}"
         self.branch_created = False
 
         self.remove_source_branch = True

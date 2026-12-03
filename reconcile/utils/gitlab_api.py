@@ -32,6 +32,7 @@ from gitlab.const import (
     OWNER_ACCESS,
     REPORTER_ACCESS,
     AccessLevel,
+    PipelineStatus,
 )
 from gitlab.v4.objects import (
     CurrentUser,
@@ -72,6 +73,18 @@ MR_DESCRIPTION_COMMENT_ID = 0
 
 DEFAULT_MAIN_BRANCH = "master"
 MAX_PER_PAGE = 100
+BRANCH_NAME_PREFIX = "qontract-reconcile-"
+
+
+def ensure_branch_prefix(branch_name: str) -> str:
+    """Ensure the fixed qontract-reconcile prefix on a branch name.
+
+    Idempotent: branch names that already carry the prefix are
+    returned unchanged.
+    """
+    if branch_name.startswith(BRANCH_NAME_PREFIX):
+        return branch_name
+    return f"{BRANCH_NAME_PREFIX}{branch_name}"
 
 
 class PermanentProjectHookLookupError(GitlabOperationError):
@@ -120,6 +133,54 @@ class Comment:
     body: str
     created_at: str
     note: ProjectMergeRequestNote | None = None
+
+
+_WORST_PIPELINE_STATUS_SEVERITY = 2
+
+_PIPELINE_STATUS_SEVERITY: dict[PipelineStatus, int] = {
+    PipelineStatus.SUCCESS: 0,
+    PipelineStatus.RUNNING: 1,
+    PipelineStatus.PENDING: 1,
+}
+
+
+def pipeline_status_severity(status: Any) -> int:
+    """Ranking used to compare pipeline statuses: SUCCESS < RUNNING/PENDING < any other."""
+    return _PIPELINE_STATUS_SEVERITY.get(status, _WORST_PIPELINE_STATUS_SEVERITY)
+
+
+def usable_sha_status(pipelines: list[Any], sha: str) -> Any:
+    """Worst status among every usable (non-skipped, non-push) pipeline at this sha.
+
+    A native GitLab pipeline and an external one (Jenkins, Konflux, ...) can
+    both report for the same sha. Returning the first match in whatever order
+    the API happened to return is order-dependent and unsafe: a lighter
+    pipeline reporting SUCCESS first could mask a real failure reported by
+    another pipeline for the same commit. Require every matching pipeline to
+    agree (treat any non-SUCCESS as the result) before this sha counts as
+    usable.
+
+    FAILED outranks every other status sharing the worst severity tier
+    (canceled, unrecognized), and CANCELED outranks the unrecognized ones:
+    max() keeps the first item of the maximal key, so without these rules
+    a canceled or manual pipeline listed before a failed one would mask
+    the failure, and row order could flip consumers that treat canceled
+    and unrecognized statuses differently (e.g. the OMM member eject).
+    """
+    statuses = [
+        getattr(p, "status", None)
+        for p in pipelines
+        if getattr(p, "sha", None) == sha
+        and getattr(p, "status", None) != PipelineStatus.SKIPPED
+        and getattr(p, "source", None) != "push"
+    ]
+    if not statuses:
+        return None
+    if PipelineStatus.FAILED in statuses:
+        return PipelineStatus.FAILED
+    if PipelineStatus.CANCELED in statuses:
+        return PipelineStatus.CANCELED
+    return max(statuses, key=pipeline_status_severity)
 
 
 class GitLabApi:
@@ -196,7 +257,10 @@ class GitLabApi:
         self.gl.auth()
 
     def create_branch(self, new_branch: str, source_branch: str) -> None:
-        data = {"branch": new_branch, "ref": source_branch}
+        data = {
+            "branch": ensure_branch_prefix(new_branch),
+            "ref": source_branch,
+        }
         self.project.branches.create(data)
 
     def delete_branch(self, branch: str) -> None:
@@ -212,7 +276,7 @@ class GitLabApi:
         """
 
         self.project.commits.create({
-            "branch": branch_name,
+            "branch": ensure_branch_prefix(branch_name),
             "commit_message": commit_message,
             "actions": actions,
         })
@@ -221,7 +285,7 @@ class GitLabApi:
         self, branch_name: str, file_path: str, commit_message: str, content: str
     ) -> None:
         data = {
-            "branch": branch_name,
+            "branch": ensure_branch_prefix(branch_name),
             "commit_message": commit_message,
             "actions": [
                 {"action": "create", "file_path": file_path, "content": content}
@@ -233,7 +297,7 @@ class GitLabApi:
         self, branch_name: str, file_path: str, commit_message: str
     ) -> None:
         data = {
-            "branch": branch_name,
+            "branch": ensure_branch_prefix(branch_name),
             "commit_message": commit_message,
             "actions": [{"action": "delete", "file_path": file_path}],
         }
@@ -243,7 +307,7 @@ class GitLabApi:
         self, branch_name: str, file_path: str, commit_message: str, content: str
     ) -> None:
         data = {
-            "branch": branch_name,
+            "branch": ensure_branch_prefix(branch_name),
             "commit_message": commit_message,
             "actions": [
                 {"action": "update", "file_path": file_path, "content": content}

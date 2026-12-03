@@ -585,6 +585,15 @@ class Settings(BaseSettings):
         description="Minimum log level to send events to Sentry",
     )
 
+    # Keycloak
+    keycloak_proxy_url: str | None = Field(
+        default=None,
+        description=(
+            "HTTP proxy URL used only for Keycloak (RH-SSO) requests, e.g. "
+            "http://squid.corp.redhat.com:3128. Unset connects directly."
+        ),
+    )
+
     # Cache Backend
     cache_backend: str = Field(
         default="redis",
