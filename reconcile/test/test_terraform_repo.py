@@ -262,7 +262,40 @@ def test_updating_repo_ref(
 
 
 @pytest.mark.parametrize(("dry_run", "write_state"), [(True, False), (False, True)])
-def test_automation_token_version_rotation(
+def test_automation_token_path_rotation(
+    existing_repo: TerraformRepoV1,
+    int_params: TerraformRepoIntegrationParams,
+    state_mock: MagicMock,
+    dry_run: bool,
+    write_state: bool,
+) -> None:
+    desired_repo = existing_repo.model_copy(deep=True)
+    desired_repo.account.automation_token.path = "aws-secrets/terraform/bar"
+
+    integration = TerraformRepoIntegration(params=int_params)
+    diff = integration.calculate_diff(
+        existing_state=[existing_repo],
+        desired_state=[desired_repo],
+        dry_run=dry_run,
+        state=state_mock,
+    )
+
+    assert diff == [desired_repo]
+    assert diff is not None
+    output = integration.print_output(diff, dry_run)
+    assert output.repos[0].aws_creds.path == "aws-secrets/terraform/bar"
+
+    if write_state:
+        state_mock.add.assert_called_once_with(
+            desired_repo.name, desired_repo.model_dump(by_alias=True), force=True
+        )
+    else:
+        state_mock.add.assert_not_called()
+    state_mock.rm.assert_not_called()
+
+
+@pytest.mark.parametrize(("dry_run", "write_state"), [(True, False), (False, True)])
+def test_automation_token_version_and_field_change(
     existing_repo: TerraformRepoV1,
     int_params: TerraformRepoIntegrationParams,
     state_mock: MagicMock,
@@ -271,6 +304,7 @@ def test_automation_token_version_rotation(
 ) -> None:
     desired_repo = existing_repo.model_copy(deep=True)
     desired_repo.account.automation_token.version = 2
+    desired_repo.account.automation_token.field = "new-field"
 
     integration = TerraformRepoIntegration(params=int_params)
     diff = integration.calculate_diff(
@@ -284,6 +318,7 @@ def test_automation_token_version_rotation(
     assert diff is not None
     output = integration.print_output(diff, dry_run)
     assert output.repos[0].aws_creds.version == 2
+    assert output.repos[0].aws_creds.field == "new-field"
 
     if write_state:
         state_mock.add.assert_called_once_with(
