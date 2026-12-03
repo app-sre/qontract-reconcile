@@ -614,11 +614,16 @@ def test_get_project_metadata_without_default_branch(
     gitlab_api: GitLabRepoApi,
     mock_gitlab_client: MagicMock,
 ) -> None:
-    """Test a project without a default branch raises."""
-    _project(mock_gitlab_client).default_branch = None
+    """Test a project without a default branch returns no branch."""
+    project = _project(mock_gitlab_client)
+    project.id = 42
+    project.path_with_namespace = "group/project"
+    project.default_branch = None
+    project.web_url = "https://gitlab.example.com/group/project"
 
-    with pytest.raises(ValueError, match="default branch"):
-        gitlab_api.get_project_metadata()
+    metadata = gitlab_api.get_project_metadata()
+
+    assert metadata.default_branch is None
 
 
 def test_get_repository_tree(

@@ -121,5 +121,8 @@ class RepoProjectMetadata(BaseModel, frozen=True):
     path_with_namespace: str = Field(
         ..., description="Project path including the namespace"
     )
-    default_branch: str = Field(..., description="Default branch name")
+    default_branch: str | None = Field(
+        ...,
+        description="Default branch name, or None for archived or empty projects",
+    )
     web_url: str = Field(..., description="Project web URL")

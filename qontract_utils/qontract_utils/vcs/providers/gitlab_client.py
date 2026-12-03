@@ -221,16 +221,14 @@ class GitLabRepoApi:
     def get_project_metadata(self) -> RepoProjectMetadata:
         """Return repository metadata needed to resolve OWNERS content.
 
-        Raises:
-            ValueError: if the project has no default branch (empty repository).
+        Archived and empty projects have no default branch. The GitLab API can
+        omit the attribute entirely instead of returning null, so use getattr
+        rather than attribute access.
         """
-        if not (default_branch := self._project.default_branch):
-            raise ValueError(f"Project {self.project_id} has no default branch")
-
         return RepoProjectMetadata(
             id=self._project.id,
             path_with_namespace=self._project.path_with_namespace,
-            default_branch=default_branch,
+            default_branch=getattr(self._project, "default_branch", None),
             web_url=self._project.web_url,
         )
 

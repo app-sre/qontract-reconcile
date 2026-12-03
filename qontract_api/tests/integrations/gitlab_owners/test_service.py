@@ -53,10 +53,14 @@ class FakeVcsClient:
         commit_times: dict[int, datetime | None] | None = None,
         changed_paths: dict[int, list[str]] | None = None,
         notes: dict[int, list[MergeRequestNote]] | None = None,
+        default_branch: str | None = "main",
+        commit_sha: str | None = "abc123",
     ) -> None:
         self.owners = (
             {".": RepoOwners(approvers=["alice"])} if owners is None else owners
         )
+        self.default_branch = default_branch
+        self.commit_sha = commit_sha
         self.merge_requests = merge_requests or []
         self.commit_times = commit_times or {
             mr.iid: TOP_COMMIT for mr in self.merge_requests
@@ -77,12 +81,14 @@ class FakeVcsClient:
         return RepoProjectMetadata(
             id=1,
             path_with_namespace="group/project",
-            default_branch="main",
+            default_branch=self.default_branch,
             web_url="https://gitlab.example.com/group/project",
         )
 
-    def get_ref_commit_sha(self, ref: str) -> str:  # ruff: ignore[unused-method-argument]
-        return "abc123"
+    def get_ref_commit_sha(self, ref: str) -> str:
+        if self.commit_sha is None:
+            raise ValueError(f"Ref {ref} has no commits")
+        return self.commit_sha
 
     def get_owners_map(self, ref: str) -> RepoOwnersMap:  # ruff: ignore[unused-method-argument]
         return RepoOwnersMap(owners=self.owners)
@@ -469,3 +475,35 @@ def test_repo_error_is_isolated() -> None:
     assert len(result.errors) == 1
     assert "boom" in result.errors[0]
     assert isinstance(result.actions[0], GitlabOwnersActionAddLabel)
+
+
+def test_repository_without_default_branch_is_skipped() -> None:
+    """Archived and empty repositories are skipped without failing the task."""
+    client = FakeVcsClient(
+        merge_requests=[_mr()],
+        default_branch=None,
+    )
+
+    result = _service(client).reconcile([_instance()], dry_run=False)
+
+    assert result.status == TaskStatus.SUCCESS
+    assert result.actions == []
+    assert result.applied_count == 0
+    assert result.errors == []
+    assert client.mutations == []
+
+
+def test_repository_without_commits_is_skipped() -> None:
+    """An initialized repository with no commits is skipped without failing."""
+    client = FakeVcsClient(
+        merge_requests=[_mr()],
+        commit_sha=None,
+    )
+
+    result = _service(client).reconcile([_instance()], dry_run=False)
+
+    assert result.status == TaskStatus.SUCCESS
+    assert result.actions == []
+    assert result.applied_count == 0
+    assert result.errors == []
+    assert client.mutations == []
