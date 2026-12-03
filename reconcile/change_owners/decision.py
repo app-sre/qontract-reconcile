@@ -88,7 +88,7 @@ class ChangeDecision:
 
     def __post_init__(self) -> None:
         self.approve: dict[str, bool] = defaultdict(bool)
-        self.approved_by_context: dict[str, str] = {}
+        self.approved_by_context: dict[str, set[str]] = defaultdict(set)
         self.hold: dict[str, bool] = defaultdict(bool)
         self.context_auto_approval: dict[str, bool] = defaultdict(bool)
 
@@ -96,7 +96,7 @@ class ChangeDecision:
         self, ctx: ChangeTypeContext, decision: Decision
     ) -> ChangeDecision:
         if decision.command == DecisionCommand.APPROVED:
-            self.approved_by_context[ctx.context] = decision.approver_name
+            self.approved_by_context[ctx.context].add(decision.approver_name)
         elif decision.command == DecisionCommand.CANCEL_APPROVED:
             self.approved_by_context.pop(ctx.context, None)
         return self.apply_context_decision(ctx.context, decision.command)
@@ -136,7 +136,11 @@ class ChangeDecision:
 
     @property
     def approval_usernames(self) -> set[str]:
-        usernames = set(self.approved_by_context.values())
+        usernames = {
+            username
+            for approvers in self.approved_by_context.values()
+            for username in approvers
+        }
         if self.approve.get("fragments"):
             for fragment in self.fragment_decisions:
                 usernames.update(fragment.approval_usernames)
