@@ -17,7 +17,7 @@ from reconcile.change_owners.change_types import (
     ChangeTypeContext,
     DiffCoverage,
 )
-from reconcile.change_owners.decision import ChangeDecision, DecisionCommand
+from reconcile.change_owners.decision import ChangeDecision, Decision, DecisionCommand
 from reconcile.test.change_owners.fixtures import (
     build_bundle_datafile_change,
     change_type_to_processor,
@@ -281,6 +281,58 @@ def _change_decision(
         else []
     )
     return _decision_with_coverage(mocker, coverage)
+
+
+@pytest.mark.parametrize("admitted", [True, False])
+def test_coverage_report_separates_pending_and_approved_changes(
+    mocker: MockerFixture, admitted: bool
+) -> None:
+    change = build_bundle_datafile_change(
+        path="/test/report.yml",
+        schema="/myschema.yml",
+        old_content={"pending_field": 0, "approved_field": 0, "held_field": 0},
+        new_content={"pending_field": 1, "approved_field": 1, "held_field": 1},
+    )
+    assert change is not None
+    context = _context(mocker, name="test role", approvers=["alice"])
+    decisions = {
+        coverage.diff.path_str(): ChangeDecision(
+            file=change.fileref,
+            diff=coverage.diff,
+            coverage=[context],
+        )
+        for coverage in change.diff_coverage
+    }
+    approval = Decision(approver_name="alice", command=DecisionCommand.APPROVED)
+    decisions["approved_field"].apply_decision(context, approval)
+    decisions["held_field"].apply_decision(context, approval)
+    decisions["held_field"].apply_context_decision(
+        context.context, DecisionCommand.HOLD
+    )
+
+    report = change_owners.build_coverage_report(
+        self_serviceable=True,
+        self_service_portion_approved=False,
+        change_decisions=list(decisions.values()),
+        change_admitted=admitted,
+        authoritative=True,
+        self_service_approved=False,
+    )
+    pending, _, approved = report.partition("## Approved changes\n")
+    assert "## Pending changes" in pending
+    assert "pending_field" in pending
+    assert "held_field" in pending
+    if admitted:
+        assert "approved_field" not in pending
+        assert "| hold " in pending
+        assert "approved_field" in approved
+        assert "approved by `alice`" in approved
+        assert "pending_field" not in approved
+        assert "held_field" not in approved
+    else:
+        assert "approved_field" in pending
+        assert "| restricted " in pending
+        assert not approved
 
 
 def test_self_service_portion_approved_no_covered_changes(

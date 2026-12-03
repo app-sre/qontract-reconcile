@@ -265,8 +265,9 @@ def build_coverage_report(
     authoritative: bool,
     self_service_approved: bool,
 ) -> str:
-    """Render the review status and change coverage table as Markdown."""
-    results = []
+    """Render the review status and change coverage tables as Markdown."""
+    pending_changes: list[dict[str, str]] = []
+    approved_changes: list[dict[str, str]] = []
     approver_reachability = set()
     for d in change_decisions:
         approvers = [_format_change_responsible(cr) for cr in d.change_responsibles]
@@ -282,9 +283,11 @@ def build_coverage_report(
             approvers = ["[- not self-serviceable -]"]
         item = {
             "file": d.file.path,
-            "schema": d.file.schema,
-            "change": d.diff.path,
+            "change": d.diff.path_str(),
+            "status": "pending",
+            "approvers": "".join(approvers),
         }
+        rows = pending_changes
         if not change_admitted:
             item["status"] = "restricted"
         elif d.is_held():
@@ -298,12 +301,8 @@ def build_coverage_report(
                 if approvers_who_approved
                 else "approved"
             )
-        item["approvers"] = "".join(approvers)
-        results.append(item)
-
-    coverage_report = format_table(
-        results, ["file", "change", "status", "approvers"], table_format="github"
-    )
+            rows = approved_changes
+        rows.append(item)
 
     # Build user-friendly status message
     supported_commands = [d.value for d in DecisionCommand]
@@ -317,12 +316,19 @@ def build_coverage_report(
         self_service_approved=self_service_approved,
     )
 
-    return f"""{CHANGE_COVERAGE_REPORT_HEADER}
-
-{status_message}
-
-## 📋 Change Summary
-{coverage_report}"""
+    sections = [CHANGE_COVERAGE_REPORT_HEADER, status_message.strip()]
+    for heading, changes in (
+        ("Pending changes", pending_changes),
+        ("Approved changes", approved_changes),
+    ):
+        if changes:
+            table = format_table(
+                changes,
+                ["file", "change", "status", "approvers"],
+                table_format="github",
+            )
+            sections.append(f"## {heading}\n\n{table}")
+    return "\n\n".join(sections)
 
 
 def write_coverage_report_to_stdout(change_decisions: list[ChangeDecision]) -> None:
