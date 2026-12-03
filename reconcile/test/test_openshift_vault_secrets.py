@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING, Any
@@ -352,26 +352,32 @@ def test_secret_in_use_gate_reuses_bounded_namespace_snapshot(
     assert "Pod/second-consumer" in caplog.text
 
 
-def test_secret_in_use_gate_single_flights_concurrent_snapshot_builds() -> None:
+def test_secret_in_use_gate_single_flights_concurrent_snapshot_builds(
+    mocker: MockerFixture,
+) -> None:
     inventory_started = Event()
     release_inventory = Event()
-    second_worker_started = Event()
+    second_worker_waiting = Event()
     oc = MagicMock()
+
+    class SignalingFuture(Future[Any]):
+        def result(self, timeout: float | None = None) -> Any:
+            second_worker_waiting.set()
+            return super().result(timeout=timeout)
 
     def get_pods_bounded(**_kwargs: Any) -> BoundedResourceItems:
         inventory_started.set()
-        assert release_inventory.wait(timeout=5)
+        assert release_inventory.wait(timeout=10)
         return BoundedResourceItems(
             items=[_pod("consumer", SECRET_NAME)],
             truncated=False,
         )
 
     oc.get_pods_bounded.side_effect = get_pods_bounded
+    mocker.patch.object(sut, "Future", SignalingFuture)
     gate = sut.SecretInUseDeletionGate()
 
-    def check_reference(started: Event | None = None) -> None:
-        if started is not None:
-            started.set()
+    def check_reference() -> None:
         gate.check_before_delete(
             oc=oc,
             cluster="cluster",
@@ -383,9 +389,11 @@ def test_secret_in_use_gate_single_flights_concurrent_snapshot_builds() -> None:
     with ThreadPoolExecutor(max_workers=2) as executor:
         first = executor.submit(check_reference)
         assert inventory_started.wait(timeout=5)
-        second = executor.submit(check_reference, second_worker_started)
-        assert second_worker_started.wait(timeout=5)
-        release_inventory.set()
+        second = executor.submit(check_reference)
+        try:
+            assert second_worker_waiting.wait(timeout=5)
+        finally:
+            release_inventory.set()
         first.result(timeout=5)
         second.result(timeout=5)
 
