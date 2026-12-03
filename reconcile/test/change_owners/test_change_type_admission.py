@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, cast
 
 import pytest
 
+from reconcile.change_owners import change_owners
 from reconcile.change_owners.approver import Approver
 from reconcile.change_owners.bundle import BundleFileType, FileRef
 from reconcile.change_owners.change_owners import (
@@ -17,10 +19,14 @@ from reconcile.change_owners.change_types import (
 )
 from reconcile.change_owners.decision import ChangeDecision, DecisionCommand
 from reconcile.test.change_owners.fixtures import (
+    build_bundle_datafile_change,
     change_type_to_processor,
 )
+from reconcile.utils.mr.labels import RESTRICTED
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from pytest_mock import MockerFixture
 
     from reconcile.change_owners.changes import BundleFileChange
@@ -151,6 +157,79 @@ def test_assert_restrictive_ok_to_test(
     assert (
         is_change_admitted(restrictive_change, "baz", ok_to_test_approver) == expected
     )
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("admitted", [True, False])
+@pytest.mark.parametrize("report_writable", [True, False])
+def test_run_preserves_admission_when_writing_report(
+    mocker: MockerFixture,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    restrictive_type: ChangeTypeV1,
+    dry_run: bool,
+    admitted: bool,
+    report_writable: bool,
+) -> None:
+    change = build_bundle_datafile_change(
+        path="/somepath.yml",
+        schema="/myschema.yml",
+        old_content={"foo": "bar"},
+        new_content={"foo": "baz"},
+    )
+    assert change is not None
+    change.diff_coverage[0].coverage.append(
+        ChangeTypeContext(
+            change_type_processor=change_type_to_processor(restrictive_type),
+            context="restricted",
+            origin=restrictive_type.name,
+            context_file=change.fileref,
+            approvers=[Approver(org_username="foo")],
+        )
+    )
+
+    mocker.patch.object(change_owners, "gql")
+    mocker.patch.object(change_owners, "fetch_change_type_processors", return_value=[])
+    mocker.patch.object(change_owners, "validate_self_service_roles")
+    mocker.patch.object(change_owners, "fetch_bundle_changes", return_value=[change])
+    mocker.patch.object(change_owners, "cover_changes")
+    gl = mocker.patch.object(
+        change_owners, "init_gitlab"
+    ).return_value.__enter__.return_value
+    merge_request = gl.get_merge_request.return_value
+    merge_request.labels = []
+    gl.get_app_sre_group_users.return_value = []
+    gl.get_merge_request_comments.return_value = []
+    gl.get_merge_request_author_username.return_value = "foo" if admitted else "baz"
+    gl.user.username = "bot"
+
+    report_file = (tmp_path if report_writable else tmp_path / "missing") / "report.md"
+    expected_exit = (
+        nullcontext()
+        if admitted and report_writable
+        else pytest.raises(SystemExit, match="^1$")
+    )
+    with expected_exit:
+        change_owners.run(
+            dry_run=dry_run,
+            gitlab_project_id="1",
+            gitlab_merge_request_id=2,
+            comparison_sha="comparison",
+            change_type_processing_mode=change_owners.CHANGE_TYPE_PROCESSING_MODE_AUTHORITATIVE,
+            mr_management_enabled=True,
+            mr_report_file=str(report_file),
+        )
+
+    gl.set_labels_on_merge_request.assert_called_once()
+    _, labels = gl.set_labels_on_merge_request.call_args.args
+    assert (RESTRICTED in labels) is not admitted
+    gl.upsert_merge_request_comment.assert_not_called()
+    assert report_file.exists() is report_writable
+    if report_writable:
+        report = report_file.read_text(encoding="utf-8")
+        assert ("Approval Required" in report) is not admitted
+    assert ("Could not write coverage report" in caplog.text) is not report_writable
+    assert ("Change not admitted" in caplog.text) is not admitted
 
 
 #

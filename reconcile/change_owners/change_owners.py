@@ -68,10 +68,6 @@ QONTRACT_INTEGRATION_VERSION = make_semver(0, 1, 0)
 CHANGE_COVERAGE_REPORT_HEADER = "Change coverage report"
 
 
-class NotAdmittedError(Exception):
-    pass
-
-
 def cover_changes(
     changes: list[BundleFileChange],
     change_type_processors: list[ChangeTypeProcessor],
@@ -596,6 +592,7 @@ def run(
 
     # an error while trying to cover changes will not fail the integration
     # and the PR check - self service merges will not be available though
+    report = None
     try:
         #
         #   C H A N G E   C O V E R A G E
@@ -679,8 +676,6 @@ def run(
                     gl.upsert_merge_request_comment(
                         merge_request, CHANGE_COVERAGE_REPORT_HEADER, report
                     )
-                else:
-                    Path(mr_report_file).write_text(report, encoding="utf-8")
             write_coverage_report_to_stdout(change_decisions)
 
             #
@@ -748,13 +743,25 @@ def run(
                 ):
                     gl.remove_label(merge_request, show_in_review_queue_label)
 
-            if not change_admitted:
-                raise NotAdmittedError("Change not admitted")
-
-    except NotAdmittedError as e:
-        # This is not an error, but we want to fail the integration, since the
-        # MR author is not allowed to do this change
-        logging.error(e)
-        sys.exit(1)
     except BaseException:
         logging.error(traceback.format_exc())
+        return
+
+    exit_code = 0
+    if not change_admitted:
+        logging.error("Change not admitted")
+        exit_code = 1
+
+    # Admission labels are already set. A requested report must be written
+    # successfully for the check to pass.
+    if mr_report_file is not None and report is not None:
+        try:
+            Path(mr_report_file).write_text(report, encoding="utf-8")
+        except OSError as e:
+            logging.error(
+                "Could not write coverage report to %s: %s", mr_report_file, e
+            )
+            exit_code = 1
+
+    if exit_code:
+        sys.exit(exit_code)
