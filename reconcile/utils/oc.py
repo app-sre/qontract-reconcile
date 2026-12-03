@@ -278,6 +278,14 @@ class OCCliApiResource:
         return self.api_version
 
 
+@dataclass(frozen=True)
+class BoundedResourceItems:
+    """A server-limited resource-list page and whether more items exist."""
+
+    items: list[dict[str, Any]]
+    truncated: bool
+
+
 class OCCli:
     def __init__(
         self,
@@ -478,6 +486,76 @@ class OCCli:
                 kind=kind,
             ).observe(duration)
 
+    def get_pods_bounded(
+        self,
+        *,
+        namespace: str,
+        limit: int,
+    ) -> BoundedResourceItems:
+        """Fetch at most ``limit`` Pods using a server-side list limit.
+
+        The extra item requested makes truncation observable without fetching a
+        complete namespace inventory. This narrow API intentionally avoids
+        changing the long-standing ``get_items`` contract for other consumers.
+        """
+        if limit < 1:
+            raise ValueError("limit must be positive")
+
+        start_time = time.monotonic()
+        try:
+            path = (
+                f"/api/v1/namespaces/{quote(namespace, safe='')}/pods?limit={limit + 1}"
+            )
+            response = self._run_json_once(
+                [f"--request-timeout={REQUEST_TIMEOUT}s", "get", "--raw", path],
+                process_timeout=BOUNDED_LIST_PROCESS_TIMEOUT,
+            )
+            raw_items = response.get("items")
+            if not isinstance(raw_items, list):
+                raise TypeError("Expecting items list")
+            metadata = response.get("metadata")
+            has_continue_token = isinstance(metadata, dict) and bool(
+                metadata.get("continue")
+            )
+            return BoundedResourceItems(
+                items=raw_items[:limit],
+                truncated=has_continue_token or len(raw_items) > limit,
+            )
+        finally:
+            duration = time.monotonic() - start_time
+            oc_get_items_duration.labels(
+                integration=RunningState().integration,
+                cluster=self.cluster_name,
+                kind="Pod",
+            ).observe(duration)
+
+    def _run_json_once(
+        self,
+        cmd: list[str],
+        *,
+        process_timeout: int,
+    ) -> dict[str, Any]:
+        """Run one bounded JSON request without the generic retry policy."""
+        oc_run_execution_counter.labels(integration=RunningState().integration).inc()
+        try:
+            result = subprocess.run(
+                self.oc_base_cmd + cmd,
+                capture_output=True,
+                check=False,
+                timeout=process_timeout,
+            )
+        except subprocess.TimeoutExpired:
+            raise TimeoutError("bounded oc request timed out") from None
+
+        if result.returncode != 0:
+            raise StatusCodeError("bounded oc request failed")
+        if not result.stdout:
+            raise NoOutputError("bounded oc request returned no output")
+        try:
+            return json.loads(result.stdout.decode("utf-8"))
+        except UnicodeDecodeError, ValueError:
+            raise JSONParsingError("bounded oc response is not valid JSON") from None
+
     def get(
         self,
         namespace: str | None,
@@ -580,41 +658,18 @@ class OCCli:
 
     @OCDecorators.process_reconcile_time
     def delete(
-        self,
-        namespace: str,
-        kind: str,
-        name: str,
-        cascade: bool = True,
-        uid_precondition: str | None = None,
+        self, namespace: str, kind: str, name: str, cascade: bool = True
     ) -> OCProcessReconcileTimeDecoratorMsg:
-        if uid_precondition is not None:
-            if kind != "Secret":
-                raise ValueError("UID-preconditioned deletion only supports Secret")
-            resource_path = (
-                f"/api/v1/namespaces/{quote(namespace, safe='')}/"
-                f"secrets/{quote(name, safe='')}"
-            )
-            delete_options = {
-                "apiVersion": "v1",
-                "kind": "DeleteOptions",
-                "preconditions": {"uid": uid_precondition},
-                "propagationPolicy": "Background" if cascade else "Orphan",
-            }
-            self._run(
-                ["delete", "--raw", resource_path, "-f", "-"],
-                stdin=json_dumps(delete_options),
-            )
-        else:
-            cmd = [
-                "delete",
-                "-n",
-                namespace,
-                kind,
-                name,
-            ]
-            if not cascade:
-                cmd.append("--cascade=orphan")
-            self._run(cmd)
+        cmd = [
+            "delete",
+            "-n",
+            namespace,
+            kind,
+            name,
+        ]
+        if not cascade:
+            cmd.append("--cascade=orphan")
+        self._run(cmd)
         resource = OR({"kind": kind, "metadata": {"name": name}}, "", "")
         return self._msg_to_process_reconcile_time(namespace, resource)
 
@@ -1314,6 +1369,7 @@ class OCCli:
 
 
 REQUEST_TIMEOUT = 60
+BOUNDED_LIST_PROCESS_TIMEOUT = REQUEST_TIMEOUT + 5
 
 
 class OCNative(OCCli):
@@ -1456,6 +1512,48 @@ class OCNative(OCCli):
                 integration=RunningState().integration,
                 cluster=self.cluster_name,
                 kind=kind,
+            ).observe(duration)
+
+    @retry(max_attempts=5, exceptions=(ServerTimeoutError))
+    def get_pods_bounded(
+        self,
+        *,
+        namespace: str,
+        limit: int,
+    ) -> BoundedResourceItems:
+        """Fetch one server-limited Pod page without materializing all Pods."""
+        if limit < 1:
+            raise ValueError("limit must be positive")
+
+        start_time = time.monotonic()
+        try:
+            resource = self.get_api_resource("Pod")
+            obj_client = self._get_obj_client(
+                group_version=resource.group_version,
+                kind=resource.kind,
+            )
+            response = obj_client.get(
+                namespace=namespace,
+                limit=limit + 1,
+                _request_timeout=REQUEST_TIMEOUT,
+            ).to_dict()
+            raw_items = response.get("items")
+            if not isinstance(raw_items, list):
+                raise TypeError("Expecting items list")
+            metadata = response.get("metadata")
+            has_continue_token = isinstance(metadata, dict) and bool(
+                metadata.get("continue")
+            )
+            return BoundedResourceItems(
+                items=raw_items[:limit],
+                truncated=has_continue_token or len(raw_items) > limit,
+            )
+        finally:
+            duration = time.monotonic() - start_time
+            oc_get_items_duration.labels(
+                integration=RunningState().integration,
+                cluster=self.cluster_name,
+                kind="Pod",
             ).observe(duration)
 
     @retry(max_attempts=5, exceptions=(ServerTimeoutError, ForbiddenError))

@@ -298,29 +298,6 @@ def test_openshift_resource_kind_no_group() -> None:
 #
 
 
-def test_resource_inventory_status_error_does_not_block_mutations() -> None:
-    ri = ResourceInventory()
-
-    ri.register_error_for_status()
-
-    assert ri.has_error_registered()
-    assert not ri.has_error_registered(cluster="cluster")
-    assert not ri.has_deletion_blocking_error_registered()
-
-
-@pytest.mark.parametrize("cluster", [None, "cluster"])
-def test_resource_inventory_regular_error_blocks_mutations(
-    cluster: str | None,
-) -> None:
-    ri = ResourceInventory()
-
-    ri.register_error(cluster=cluster)
-
-    assert ri.has_error_registered()
-    assert ri.has_deletion_blocking_error_registered()
-    assert ri.has_error_registered(cluster="cluster") is (cluster == "cluster")
-
-
 def test_resource_inventory_add_desired() -> None:
     ri = ResourceInventory()
     ri.initialize_resource_type(

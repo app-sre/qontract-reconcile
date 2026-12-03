@@ -570,7 +570,6 @@ class ResourceInventory:
     def __init__(self) -> None:
         self._clusters: dict[str, dict[str, dict[str, dict[str, Any]]]] = {}
         self._error_registered = False
-        self._deletion_blocking_error_registered = False
         self._error_registered_clusters: dict[str, bool] = {}
         self._lock = Lock()
 
@@ -695,30 +694,14 @@ class ResourceInventory:
                     yield (cluster_name, namespace_name, resource_type, resource)
 
     def register_error(self, cluster: str | None = None) -> None:
-        """Register an error that suppresses later mutations.
-
-        This preserves the historical fail-closed behavior for errors that make
-        the remaining reconciliation plan unsafe to execute.
-        """
-        with self._lock:
-            self._error_registered = True
-            self._deletion_blocking_error_registered = True
-            if cluster is not None:
-                self._error_registered_clusters[cluster] = True
-
-    def register_error_for_status(self) -> None:
-        """Fail the integration without suppressing independently checked work."""
-        with self._lock:
-            self._error_registered = True
+        self._error_registered = True
+        if cluster is not None:
+            self._error_registered_clusters[cluster] = True
 
     def has_error_registered(self, cluster: str | None = None) -> bool:
         if cluster is not None:
             return self._error_registered_clusters.get(cluster, False)
         return self._error_registered
-
-    def has_deletion_blocking_error_registered(self) -> bool:
-        """Return whether an earlier error makes later deletion unsafe."""
-        return self._deletion_blocking_error_registered
 
 
 def build_secret(
