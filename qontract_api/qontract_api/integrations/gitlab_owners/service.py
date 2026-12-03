@@ -186,7 +186,21 @@ class GitlabOwnersService:
             ssl_verify=instance.ssl_verify,
         ) as client:
             metadata = client.get_project_metadata()
-            commit_sha = client.get_ref_commit_sha(metadata.default_branch)
+            if metadata.default_branch is None:
+                # Archived and empty repositories have no branch to evaluate.
+                logger.info(f"Skipping {repo.url}: no default branch")
+                return [], [], []
+
+            try:
+                commit_sha = client.get_ref_commit_sha(metadata.default_branch)
+            except ValueError:
+                # An initialized project can still have no commits. There is
+                # nothing to evaluate and no OWNERS data to resolve.
+                logger.info(
+                    f"Skipping {repo.url}: no commits on {metadata.default_branch}"
+                )
+                return [], [], []
+
             resolver = PathOwnersResolver(client.get_owners_map(commit_sha))
             username = client.current_username()
 

@@ -49,7 +49,8 @@ The server package in
 [gitlab_owners](../../qontract_api/qontract_api/integrations/gitlab_owners/)
 performs these steps:
 
-* Resolves the default branch and its current commit SHA.
+* Resolves the default branch and its current commit SHA. Repositories without
+  a default branch, such as archived or empty projects, are skipped.
 * Builds and caches the recursive OWNERS map keyed by that commit SHA.
 * Lists open merge requests, changed paths, commits, and notes.
 * Computes approval status and the report for each merge request.
@@ -133,6 +134,8 @@ edits merge request content.
 ### Managed Resources
 
 * Only open merge requests in repositories with `gitlabRepoOwners.enabled`.
+* Repositories without a default branch, including archived and empty
+  projects, are skipped without failing the task.
 * Only the `bot/approved` label and `[OWNERS]` comments created by the bot.
 
 ### Caching
