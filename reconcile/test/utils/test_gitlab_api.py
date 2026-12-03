@@ -8,7 +8,7 @@ from unittest.mock import Mock, create_autospec
 
 import pytest
 from gitlab.const import PipelineStatus
-from gitlab.exceptions import GitlabGetError
+from gitlab.exceptions import GitlabGetError, GitlabListError
 from gitlab.v4.objects import (
     CurrentUser,
     Group,
@@ -42,7 +42,13 @@ from gitlab.v4.objects import (
 )
 from requests.exceptions import ConnectTimeout
 
-from reconcile.utils.gitlab_api import Assignment, Comment, GitLabApi, usable_sha_status
+from reconcile.utils.gitlab_api import (
+    Assignment,
+    Comment,
+    GitLabApi,
+    PermanentProjectHookLookupError,
+    usable_sha_status,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -96,6 +102,61 @@ def mocked_gitlab_api(
     """creates a gitlab api instance where the internal gitlab client
     is replaced with a mock"""
     return GitLabApi(instance, project_id=1)
+
+
+def test_get_project_hooks_fails_closed_when_project_lookup_is_degraded(
+    mocked_gitlab_api: GitLabApi,
+    mocked_gl: Mock,
+    patch_sleep: None,
+) -> None:
+    mocked_gl.projects.get.reset_mock()
+    mocked_gl.projects.get.side_effect = GitlabGetError(
+        "too many requests", response_code=429
+    )
+
+    with pytest.raises(GitlabGetError, match="too many requests"):
+        mocked_gitlab_api.get_project_hooks("http://some-url/group/project")
+    assert mocked_gl.projects.get.call_count == 3
+
+
+@pytest.mark.parametrize("response_code", [403, 404])
+def test_get_project_hooks_does_not_retry_permanent_lookup_errors(
+    response_code: int,
+    mocked_gitlab_api: GitLabApi,
+    mocked_gl: Mock,
+    patch_sleep: None,
+) -> None:
+    mocked_gl.projects.get.reset_mock()
+    mocked_gl.projects.get.side_effect = GitlabGetError(
+        "project unavailable", response_code=response_code
+    )
+
+    with pytest.raises(PermanentProjectHookLookupError) as exc_info:
+        mocked_gitlab_api.get_project_hooks("http://some-url/group/project")
+
+    assert exc_info.value.response_code == response_code
+    mocked_gl.projects.get.assert_called_once()
+
+
+@pytest.mark.parametrize("response_code", [403, 404])
+def test_get_project_hooks_does_not_retry_permanent_list_errors(
+    response_code: int,
+    mocked_gitlab_api: GitLabApi,
+    mocked_gl: Mock,
+    patch_sleep: None,
+) -> None:
+    mocked_gl.projects.get.reset_mock()
+    hooks_list = mocked_gl.projects.get.return_value.hooks.list
+    hooks_list.side_effect = GitlabListError(
+        "hooks unavailable", response_code=response_code
+    )
+
+    with pytest.raises(PermanentProjectHookLookupError) as exc_info:
+        mocked_gitlab_api.get_project_hooks("http://some-url/group/project")
+
+    assert exc_info.value.response_code == response_code
+    mocked_gl.projects.get.assert_called_once()
+    hooks_list.assert_called_once()
 
 
 def test_gitlab_api_init(

@@ -22,6 +22,8 @@ from gitlab import (
     Gitlab,
     GitlabCreateError,
     GitlabGetError,
+    GitlabListError,
+    GitlabOperationError,
 )
 from gitlab.const import (
     DEVELOPER_ACCESS,
@@ -83,6 +85,10 @@ def ensure_branch_prefix(branch_name: str) -> str:
     if branch_name.startswith(BRANCH_NAME_PREFIX):
         return branch_name
     return f"{BRANCH_NAME_PREFIX}{branch_name}"
+
+
+class PermanentProjectHookLookupError(GitlabOperationError):
+    """A project hook lookup that cannot be fixed by retrying."""
 
 
 class MRState:
@@ -682,12 +688,22 @@ class GitLabApi:
             return None
         return user[0]
 
-    @retry()
+    @retry(no_retry_exceptions=(PermanentProjectHookLookupError,))
     def get_project_hooks(self, repo_url: str) -> list[ProjectHook]:
-        p = self.get_project(repo_url)
-        if p is None:
-            return []
-        return p.hooks.list(per_page=100, get_all=True)
+        repo = repo_url.removeprefix(self.server).strip("/")
+        # A failed project lookup must not look like an empty hook list: callers
+        # would create every desired hook again during a GitLab API outage.
+        try:
+            p = self.gl.projects.get(repo)
+            return p.hooks.list(per_page=100, get_all=True)
+        except (GitlabGetError, GitlabListError) as e:
+            if e.response_code not in {403, 404}:
+                raise
+            raise PermanentProjectHookLookupError(
+                e.error_message,
+                response_code=e.response_code,
+                response_body=e.response_body,
+            ) from e
 
     def create_project_hook(self, repo_url: str, data: Mapping) -> None:
         p = self.get_project(repo_url)
