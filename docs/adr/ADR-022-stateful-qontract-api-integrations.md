@@ -25,6 +25,7 @@ Reviewers proposed moving durable state to qontract-api with a **generic** patte
 - **Reconcile sharding:** Multiple reconcile `-api` deployments may run in parallel (app-interface `sharding`). App-interface shard keys only split desired-state fetching across reconcile jobs; they do not by themselves pick global vs partitioned StateStore layout — the integration doc does. StateStore behavior is chosen per integration (below).
     - **Global state (default for flat managed sets):** One StateRef is owned by exactly one reconcile task, and that task must receive the complete desired set for that state (if app-interface sharding splits desired state across tasks, use **partitioned state** instead). One S3 object holds the full managed set; under the per-StateRef lock the owner loads, reconciles, reduces **applied actions**, and saves — concurrent POSTs serialize, not multiple tasks posting partial sets.
     - **Partitioned state (when the integration doc selects it):** Registration includes a partition field name (`shard_by` in `state_ref`; client does not send partition values). qontract-api derives values from desired state, resolves one StateRef and S3 key per value, and locks per ref. Use a stable field in the payload (not static reconcile shard id). Reject or fan out mixed partition values in one request (e.g. ldap-groups may partition by group id prefix or `namespace/name`-style keys when the integration doc enables partitioned mode).
+- **Partition lifecycle (partitioned mode):** Desired state in a POST is authoritative for that StateRef: entities omitted from the payload are removed from that partition's persisted state. **Stopping POSTs for a partition does not retire it** — silence does not infer that the partition or its reconcile deployment is gone. Retiring a partition requires an integration-defined path: typically **reconcile-to-empty** for that partition value (drain in-flight tasks, run the normal apply path with an empty desired set, then drop persisted state and registry), and/or the client compares the desired partition set to a **read-only partition inventory** from the server (with a generation or `If-Match`-style fence so stale retire requests are rejected). App-interface shard removal alone does not reconcile partition state to empty. HTTP APIs, cadence, tombstones, and cutover from a legacy single object belong in the **integration migration doc**, not this ADR checklist. **ldap-groups v1** stays **global** (one StateRef, full managed set) until an integration doc opts into partitioned layout.
 
 ## Decision
 
@@ -41,7 +42,9 @@ Adopt a **server-owned integration state** model for qontract-api integrations t
 
 **Registration:** Each state is registered by `(integration, state_name)` with schema/type, reducer, backend, persistence key template, lock TTL/lease policy, optional partition fields, and permitted reconcile endpoints.
 
-**Ownership:** The reconcile `-api` client owns desired state and sends only `state_ref` plus payload; qontract-api owns the registered definition, persisted state, backend credentials, lock, reducer, and load/save. Endpoints reject unregistered or cross-integration `state_ref` values. **Endpoint binding:** registration lookup before enqueue is the source of truth for which `state_ref` values each reconcile HTTP endpoint accepts; OPA authorizes integration access (ADR-021) but does not replace registration binding.
+**Router resolution:** On each reconcile POST, the router looks up that registration from `state_ref` (integration + state name, and partition field names only — not partition values). **State settings** (or equivalent registry) returns the backend, persistence key template, reducer binding, lock TTL, and permitted partition fields. The router derives the concrete StateRef from registration plus desired-state payload, returns **4xx** when the ref is unknown or not bound to this HTTP endpoint, then authorizes and enqueues a task. OPA (ADR-021) authorizes integration access; it does not substitute for registration binding.
+
+**Ownership:** The reconcile `-api` client owns desired state and sends only `state_ref` plus payload; qontract-api owns the registered definition, persisted state, backend credentials, lock, reducer, and load/save.
 
 ### End-to-end reconcile flow
 
@@ -85,7 +88,7 @@ sequenceDiagram
 **Boundaries** (read against the sequence):
 
 - **Client:** `state_ref`, desired state, and `dry_run` only; not backend credentials or server-resolved persistence keys.
-- **qontract-api (router):** resolves the registered state definition from `state_ref` and payload, rejects `state_ref` not registered for this integration, authorizes (OPA when enabled), resolves credentials, enqueues a task with a concrete StateRef.
+- **qontract-api (router):** **Router resolution** above (sequence: authorize → State settings → derive StateRef → enqueue); does not take the per-StateRef write lock.
 - **Worker (apply):** per-StateRef **write** lock spans load → reconcile → reduce → save.
 - **Worker (dry-run):** load persisted state without the write lock; read-only reconcile; no save. Snapshot may lag an in-flight apply; dry-run does not take the writer slot.
 
@@ -153,8 +156,11 @@ qontract-api owns integration state: StateRef registration, StateStore load/save
 ### Negative
 
 - **More platform to run:** StateStore, locks, and registration are owned and operated like other qontract-api infrastructure.
+  - **Mitigation:** Operate StateStore and locks like other qontract-api infra; alert on lock lease duration and wait time.
 - **Per-integration design:** Each integration documents its state shape, reducer, and which operations need two-phase updates.
+  - **Mitigation:** Integration doc defines state schema, reducer, two-phase rules, and cutover/rollback (checklist items).
 - **Concurrency limits:** Heavy load on one StateRef can queue Celery workers behind the per-StateRef lock.
+  - **Mitigation:** Per-StateRef lock serializes apply writers; use **partitioned state** when app-interface sharding splits desired sets across tasks; monitor Celery queue depth for hot StateRefs.
 
 ## Implementation Guidelines
 
@@ -167,6 +173,23 @@ qontract-api owns integration state: StateRef registration, StateStore load/save
 
 - Ephemeral, reconstructible state with no durable persistence requirement.
 - Typical CRUD integrations where desired state is complete each run (list APIs).
+
+### Reducer example (managed-key set)
+
+Persisted state is a set of managed keys (often stored sorted for stable diffs). **Applied actions** are successful **create** and **delete** outcomes from the L3 reconcile pass when `dry_run` is false. The reducer is pure over loaded state and those actions (no external I/O):
+
+```python
+def reduce_managed_keys(old: set[str], applied: list[AppliedAction]) -> set[str]:
+    keys = set(old)
+    for action in applied:
+        if action.kind == "create":
+            keys.add(action.key)
+        elif action.kind == "delete":
+            keys.discard(action.key)
+    return keys
+```
+
+Other integrations use different state shapes; Decision item 5 and the integration doc define the reducer for each registration.
 
 ### Checklist
 
