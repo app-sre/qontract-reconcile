@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from typing import TYPE_CHECKING, cast
 
 import pytest
+from gitlab.exceptions import GitlabUpdateError
 
 from reconcile.change_owners import change_owners
 from reconcile.change_owners.approver import Approver
@@ -26,6 +27,7 @@ from reconcile.utils.mr.labels import RESTRICTED
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from unittest.mock import MagicMock
 
     from pytest_mock import MockerFixture
 
@@ -159,6 +161,23 @@ def test_assert_restrictive_ok_to_test(
     )
 
 
+@pytest.fixture
+def change_owners_gitlab(mocker: MockerFixture) -> MagicMock:
+    mocker.patch.object(change_owners, "gql")
+    mocker.patch.object(change_owners, "fetch_change_type_processors", return_value=[])
+    mocker.patch.object(change_owners, "validate_self_service_roles")
+    mocker.patch.object(change_owners, "cover_changes")
+    gl = mocker.patch.object(
+        change_owners, "init_gitlab"
+    ).return_value.__enter__.return_value
+    gl.get_merge_request.return_value.labels = []
+    gl.get_app_sre_group_users.return_value = []
+    gl.get_merge_request_comments.return_value = []
+    gl.get_merge_request_author_username.return_value = "foo"
+    gl.user.username = "bot"
+    return gl
+
+
 @pytest.mark.parametrize("dry_run", [True, False])
 @pytest.mark.parametrize("admitted", [True, False])
 @pytest.mark.parametrize("report_writable", [True, False])
@@ -166,6 +185,7 @@ def test_run_preserves_admission_when_writing_report(
     mocker: MockerFixture,
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
+    change_owners_gitlab: MagicMock,
     restrictive_type: ChangeTypeV1,
     dry_run: bool,
     admitted: bool,
@@ -188,20 +208,9 @@ def test_run_preserves_admission_when_writing_report(
         )
     )
 
-    mocker.patch.object(change_owners, "gql")
-    mocker.patch.object(change_owners, "fetch_change_type_processors", return_value=[])
-    mocker.patch.object(change_owners, "validate_self_service_roles")
     mocker.patch.object(change_owners, "fetch_bundle_changes", return_value=[change])
-    mocker.patch.object(change_owners, "cover_changes")
-    gl = mocker.patch.object(
-        change_owners, "init_gitlab"
-    ).return_value.__enter__.return_value
-    merge_request = gl.get_merge_request.return_value
-    merge_request.labels = []
-    gl.get_app_sre_group_users.return_value = []
-    gl.get_merge_request_comments.return_value = []
+    gl = change_owners_gitlab
     gl.get_merge_request_author_username.return_value = "foo" if admitted else "baz"
-    gl.user.username = "bot"
 
     report_file = (tmp_path if report_writable else tmp_path / "missing") / "report.md"
     expected_exit = (
@@ -230,6 +239,40 @@ def test_run_preserves_admission_when_writing_report(
         assert ("Approval Required" in report) is not admitted
     assert ("Could not write coverage report" in caplog.text) is not report_writable
     assert ("Change not admitted" in caplog.text) is not admitted
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("report_requested", [True, False])
+def test_run_label_update_failure(
+    mocker: MockerFixture,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    change_owners_gitlab: MagicMock,
+    dry_run: bool,
+    report_requested: bool,
+) -> None:
+    mocker.patch.object(change_owners, "fetch_bundle_changes", return_value=[])
+    change_owners_gitlab.set_labels_on_merge_request.side_effect = GitlabUpdateError(
+        "label update failed"
+    )
+    report_file = tmp_path / "report.md"
+    expected_exit = (
+        pytest.raises(SystemExit, match="^1$") if report_requested else nullcontext()
+    )
+    with expected_exit:
+        change_owners.run(
+            dry_run=dry_run,
+            gitlab_project_id="1",
+            gitlab_merge_request_id=2,
+            comparison_sha="comparison",
+            change_type_processing_mode=change_owners.CHANGE_TYPE_PROCESSING_MODE_AUTHORITATIVE,
+            mr_management_enabled=True,
+            mr_report_file=str(report_file) if report_requested else None,
+        )
+
+    change_owners_gitlab.set_labels_on_merge_request.assert_called_once()
+    assert "label update failed" in caplog.text
+    assert not report_file.exists()
 
 
 #

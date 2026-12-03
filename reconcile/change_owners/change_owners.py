@@ -596,8 +596,7 @@ def run(
         comparison_gql_api, file_diff_resolver
     )
 
-    # an error while trying to cover changes will not fail the integration
-    # and the PR check - self service merges will not be available though
+    # Coverage processing is best effort for callers that do not request a report file.
     report = None
     try:
         #
@@ -751,6 +750,8 @@ def run(
 
     except BaseException:
         logging.error(traceback.format_exc())
+        if mr_report_file is not None:
+            sys.exit(1)
         return
 
     exit_code = 0
