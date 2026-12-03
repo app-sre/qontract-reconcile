@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 if TYPE_CHECKING:
@@ -13,6 +13,7 @@ from qontract_api_client.schemas import (
     FileSyncDelete,
     FileSyncResponse,
     FileSyncStatus,
+    FileSyncUpdate,
     LdapUsersCheckResponse,
     LdapUserStatus,
 )
@@ -23,8 +24,10 @@ from reconcile.gql_definitions.common.users_with_paths import (
     AWSAccountV1,
     CredentialsRequestV1,
     GabiInstanceV1,
+    GabiInstanceV1_UserV1,
     ScheduleV1,
     SRECheckpointV1,
+    UsersWithPathsQueryData,
     UserV1,
 )
 from reconcile.gql_definitions.fragments.vault_secret import VaultSecret
@@ -35,6 +38,10 @@ from reconcile.ldap_users_api.integration import (
     transform_users_with_paths,
 )
 from reconcile.ldap_users_api.models import PathType
+from reconcile.ldap_users_api.mr_builder import (
+    build_batched_app_interface_file_operations,
+)
+from reconcile.typed_queries.users_with_paths import get_users_with_paths
 from reconcile.typed_queries.vcs import Vcs
 from reconcile.utils.mr.labels import SHOW_SELF_SERVICEABLE_IN_REVIEW_QUEUE
 
@@ -46,13 +53,23 @@ def test_transform_users_with_paths() -> None:
         org_username="testuser",
         requests=[CredentialsRequestV1(path="/path/to/request1.yml")],
         queries=[AppInterfaceSqlQueryV1(path="/path/to/query1.yml")],
-        gabi_instances=[GabiInstanceV1(path="/path/to/gabi1.yml")],
         aws_accounts=[AWSAccountV1(path="/path/to/aws1.yml")],
         schedules=[ScheduleV1(path="/path/to/schedule1.yml")],
         sre_checkpoints=[SRECheckpointV1(path="/path/to/checkpoint1.yml")],
     )
 
-    result = transform_users_with_paths([user])
+    result = transform_users_with_paths(
+        UsersWithPathsQueryData(
+            users=[user],
+            gabi_instances=[
+                GabiInstanceV1(
+                    path="/path/to/gabi1.yml",
+                    users=[GabiInstanceV1_UserV1(path=user.path)],
+                    signoffManagers=[],
+                ),
+            ],
+        )
+    )
 
     assert len(result) == 1
     user_paths = result[0]
@@ -87,13 +104,14 @@ def test_transform_users_with_paths_none_optionals() -> None:
         org_username="testuser",
         requests=None,
         queries=None,
-        gabi_instances=None,
         aws_accounts=None,
         schedules=None,
         sre_checkpoints=None,
     )
 
-    result = transform_users_with_paths([user])
+    result = transform_users_with_paths(
+        UsersWithPathsQueryData(users=[user], gabi_instances=None)
+    )
 
     assert len(result) == 1
     user_paths = result[0]
@@ -117,13 +135,12 @@ def test_transform_users_with_paths_multiple_items() -> None:
             AppInterfaceSqlQueryV1(path="/path/to/query1.yml"),
             AppInterfaceSqlQueryV1(path="/path/to/query2.yml"),
         ],
-        gabi_instances=None,
         aws_accounts=[AWSAccountV1(path="/path/to/aws1.yml")],
         schedules=None,
         sre_checkpoints=None,
     )
 
-    result = transform_users_with_paths([user])
+    result = transform_users_with_paths(_query_data(user))
 
     assert len(result) == 1
     user_paths = result[0]
@@ -138,6 +155,45 @@ def test_transform_users_with_paths_multiple_items() -> None:
     assert len(request_paths) == 2
     assert len(query_paths) == 2
     assert len(aws_paths) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("also_listed_as_user", [False, True])
+async def test_gabi_signoff_manager_is_cleaned_up_with_user(
+    also_listed_as_user: bool,
+) -> None:
+    user = _make_user("alice")
+    gabi_path = "/services/gabi/gabi-instances/example.yml"
+
+    def query(definition: str) -> dict[str, Any]:
+        assert "signoffManagers" in definition
+        return {
+            "users": [user.model_dump()],
+            "gabi_instances": [
+                {
+                    "path": gabi_path,
+                    "users": [{"path": user.path}] if also_listed_as_user else [],
+                    "signoffManagers": [{"path": user.path}],
+                }
+            ],
+        }
+
+    users = transform_users_with_paths(get_users_with_paths(query_func=query))
+    assert [path.path for path in users[0].modify_file_paths] == [f"data{gabi_path}"]
+
+    gabi_users = f"[{{$ref: {user.path}}}]" if also_listed_as_user else "[]"
+    get_file = AsyncMock(
+        return_value=f"users: {gabi_users}\nsignoffManagers:\n- $ref: {user.path}\n"
+    )
+    operations = await build_batched_app_interface_file_operations(
+        users=users, vcs_get_file=get_file, commit_message="offboard alice"
+    )
+    assert len(operations) == 2
+    assert isinstance(operations[0], FileSyncDelete)
+    assert operations[0].path == f"data{user.path}"
+    assert operations[1].path == f"data{gabi_path}"
+    assert isinstance(operations[1], FileSyncUpdate)
+    assert "signoffManagers: []" in operations[1].content
 
 
 # --- _find_vcs_secret ---
@@ -199,11 +255,14 @@ def _make_user(username: str) -> UserV1:
         org_username=username,
         requests=None,
         queries=None,
-        gabi_instances=None,
         aws_accounts=None,
         schedules=None,
         sre_checkpoints=None,
     )
+
+
+def _query_data(*users: UserV1) -> UsersWithPathsQueryData:
+    return UsersWithPathsQueryData(users=list(users), gabi_instances=[])
 
 
 def _ldap_settings() -> MagicMock:
@@ -279,7 +338,7 @@ async def test_async_run_safety_check_aborts_when_ldap_empty(
     integration: LdapUsersApiIntegration,
 ) -> None:
     """If LDAP returns no existing users, abort with RuntimeError."""
-    mock_users.return_value = [_make_user("alice"), _make_user("bob")]
+    mock_users.return_value = _query_data(_make_user("alice"), _make_user("bob"))
     mock_settings.return_value = _ldap_settings()
     mock_vcs.return_value = _vcs_instances()
     mock_ldap.return_value = _ldap_response({"alice": False, "bob": False})
@@ -305,7 +364,7 @@ async def test_async_run_no_users_to_delete(
     integration: LdapUsersApiIntegration,
 ) -> None:
     """If all users exist in LDAP, do nothing."""
-    mock_users.return_value = [_make_user("alice")]
+    mock_users.return_value = _query_data(_make_user("alice"))
     mock_settings.return_value = _ldap_settings()
     mock_vcs.return_value = _vcs_instances()
     mock_ldap.return_value = _ldap_response({"alice": True})
@@ -336,7 +395,7 @@ async def test_async_run_dry_run_does_not_call_file_sync(
     integration: LdapUsersApiIntegration,
 ) -> None:
     """In dry-run mode, file-sync endpoint is never called."""
-    mock_users.return_value = [_make_user("alice")]
+    mock_users.return_value = _query_data(_make_user("alice"))
     mock_settings.return_value = _ldap_settings()
     mock_vcs.return_value = _vcs_instances()
     mock_ldap.return_value = _ldap_response({"alice": False, "bob": True})
@@ -373,7 +432,7 @@ async def test_async_run_calls_file_sync_for_deleted_user(
     integration: LdapUsersApiIntegration,
 ) -> None:
     """Non-dry-run calls file-sync for users not in LDAP."""
-    mock_users.return_value = [_make_user("alice"), _make_user("bob")]
+    mock_users.return_value = _query_data(_make_user("alice"), _make_user("bob"))
     mock_settings.return_value = _ldap_settings()
     mock_vcs.return_value = _vcs_instances()
     mock_ldap.return_value = _ldap_response({"alice": False, "bob": True})
@@ -418,12 +477,12 @@ async def test_async_run_batches_multiple_users_into_single_mr(
     integration: LdapUsersApiIntegration,
 ) -> None:
     """Multiple deleted users produce a single batched app-interface MR, not one per user."""
-    mock_users.return_value = [
+    mock_users.return_value = _query_data(
         _make_user("alice"),
         _make_user("bob"),
         _make_user("carol"),
         _make_user("dave"),
-    ]
+    )
     mock_settings.return_value = _ldap_settings()
     mock_vcs.return_value = _vcs_instances()
     mock_ldap.return_value = _ldap_response({
@@ -486,7 +545,7 @@ async def test_async_run_auto_merge_enabled_below_threshold(
 ) -> None:
     """At or below the threshold, auto-merge follows the Unleash toggle and labels are unchanged."""
     integration = _make_integration(auto_merge_threshold=auto_merge_threshold)
-    mock_users.return_value = [_make_user("alice"), _make_user("existing")]
+    mock_users.return_value = _query_data(_make_user("alice"), _make_user("existing"))
     mock_settings.return_value = _ldap_settings()
     mock_vcs.return_value = _vcs_instances()
     mock_ldap.return_value = _ldap_response({"alice": False, "existing": True})
@@ -532,11 +591,11 @@ async def test_async_run_auto_merge_suppressed_above_threshold(
     added to both the app-interface and infra MRs, even with the Unleash toggle on.
     """
     integration = _make_integration(auto_merge_threshold=1)
-    mock_users.return_value = [
+    mock_users.return_value = _query_data(
         _make_user("alice"),
         _make_user("bob"),
         _make_user("existing"),
-    ]
+    )
     mock_settings.return_value = _ldap_settings()
     mock_vcs.return_value = _vcs_instances()
     mock_ldap.return_value = _ldap_response({
@@ -580,7 +639,7 @@ async def test_async_run_no_usernames_returns_early(
     integration: LdapUsersApiIntegration,
 ) -> None:
     """If GraphQL returns no users, return immediately."""
-    mock_users.return_value = []
+    mock_users.return_value = _query_data()
     mock_settings.return_value = _ldap_settings()
     mock_vcs.return_value = _vcs_instances()
 
@@ -602,7 +661,7 @@ async def test_async_run_missing_ldap_credentials(
     integration: LdapUsersApiIntegration,
 ) -> None:
     """If LDAP credentials are missing, raise RuntimeError."""
-    mock_users.return_value = [_make_user("alice")]
+    mock_users.return_value = _query_data(_make_user("alice"))
     settings = MagicMock()
     settings.credentials = None
     mock_settings.return_value = settings

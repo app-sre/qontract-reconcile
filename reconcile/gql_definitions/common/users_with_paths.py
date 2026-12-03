@@ -32,13 +32,19 @@ query UsersWithPaths {
     queries {
       path
     }
-    gabi_instances {
-      path
-    }
     schedules {
       path
     }
     sre_checkpoints {
+      path
+    }
+  }
+  gabi_instances: gabi_instances_v1 {
+    path
+    users {
+      path
+    }
+    signoffManagers {
       path
     }
   }
@@ -64,10 +70,6 @@ class AppInterfaceSqlQueryV1(ConfiguredBaseModel):
     path: str = Field(..., alias="path")
 
 
-class GabiInstanceV1(ConfiguredBaseModel):
-    path: str = Field(..., alias="path")
-
-
 class ScheduleV1(ConfiguredBaseModel):
     path: str = Field(..., alias="path")
 
@@ -82,13 +84,27 @@ class UserV1(ConfiguredBaseModel):
     aws_accounts: Optional[list[AWSAccountV1]] = Field(..., alias="aws_accounts")
     requests: Optional[list[CredentialsRequestV1]] = Field(..., alias="requests")
     queries: Optional[list[AppInterfaceSqlQueryV1]] = Field(..., alias="queries")
-    gabi_instances: Optional[list[GabiInstanceV1]] = Field(..., alias="gabi_instances")
     schedules: Optional[list[ScheduleV1]] = Field(..., alias="schedules")
     sre_checkpoints: Optional[list[SRECheckpointV1]] = Field(..., alias="sre_checkpoints")
 
 
+class GabiInstanceV1_UserV1(ConfiguredBaseModel):
+    path: str = Field(..., alias="path")
+
+
+class UsersWithPaths_GabiInstanceV1_UserV1(ConfiguredBaseModel):
+    path: str = Field(..., alias="path")
+
+
+class GabiInstanceV1(ConfiguredBaseModel):
+    path: str = Field(..., alias="path")
+    users: list[GabiInstanceV1_UserV1] = Field(..., alias="users")
+    signoff_managers: list[UsersWithPaths_GabiInstanceV1_UserV1] = Field(..., alias="signoffManagers")
+
+
 class UsersWithPathsQueryData(ConfiguredBaseModel):
     users: Optional[list[UserV1]] = Field(..., alias="users")
+    gabi_instances: Optional[list[GabiInstanceV1]] = Field(..., alias="gabi_instances")
 
 
 def query(query_func: Callable, **kwargs: Any) -> UsersWithPathsQueryData:
