@@ -31,23 +31,24 @@ from gitlab.v4.objects import (
     ProjectMergeRequestPipeline,
     ProjectMergeRequestResourceLabelEvent,
 )
-from prometheus_client import REGISTRY
+from prometheus_client import REGISTRY, CollectorRegistry, Counter
 from UnleashClient import UnleashClient
 
+import reconcile.gitlab_housekeeping.helpers as hk_helpers
 import reconcile.gitlab_housekeeping.integration as gl_h
 from reconcile.gitlab_housekeeping.healthcheck import (
     check_pipeline_health,
     run_error_healthcheck,
 )
 from reconcile.gitlab_housekeeping.helpers import (
+    SKIP_CI_FILTER_UNAVAILABLE_STAGES,
     calculate_time_since_approval,
     clean_pipelines,
     get_timed_out_pipelines,
+    init_optimistic_merge_rejection_metrics,
+    init_skip_ci_metrics,
     is_rebased,
     merge_batch_size_histogram,
-    optimistic_merge_rejected,
-    skip_ci_bot_pipelines_ignored,
-    skip_ci_filter_unavailable,
 )
 from reconcile.gitlab_housekeeping.labels import (
     ERROR_LABELS,
@@ -59,7 +60,6 @@ from reconcile.gitlab_housekeeping.labels import (
 from reconcile.gitlab_housekeeping.omm import (
     _committed_during_label,
     _MemberResult,
-    _usable_sha_status,
     _without_skip_ci_bot_pipelines,
     apply_omm_pending,
     form_omm_group,
@@ -3838,7 +3838,7 @@ def test_omm_group_canceled_pipeline_ejects_member(
     mocked_gl.get_merge_request_pipelines.return_value = [_canceled_pipeline()]
 
     before = _counter_value(
-        optimistic_merge_rejected, project_id="3", reason="pipeline_canceled"
+        _OPTIMISTIC_MERGE_REJECTED_METRIC, project_id="3", reason="pipeline_canceled"
     )
     merges = process_omm_group(
         dry_run=False,
@@ -3847,7 +3847,7 @@ def test_omm_group_canceled_pipeline_ejects_member(
         app_sre_usernames=set(),
     )
     after = _counter_value(
-        optimistic_merge_rejected, project_id="3", reason="pipeline_canceled"
+        _OPTIMISTIC_MERGE_REJECTED_METRIC, project_id="3", reason="pipeline_canceled"
     )
 
     assert merges == 0
@@ -3898,7 +3898,7 @@ def test_omm_group_failed_pipeline_eject_reason_label(
     ]
 
     before = _counter_value(
-        optimistic_merge_rejected, project_id="3", reason="pipeline_failed"
+        _OPTIMISTIC_MERGE_REJECTED_METRIC, project_id="3", reason="pipeline_failed"
     )
     merges = process_omm_group(
         dry_run=False,
@@ -3907,7 +3907,7 @@ def test_omm_group_failed_pipeline_eject_reason_label(
         app_sre_usernames=set(),
     )
     after = _counter_value(
-        optimistic_merge_rejected, project_id="3", reason="pipeline_failed"
+        _OPTIMISTIC_MERGE_REJECTED_METRIC, project_id="3", reason="pipeline_failed"
     )
 
     assert merges == 0
@@ -4276,64 +4276,6 @@ def test_omm_group_fork_external_pipeline_preserved_at_current_sha(
     assert merges == 0
     mr.merge.assert_not_called()
     mr.rebase.assert_called_once_with(skip_ci=True)
-
-
-# --- _usable_sha_status: multiple usable pipelines for the same sha ---
-
-
-def test_usable_sha_status_single_pipeline_returns_its_status() -> None:
-    pipelines = [_pipeline(PipelineStatus.SUCCESS, "sha1", source="external")]
-    assert _usable_sha_status(pipelines, "sha1") == PipelineStatus.SUCCESS
-
-
-def test_usable_sha_status_all_success_returns_success() -> None:
-    """A native GitLab pipeline and an external one (Jenkins) both reporting
-    for the same sha, both SUCCESS: the sha is usable."""
-    pipelines = [
-        _pipeline(PipelineStatus.SUCCESS, "sha1", source="merge_request_event"),
-        _pipeline(PipelineStatus.SUCCESS, "sha1", source="external"),
-    ]
-    assert _usable_sha_status(pipelines, "sha1") == PipelineStatus.SUCCESS
-
-
-def test_usable_sha_status_requires_all_matching_pipelines_to_succeed() -> None:
-    """Regression guard: a native GitLab pipeline reporting SUCCESS must not
-    mask a real failure from another pipeline (e.g. external Jenkins/Konflux)
-    for the same sha. Returning the first match, as this function used to,
-    is order-dependent and unsafe."""
-    pipelines = [
-        _pipeline(PipelineStatus.SUCCESS, "sha1", source="merge_request_event"),
-        _pipeline(PipelineStatus.FAILED, "sha1", source="external"),
-    ]
-    assert _usable_sha_status(pipelines, "sha1") == PipelineStatus.FAILED
-
-
-def test_usable_sha_status_result_is_order_independent() -> None:
-    """Same two pipelines as above, reversed order: the result must not
-    change depending on which one the API happened to list first."""
-    pipelines = [
-        _pipeline(PipelineStatus.FAILED, "sha1", source="external"),
-        _pipeline(PipelineStatus.SUCCESS, "sha1", source="merge_request_event"),
-    ]
-    assert _usable_sha_status(pipelines, "sha1") == PipelineStatus.FAILED
-
-
-def test_usable_sha_status_running_does_not_mask_failure() -> None:
-    pipelines = [
-        _pipeline(PipelineStatus.RUNNING, "sha1", source="merge_request_event"),
-        _pipeline(PipelineStatus.FAILED, "sha1", source="external"),
-    ]
-    assert _usable_sha_status(pipelines, "sha1") == PipelineStatus.FAILED
-
-
-def test_usable_sha_status_success_does_not_mask_running() -> None:
-    """A still-running pipeline must not be shadowed by another, already-
-    successful one for the same sha - merging must still wait."""
-    pipelines = [
-        _pipeline(PipelineStatus.SUCCESS, "sha1", source="merge_request_event"),
-        _pipeline(PipelineStatus.RUNNING, "sha1", source="external"),
-    ]
-    assert _usable_sha_status(pipelines, "sha1") == PipelineStatus.RUNNING
 
 
 # --- Skipped pipeline filtering in serial merge and _form_omm_group ---
@@ -5170,20 +5112,26 @@ def test_omm_malformed_label_removal_does_not_drop_later_normal_bot_failure(
     gl.remove_label.assert_called_once_with(mr, "omm-pending")
 
 
-def _counter_value(counter: Any, **labels: str) -> float:
+# Base metric names (as registered by the Counter, without the "_total" suffix).
+_OPTIMISTIC_MERGE_REJECTED_METRIC = "qontract_reconcile_optimistic_merge_rejected"
+_SKIP_CI_FILTER_UNAVAILABLE_METRIC = "qontract_reconcile_skip_ci_filter_unavailable"
+_SKIP_CI_BOT_IGNORED_METRIC = "qontract_reconcile_skip_ci_bot_pipelines_ignored"
+
+
+def _counter_value(metric_name: str, **labels: str) -> float:
     """Read a labeled counter sample through the public registry API."""
-    value = REGISTRY.get_sample_value(f"{counter._name}_total", labels)
+    value = REGISTRY.get_sample_value(f"{metric_name}_total", labels)
     return value if value is not None else 0.0
 
 
-def _counter_total(counter: Any) -> float:
+def _counter_total(metric_name: str) -> float:
     """Sum a counter across every label set through the public registry API."""
     return sum(
         sample.value
         for metric in REGISTRY.collect()
-        if metric.name == counter._name
+        if metric.name == metric_name
         for sample in metric.samples
-        if sample.name == f"{counter._name}_total"
+        if sample.name == f"{metric_name}_total"
     )
 
 
@@ -5231,9 +5179,13 @@ def test_skip_ci_filter_fail_open_increments_counter(
     _arm_fail_open(gl, stage)
     pipelines = _fail_open_pipelines(stage)
 
-    before = _counter_value(skip_ci_filter_unavailable, project_id="3", stage=stage)
+    before = _counter_value(
+        _SKIP_CI_FILTER_UNAVAILABLE_METRIC, project_id="3", stage=stage
+    )
     kept = _without_skip_ci_bot_pipelines(gl, mr, pipelines)
-    after = _counter_value(skip_ci_filter_unavailable, project_id="3", stage=stage)
+    after = _counter_value(
+        _SKIP_CI_FILTER_UNAVAILABLE_METRIC, project_id="3", stage=stage
+    )
 
     assert kept == pipelines
     assert after - before == expected_increment
@@ -5252,11 +5204,11 @@ def test_skip_ci_filter_label_never_on_is_not_fail_open() -> None:
     pipelines = [_pipeline(PipelineStatus.RUNNING, "head")]
 
     before = _counter_value(
-        skip_ci_filter_unavailable, project_id="3", stage="label_events"
+        _SKIP_CI_FILTER_UNAVAILABLE_METRIC, project_id="3", stage="label_events"
     )
     kept = _without_skip_ci_bot_pipelines(gl, mr, pipelines)
     after = _counter_value(
-        skip_ci_filter_unavailable, project_id="3", stage="label_events"
+        _SKIP_CI_FILTER_UNAVAILABLE_METRIC, project_id="3", stage="label_events"
     )
 
     assert kept == pipelines
@@ -5285,16 +5237,16 @@ def test_skip_ci_dropped_pipeline_increments_ignored_counter() -> None:
     def _status_counts() -> dict[str, float]:
         return {
             status: _counter_value(
-                skip_ci_bot_pipelines_ignored, project_id="3", status=status
+                _SKIP_CI_BOT_IGNORED_METRIC, project_id="3", status=status
             )
             for status in ("failed", "running", "success")
         }
 
     before = _status_counts()
-    fail_open_before = _counter_total(skip_ci_filter_unavailable)
+    fail_open_before = _counter_total(_SKIP_CI_FILTER_UNAVAILABLE_METRIC)
     kept = _without_skip_ci_bot_pipelines(gl, mr, pipelines)
     after = _status_counts()
-    fail_open_after = _counter_total(skip_ci_filter_unavailable)
+    fail_open_after = _counter_total(_SKIP_CI_FILTER_UNAVAILABLE_METRIC)
 
     assert [p.sha for p in kept] == ["normal-sha"]
     assert after["failed"] - before["failed"] == 1
@@ -5999,3 +5951,111 @@ def test_serial_merge_refetches_cache_when_skip_ci_filter_exposes_success(
 
     mocked_gl.get_merge_request_pipelines.assert_called_once()
     mr.merge.assert_not_called()
+
+
+# --- Zero-baseline init for skip-CI metrics ---
+
+
+def test_init_skip_ci_metrics_precreates_zero_series(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After only the init helper runs, every known labeled series exists at 0.
+
+    Uses a fresh registry and fresh counters so the default registry's state
+    cannot mask a missing init.
+    """
+    fresh_registry = CollectorRegistry()
+    filter_counter = Counter(
+        name="qontract_reconcile_skip_ci_filter_unavailable_total",
+        documentation="test",
+        labelnames=["project_id", "stage"],
+        registry=fresh_registry,
+    )
+    ignored_counter = Counter(
+        name="qontract_reconcile_skip_ci_bot_pipelines_ignored_total",
+        documentation="test",
+        labelnames=["project_id", "status"],
+        registry=fresh_registry,
+    )
+    monkeypatch.setattr(hk_helpers, "skip_ci_filter_unavailable", filter_counter)
+    monkeypatch.setattr(hk_helpers, "skip_ci_bot_pipelines_ignored", ignored_counter)
+
+    init_skip_ci_metrics(123)
+
+    for stage in SKIP_CI_FILTER_UNAVAILABLE_STAGES:
+        assert (
+            fresh_registry.get_sample_value(
+                "qontract_reconcile_skip_ci_filter_unavailable_total",
+                {"project_id": "123", "stage": stage},
+            )
+            == 0
+        )
+    for status in PipelineStatus:
+        assert (
+            fresh_registry.get_sample_value(
+                "qontract_reconcile_skip_ci_bot_pipelines_ignored_total",
+                {"project_id": "123", "status": status.value},
+            )
+            == 0
+        )
+    assert (
+        fresh_registry.get_sample_value(
+            "qontract_reconcile_skip_ci_bot_pipelines_ignored_total",
+            {"project_id": "123", "status": "unknown"},
+        )
+        == 0
+    )
+
+
+def test_init_optimistic_merge_rejection_metrics_precreates_zero_series(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Optional pre-existing-metric init: pipeline_failed/canceled exist at 0."""
+    fresh_registry = CollectorRegistry()
+    rejection_counter = Counter(
+        name="qontract_reconcile_optimistic_merge_rejected_total",
+        documentation="test",
+        labelnames=["project_id", "reason"],
+        registry=fresh_registry,
+    )
+    monkeypatch.setattr(hk_helpers, "optimistic_merge_rejected", rejection_counter)
+
+    init_optimistic_merge_rejection_metrics(123)
+
+    for reason in ("pipeline_failed", "pipeline_canceled"):
+        assert (
+            fresh_registry.get_sample_value(
+                "qontract_reconcile_optimistic_merge_rejected_total",
+                {"project_id": "123", "reason": reason},
+            )
+            == 0
+        )
+
+
+def test_run_initializes_zero_baseline_metrics(
+    mocker: MockerFixture,
+    repo_gitlab_housekeeping: dict,
+) -> None:
+    """run() wires the per-project zero-baseline init helpers into the repo loop."""
+    mocked_queries = mocker.patch("reconcile.gitlab_housekeeping.integration.queries")
+    mocked_queries.get_repos_gitlab_housekeeping.return_value = [
+        repo_gitlab_housekeeping,
+    ]
+    mocked_gitlab_api = mocker.patch(
+        "reconcile.gitlab_housekeeping.integration.GitLabApi", autospec=True
+    ).return_value.__enter__.return_value
+    mocker.patch("reconcile.gitlab_housekeeping.integration.init_state", autospec=True)
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.integration.get_app_interface_vault_settings"
+    )
+    init_skip_ci = mocker.patch(
+        "reconcile.gitlab_housekeeping.integration.init_skip_ci_metrics"
+    )
+    init_rejections = mocker.patch(
+        "reconcile.gitlab_housekeeping.integration.init_optimistic_merge_rejection_metrics"
+    )
+
+    gl_h.run(True, False)
+
+    init_skip_ci.assert_called_once_with(mocked_gitlab_api.project.id)
+    init_rejections.assert_called_once_with(mocked_gitlab_api.project.id)

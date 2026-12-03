@@ -595,7 +595,7 @@ data:
             "type": "prometheus",
             "uid": "$datasource"
           },
-          "description": "Count of skip-CI filter drop decisions over the last 30m (workaround doing its job when non-zero), count of filter fail-open events (a rise means the APPSRE-15342 failure mode may be back), and count of OMM ejections with a pipeline_* reason. The ignore counter counts drop decisions, not unique pipelines: one pipeline row can be counted on each filter pass (serial and OMM paths). Non-zero ignore counts alone are healthy. Ejections are the user-visible symptom; ignores should lead them.",
+          "description": "Count of skip-CI filter drop decisions over the last 30m (workaround doing its job when non-zero), count of filter fail-open events (a rise means the APPSRE-15342 failure mode may be back), and count of OMM ejections with a pipeline_* reason. The ignore counter counts drop decisions, not unique pipelines: one pipeline row can be counted on each filter pass (serial and OMM paths). Non-zero ignore counts alone are healthy. Ejections are the user-visible symptom; ignores should lead them. Fail-open units per stage: label_events and bot_email count once per filter pass; commit counts once per pipeline row (several rows can share one cached lookup failure). The alert only needs any increase per stage; stages are not summed.",
           "fieldConfig": {
             "defaults": {
               "color": {
