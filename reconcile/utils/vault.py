@@ -49,7 +49,7 @@ class VaultConnectionError(Exception):
 
 
 def _parse_secret_version(version: int | str | None) -> int | None:
-    return None if version is None else int(version or 0)
+    return int(version) if version else None
 
 
 class VaultClient:
