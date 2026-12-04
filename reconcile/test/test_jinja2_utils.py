@@ -70,4 +70,42 @@ def test_vault_latest_lookups_share_template_cache(secret_reader: MagicMock) -> 
         )
         == "b"
     )
-    secret_reader.read_all.assert_called_once()
+    secret_reader.read_all.assert_called_once_with({
+        "path": "mount/secret",
+        "field": "",
+        "version": 0,
+    })
+
+
+def test_vault_templated_pin_is_normalized_before_caching(
+    secret_reader: MagicMock,
+) -> None:
+    secret_reader.read_all.return_value = {"first": "a", "second": "b"}
+    cache = Jinja2TemplateCache()
+
+    assert (
+        lookup_secret(
+            "mount/secret",
+            "first",
+            version="{{ pin }}",
+            tvars={"pin": "02"},
+            secret_reader=secret_reader,
+            cache=cache,
+        )
+        == "a"
+    )
+    assert (
+        lookup_secret(
+            "mount/secret",
+            "second",
+            version=2,
+            secret_reader=secret_reader,
+            cache=cache,
+        )
+        == "b"
+    )
+    secret_reader.read_all.assert_called_once_with({
+        "path": "mount/secret",
+        "field": "",
+        "version": 2,
+    })
