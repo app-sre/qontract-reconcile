@@ -1,8 +1,22 @@
 """Desired-state and report models for the gitlab-owners integration."""
 
-from pydantic import BaseModel, Field
+from ipaddress import ip_address
+from urllib.parse import urlparse
+
+from pydantic import BaseModel, Field, field_validator
 
 from qontract_api.models import Secret
+
+
+def _is_loopback_host(hostname: str | None) -> bool:
+    if not hostname:
+        return False
+    if hostname == "localhost":
+        return True
+    try:
+        return ip_address(hostname).is_loopback
+    except ValueError:
+        return False
 
 
 class ChangeReport(BaseModel, frozen=True):
@@ -41,6 +55,21 @@ class GitlabOwnersInstanceConfig(BaseModel, frozen=True):
     repos: list[GitlabOwnersRepoConfig] = Field(
         default_factory=list, description="Repositories to reconcile"
     )
+
+    @field_validator("url")
+    @classmethod
+    def validate_url(cls, value: str) -> str:
+        parsed = urlparse(value)
+        if parsed.scheme == "https":
+            return value
+        if parsed.scheme == "http" and _is_loopback_host(parsed.hostname):
+            return value
+        raise ValueError("GitLab instance URL must use HTTPS or loopback HTTP")
+
+    @field_validator("repos", mode="before")
+    @classmethod
+    def normalize_repos(cls, value: object) -> object:
+        return [] if value is None else value
 
     def lock_key(self) -> str:
         return self.name

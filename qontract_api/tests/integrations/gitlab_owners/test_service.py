@@ -140,7 +140,10 @@ class FakeGitlabClient:
     def group_exists(self, group_name: str) -> bool:
         return group_name in self.groups
 
-    def get_group_members(self, group_name: str) -> list[GitlabGroupMember]:
+    def get_group_members(
+        self, group_name: str, *, use_cache: bool = True
+    ) -> list[GitlabGroupMember]:
+        del use_cache
         return [
             GitlabGroupMember(
                 id=index, username=username, name=username, access_level=30

@@ -32,14 +32,13 @@ logger = get_logger(__name__)
 def generate_lock_key(
     _self: Task, instances: list[GitlabOwnersInstanceConfig], **_: Any
 ) -> str:
-    """Deduplicate tasks by instance name and repository URL."""
-    return ",".join(
-        sorted(
-            f"{instance.name}:{repo.url}"
-            for instance in instances
-            for repo in instance.repos
-        )
-    )
+    """Serialize production runs that share a GitLab instance.
+
+    The client enforces one instance per run. Locking by instance prevents
+    overlapping repository sets from writing to the same merge request at the
+    same time.
+    """
+    return ",".join(sorted({instance.name for instance in instances}))
 
 
 @celery_app.task(bind=True, name="gitlab-owners.reconcile", acks_late=True)
@@ -52,6 +51,7 @@ def reconcile_gitlab_owners_task(
 ) -> GitlabOwnersTaskResult:
     """Reconcile GitLab OWNERS approvals (background task)."""
     request_id = self.request.id
+    event_manager = None
 
     try:
         event_manager = get_event_manager()
@@ -66,7 +66,7 @@ def reconcile_gitlab_owners_task(
         result = service.reconcile(instances=instances, dry_run=dry_run)
     except Exception as err:
         logger.exception(f"Task {request_id} failed with error")
-        return GitlabOwnersTaskResult(
+        result = GitlabOwnersTaskResult(
             status=TaskStatus.FAILED,
             actions=[],
             applied_count=0,
@@ -82,28 +82,30 @@ def reconcile_gitlab_owners_task(
     )
 
     if not dry_run and event_manager:
-        try:
-            for action in result.applied_actions:
-                event_manager.publish_event(
-                    Event(
-                        source=__name__,
-                        type=(f"qontract-api.gitlab-owners.{action.action_type}"),
-                        data=action.model_dump(mode="json"),
-                        datacontenttype="application/json",
-                    )
+        events = [
+            *(
+                Event(
+                    source=__name__,
+                    type=f"qontract-api.gitlab-owners.{action.action_type}",
+                    data=action.model_dump(mode="json"),
+                    datacontenttype="application/json",
                 )
-            for error in result.errors:
-                event_manager.publish_event(
-                    Event(
-                        source=__name__,
-                        type="qontract-api.gitlab-owners.error",
-                        data=GitlabOwnersErrorEvent(error=error).model_dump(
-                            mode="json"
-                        ),
-                        datacontenttype="application/json",
-                    )
+                for action in result.applied_actions
+            ),
+            *(
+                Event(
+                    source=__name__,
+                    type="qontract-api.gitlab-owners.error",
+                    data=GitlabOwnersErrorEvent(error=error).model_dump(mode="json"),
+                    datacontenttype="application/json",
                 )
-        except Exception:
-            logger.exception(f"Task {request_id} failed to publish events")
+                for error in result.errors
+            ),
+        ]
+        for event in events:
+            try:
+                event_manager.publish_event(event)
+            except Exception:
+                logger.exception(f"Task {request_id} failed to publish event")
 
     return result

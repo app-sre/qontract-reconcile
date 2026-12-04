@@ -17,14 +17,15 @@ if TYPE_CHECKING:
 COMMENT_PREFIX = "[OWNERS]"
 
 
-def format_report(  # ruff: ignore[complex-structure, too-many-branches]
+def format_report(  # ruff: ignore[complex-structure, too-many-branches, too-many-statements]
     report: Mapping[str, ChangeReport],
 ) -> str:
     """Format approval gaps as the legacy Markdown comment."""
     markdown_report = ""
 
     closest_approvers: list[list[str]] = []
-    for owners in report.values():
+    for path in sorted(report):
+        owners = report[path]
         if owners.closest_approvers is None:
             continue
 
@@ -52,7 +53,8 @@ def format_report(  # ruff: ignore[complex-structure, too-many-branches]
         markdown_report += f"* {', '.join(group)}\n"
 
     approvers: set[str] = set()
-    for owners in report.values():
+    for path in sorted(report):
+        owners = report[path]
         if owners.approvers is None:
             continue
 
@@ -61,6 +63,11 @@ def format_report(  # ruff: ignore[complex-structure, too-many-branches]
                 approvers.add(approver)
 
     if approvers:
+        if not closest_approvers:
+            markdown_report = (
+                f'{COMMENT_PREFIX} You will need a "/lgtm" from at least one '
+                "approver.\n"
+            )
         markdown_report += (
             "\nIn case of emergency, the override approvers "
             "(from parent directories) are:\n\n"
@@ -68,7 +75,8 @@ def format_report(  # ruff: ignore[complex-structure, too-many-branches]
         markdown_report += f"* {', '.join(sorted(approvers))}\n"
 
     closest_reviewers: set[str] = set()
-    for owners in report.values():
+    for path in sorted(report):
+        owners = report[path]
         if owners.closest_reviewers is None:
             continue
 
@@ -84,7 +92,8 @@ def format_report(  # ruff: ignore[complex-structure, too-many-branches]
         markdown_report += f"* {', '.join(sorted(closest_reviewers))}\n"
 
     reviewers: set[str] = set()
-    for owners in report.values():
+    for path in sorted(report):
+        owners = report[path]
         if owners.reviewers is None:
             continue
 

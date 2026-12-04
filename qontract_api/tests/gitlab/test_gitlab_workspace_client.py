@@ -147,6 +147,21 @@ def test_group_members_cache_hit_does_not_revalidate(
     client.gitlab_api.get_group_members.assert_not_called()  # type: ignore[attr-defined]
 
 
+def test_group_members_can_bypass_cache(
+    client: GitlabWorkspaceClient, mock_cache: MagicMock
+) -> None:
+    """Approval checks can force a current membership read."""
+    mock_cache.get_obj.return_value = CachedGroupMembers(
+        members=[_member(username="removed-user")]
+    )
+    client.gitlab_api.get_group_members.return_value = [_member()]  # type: ignore[attr-defined]
+
+    members = client.get_group_members("team", use_cache=False)
+
+    assert members[0].username == "jsmith"
+    client.gitlab_api.get_group_members.assert_called_once_with("team")  # type: ignore[attr-defined]
+
+
 # ---------------------------------------------------------------------------
 # get_group — cache miss
 # ---------------------------------------------------------------------------

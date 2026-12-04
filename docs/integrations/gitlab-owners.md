@@ -129,7 +129,8 @@ edits merge request content.
 * The API request defaults `dry_run` to `true`.
 * The CLI defaults `--dry-run` to false; use
   `qontract-reconcile --dry-run gitlab-owners-api` for a non-mutating run.
-* Reviewer LGTMs are listed in the report but never block approval.
+* Reviewer LGTMs clear reviewer entries in the report but never affect
+  approval.
 * A changed path with no approvers in any OWNERS file is never auto-approved,
   and its label is removed if present.
 * The Unleash toggle `gitlab-owners-api-enabled` stops all reconciliation when

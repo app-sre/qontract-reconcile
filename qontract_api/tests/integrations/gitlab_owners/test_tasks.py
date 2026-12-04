@@ -66,26 +66,23 @@ def _task_func() -> Callable:
     return inspect.unwrap(reconcile_gitlab_owners_task)
 
 
-def test_generate_lock_key_includes_instance_and_repo() -> None:
+def test_generate_lock_key_uses_instance_name() -> None:
     key = generate_lock_key(
         MagicMock(), [_instance("z-instance"), _instance("a-instance")]
     )
 
-    assert key == (
-        "a-instance:https://a-instance.example.com/g/p,"
-        "z-instance:https://z-instance.example.com/g/p"
-    )
+    assert key == "a-instance,z-instance"
 
 
-def test_overlapping_repo_sets_have_different_lock_keys() -> None:
-    """Overlapping repository sets are not mutually exclusive today."""
+def test_overlapping_repo_sets_share_a_lock_key() -> None:
+    """Overlapping repository sets are serialized by instance."""
     instance = _instance()
     extra_repo = GitlabOwnersRepoConfig(
         url="https://gitlab-cee.example.com/group/extra"
     )
     expanded = instance.model_copy(update={"repos": [*instance.repos, extra_repo]})
 
-    assert generate_lock_key(MagicMock(), [instance]) != generate_lock_key(
+    assert generate_lock_key(MagicMock(), [instance]) == generate_lock_key(
         MagicMock(), [expanded]
     )
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 from qontract_utils.vcs.repo_owners import PathOwnersResolver
 
@@ -44,6 +45,20 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 APPROVED_LABEL = "bot/approved"
+
+
+def _repo_matches_instance_origin(instance_url: str, repo_url: str) -> bool:
+    instance = urlparse(instance_url)
+    repo = urlparse(repo_url)
+    return (
+        instance.scheme.lower(),
+        instance.hostname,
+        instance.port,
+    ) == (
+        repo.scheme.lower(),
+        repo.hostname,
+        repo.port,
+    )
 
 
 class OwnerNotFoundError(Exception):
@@ -134,6 +149,19 @@ class GitlabOwnersService:
         applied: list[GitlabOwnersAction] = []
         errors: list[str] = []
 
+        valid_repos: list[GitlabOwnersRepoConfig] = []
+        for repo in instance.repos:
+            if not _repo_matches_instance_origin(instance.url, repo.url):
+                errors.append(
+                    f"{instance.name}/{repo.url}: repository URL does not "
+                    f"match instance origin {instance.url}"
+                )
+                continue
+            valid_repos.append(repo)
+
+        if not valid_repos:
+            return [], [], errors
+
         token = self.secret_manager.read(instance.token)
         with self._gitlab_client_factory(
             secret=instance.token,
@@ -144,7 +172,7 @@ class GitlabOwnersService:
             ssl_verify=instance.ssl_verify,
             resolved_token=token,
         ) as gitlab_client:
-            for repo in instance.repos:
+            for repo in valid_repos:
                 try:
                     repo_actions, repo_applied, repo_errors = self._reconcile_repo(
                         instance,
@@ -387,7 +415,8 @@ class GitlabOwnersService:
         for name in owners:
             if gitlab_client.group_exists(name):
                 members.update(
-                    member.username for member in gitlab_client.get_group_members(name)
+                    member.username
+                    for member in gitlab_client.get_group_members(name, use_cache=False)
                 )
 
         return members | set(owners)

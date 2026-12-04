@@ -323,6 +323,11 @@ class GitLabRepoApi:
         response = self._merge_request(iid).changes()
         if not isinstance(response, dict):
             raise TypeError("Unexpected merge request changes response")
+        if response.get("overflow"):
+            raise ValueError(
+                f"GitLab changes overflow: truncated changed paths for merge "
+                f"request {iid}"
+            )
 
         changes = response["changes"]
         paths: set[str] = set()
