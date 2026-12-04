@@ -308,11 +308,13 @@ class VaultClient:
         )
 
     def _read_v2(self, path: str, field: str, version: int | None) -> Any:
-        data, _ = self._read_all_v2(path, version)
+        data, resolved_version = self._read_all_v2(path, version)
         try:
             secret_field = data[field]
         except KeyError:
-            raise SecretFieldNotFoundError(f"{path}/{field} ({version or 0})") from None
+            raise SecretFieldNotFoundError(
+                f"{path}/{field} ({resolved_version})"
+            ) from None
         return secret_field
 
     def _read_v1(self, path: str, field: str) -> Any:

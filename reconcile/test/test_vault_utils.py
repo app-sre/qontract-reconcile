@@ -146,6 +146,20 @@ def test_kv2_latest_read_fails_when_current_version_disappears(
     assert all(kwargs["version"] == 0 for _, kwargs in read_version.call_args_list)
 
 
+def test_kv2_missing_field_error_reports_resolved_version(
+    kv2_client: tuple[vault.VaultClient, MagicMock], patch_sleep: MagicMock
+) -> None:
+    client, read_version = kv2_client
+    read_version.return_value = {
+        "data": {"data": {"other": "value"}, "metadata": {"version": 7}}
+    }
+
+    with pytest.raises(
+        vault.SecretFieldNotFoundError, match=r"^test/secret/missing \(7\)$"
+    ):
+        client.read({"path": "test/secret", "field": "missing"})
+
+
 def test_refresh_client_auth_collapses_multiline_exception_message(
     tmp_path: os.PathLike[str], caplog: pytest.LogCaptureFixture
 ) -> None:
