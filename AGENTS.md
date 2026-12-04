@@ -146,6 +146,8 @@ For all external API integrations:
 
 All ADRs are documented in `docs/adr/` and are binding. Always choose the "Selected" alternative. Treat examples as examples — adapt them to the current context.
 
+- [ADR-022](docs/adr/ADR-022-stateful-qontract-api-integrations.md) — Stateful qontract-api integrations: server-owned persisted state, StateRef registration, per-StateRef write lock on apply (read before qontract-api integration state work).
+
 ### GraphQL Data Binding
 
 - Uses `qenerate` to generate type-safe Python dataclasses from GraphQL schemas
