@@ -31,6 +31,8 @@ from reconcile.utils import oc
 from reconcile.utils.exceptions import AppInterfaceSettingsError
 from reconcile.utils.openshift_resource import OpenshiftResource as OR
 from reconcile.utils.openshift_resource import ResourceInventory
+from reconcile.utils.secret_reader import VaultSecretReader
+from reconcile.utils.vault import VaultClient
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -80,25 +82,83 @@ def test_vault_resources_use_supplied_reader(
     })
 
 
+def test_vault_resource_reads_rotated_latest_version(
+    vault_resource: Mapping[str, str | None], mocker: MockerFixture
+) -> None:
+    hvac_client = mocker.patch("reconcile.utils.vault.hvac.Client").return_value
+    hvac_client.is_authenticated.return_value = True
+    mocker.patch("reconcile.utils.vault.get_config", return_value={"vault": {}})
+    read_version = hvac_client.secrets.kv.v2.read_secret_version
+    read_version.side_effect = [
+        {"data": {"data": {"key": "before"}, "metadata": {"version": 1}}},
+        {"data": {"data": {"key": "after"}, "metadata": {"version": 2}}},
+    ]
+    resource = {**vault_resource, "version": 0}
+
+    with VaultClient(
+        server="https://vault.example.com",
+        role_id="role",
+        secret_id="secret",
+        auto_refresh=False,
+    ) as client:
+        reader = VaultSecretReader(client)
+        before = orb.fetch_openshift_resource(
+            resource=resource,
+            parent={},
+            repo_url=REPO_URL,
+            secret_reader=reader,
+        )
+        after = orb.fetch_openshift_resource(
+            resource=resource,
+            parent={},
+            repo_url=REPO_URL,
+            secret_reader=reader,
+        )
+
+    assert before.body["data"] == {"key": "YmVmb3Jl"}
+    assert after.body["data"] == {"key": "YWZ0ZXI="}
+    assert read_version.call_args_list == [
+        mocker.call(mount_point="example", path="secret", version=0),
+        mocker.call(mount_point="example", path="secret", version=0),
+    ]
+
+
 @pytest.mark.parametrize(
-    ("provider", "template_type", "expression"),
+    ("provider", "template_type", "expression", "version"),
     [
-        ("resource-template", "jinja2", '{{ vault("example", "key") }}'),
-        ("resource-template", "extracurlyjinja2", '{{{ vault("example", "key") }}}'),
+        ("resource-template", "jinja2", '{{ vault("example", "key") }}', None),
+        (
+            "resource-template",
+            "extracurlyjinja2",
+            '{{{ vault("example", "key") }}}',
+            None,
+        ),
+        (
+            "resource-template",
+            "extracurlyjinja2",
+            '{{{ vault("example", "key", 0) }}}',
+            0,
+        ),
         (
             "prometheus-rule",
             "resource-template-jinja2",
             '{{ vault("example", "key") }}',
+            None,
         ),
         (
             "prometheus-rule",
             "resource-template-extracurlyjinja2",
             '{{{ vault("example", "key") }}}',
+            None,
         ),
     ],
 )
 def test_resource_templates_use_supplied_reader(
-    secret_reader: MagicMock, provider: str, template_type: str, expression: str
+    secret_reader: MagicMock,
+    provider: str,
+    template_type: str,
+    expression: str,
+    version: int | None,
 ) -> None:
     secret_reader.read_all.return_value = {"key": "rendered"}
 
@@ -121,7 +181,7 @@ def test_resource_templates_use_supplied_reader(
     secret_reader.read_all.assert_called_once_with({
         "path": "example",
         "field": "",
-        "version": None,
+        "version": version,
     })
 
 
