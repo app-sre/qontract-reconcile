@@ -758,6 +758,21 @@ def test_get_changed_paths(
     assert gitlab_api.get_changed_paths(7) == ["a.txt", "b.txt", "c.txt"]
 
 
+def test_get_changed_paths_rejects_overflow(
+    gitlab_api: GitLabRepoApi,
+    mock_gitlab_client: MagicMock,
+) -> None:
+    """A truncated GitLab changes response must not be treated as complete."""
+    merge_request = _project(mock_gitlab_client).mergerequests.get.return_value
+    merge_request.changes.return_value = {
+        "changes": [{"old_path": "a.txt", "new_path": "a.txt"}],
+        "overflow": True,
+    }
+
+    with pytest.raises(ValueError, match="overflow"):
+        gitlab_api.get_changed_paths(7)
+
+
 def test_list_notes_excludes_system_notes(
     gitlab_api: GitLabRepoApi,
     mock_gitlab_client: MagicMock,

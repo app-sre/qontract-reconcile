@@ -52,6 +52,29 @@ def test_format_report_empty() -> None:
     assert format_report({}) == ""
 
 
+def test_format_report_marks_inherited_approvers() -> None:
+    """Inherited approvers still produce a bot-report marker."""
+    report: Mapping[str, ChangeReport] = {
+        "a.txt": ChangeReport(approvers=["root"]),
+    }
+
+    assert format_report(report).startswith("[OWNERS]")
+
+
+def test_format_report_overlapping_groups_is_path_order_independent() -> None:
+    """Equivalent legacy reports do not depend on changed-path order."""
+    first: Mapping[str, ChangeReport] = {
+        "a/file": ChangeReport(closest_approvers=["alice", "bob"]),
+        "b/file": ChangeReport(closest_approvers=["bob", "carol"]),
+    }
+    second: Mapping[str, ChangeReport] = {
+        "b/file": ChangeReport(closest_approvers=["bob", "carol"]),
+        "a/file": ChangeReport(closest_approvers=["alice", "bob"]),
+    }
+
+    assert format_report(first) == format_report(second)
+
+
 def test_format_report_excludes_duplicates_across_sections() -> None:
     """Owners already listed in a higher section are not repeated."""
     report: Mapping[str, ChangeReport] = {

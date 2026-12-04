@@ -135,6 +135,18 @@ def test_get_group_cache_hit_skips_lock(
     mock_cache.lock.assert_not_called()
 
 
+def test_group_members_cache_hit_does_not_revalidate(
+    client: GitlabWorkspaceClient, mock_cache: MagicMock
+) -> None:
+    """A cached member list is used without checking current membership."""
+    mock_cache.get_obj.return_value = CachedGroupMembers(members=[_member()])
+
+    members = client.get_group_members("team")
+
+    assert members[0].username == "jsmith"
+    client.gitlab_api.get_group_members.assert_not_called()  # type: ignore[attr-defined]
+
+
 # ---------------------------------------------------------------------------
 # get_group — cache miss
 # ---------------------------------------------------------------------------

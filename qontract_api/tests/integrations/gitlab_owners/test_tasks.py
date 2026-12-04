@@ -77,6 +77,19 @@ def test_generate_lock_key_includes_instance_and_repo() -> None:
     )
 
 
+def test_overlapping_repo_sets_have_different_lock_keys() -> None:
+    """Overlapping repository sets are not mutually exclusive today."""
+    instance = _instance()
+    extra_repo = GitlabOwnersRepoConfig(
+        url="https://gitlab-cee.example.com/group/extra"
+    )
+    expanded = instance.model_copy(update={"repos": [*instance.repos, extra_repo]})
+
+    assert generate_lock_key(MagicMock(), [instance]) != generate_lock_key(
+        MagicMock(), [expanded]
+    )
+
+
 @patch("qontract_api.integrations.gitlab_owners.tasks.get_event_manager")
 @patch("qontract_api.integrations.gitlab_owners.tasks.get_secret_manager")
 @patch("qontract_api.integrations.gitlab_owners.tasks.get_cache")
@@ -121,6 +134,56 @@ def test_publishes_error_event(
 
     published = event_manager.publish_event.call_args[0][0]
     assert published.type == "qontract-api.gitlab-owners.error"
+
+
+@patch("qontract_api.integrations.gitlab_owners.tasks.get_event_manager")
+@patch("qontract_api.integrations.gitlab_owners.tasks.get_secret_manager")
+@patch("qontract_api.integrations.gitlab_owners.tasks.get_cache")
+@patch("qontract_api.integrations.gitlab_owners.tasks.GitlabOwnersService")
+def test_setup_failure_publishes_error_event(
+    mock_service_cls: MagicMock,
+    mock_get_cache: MagicMock,
+    mock_get_secret_manager: MagicMock,
+    mock_get_event_manager: MagicMock,
+    mock_self: MagicMock,
+) -> None:
+    """Apply-mode setup failures reach the event stream."""
+    mock_get_secret_manager.side_effect = RuntimeError("vault unavailable")
+    event_manager = MagicMock()
+    mock_get_event_manager.return_value = event_manager
+
+    result = _task_func()(mock_self, instances=[_instance()], dry_run=False)
+
+    assert result.status == TaskStatus.FAILED
+    event_manager.publish_event.assert_called_once()
+    assert event_manager.publish_event.call_args[0][0].type == (
+        "qontract-api.gitlab-owners.error"
+    )
+
+
+@patch("qontract_api.integrations.gitlab_owners.tasks.get_event_manager")
+@patch("qontract_api.integrations.gitlab_owners.tasks.get_secret_manager")
+@patch("qontract_api.integrations.gitlab_owners.tasks.get_cache")
+@patch("qontract_api.integrations.gitlab_owners.tasks.GitlabOwnersService")
+def test_one_event_failure_does_not_stop_remaining_events(
+    mock_service_cls: MagicMock,
+    mock_get_cache: MagicMock,
+    mock_get_secret_manager: MagicMock,
+    mock_get_event_manager: MagicMock,
+    mock_self: MagicMock,
+) -> None:
+    """A failed event publication must not skip later events."""
+    mock_service_cls.return_value.reconcile.return_value = _result(
+        applied=[_action(), _action()]
+    )
+    event_manager = MagicMock()
+    event_manager.publish_event.side_effect = [RuntimeError("broker"), None]
+    mock_get_event_manager.return_value = event_manager
+
+    result = _task_func()(mock_self, instances=[_instance()], dry_run=False)
+
+    assert result.status == TaskStatus.SUCCESS
+    assert event_manager.publish_event.call_count == 2
 
 
 @patch("qontract_api.integrations.gitlab_owners.tasks.get_secret_manager")

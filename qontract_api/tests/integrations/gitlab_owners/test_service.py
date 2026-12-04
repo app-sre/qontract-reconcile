@@ -327,9 +327,14 @@ def test_stale_report_comment_is_deleted_and_replaced() -> None:
 
     result = _service(client).reconcile([_instance()], dry_run=False)
 
+    assert result.status == TaskStatus.SUCCESS
     assert isinstance(result.actions[0], GitlabOwnersActionDeleteComment)
     assert result.actions[0].note_id == 200
     assert ("delete_note", 1, 200) in client.mutations
+    assert any(
+        mutation[0] == "create_note" and mutation[1] == 1
+        for mutation in client.mutations
+    )
 
 
 def test_persistent_lgtm_counts_old_comments() -> None:
@@ -475,6 +480,34 @@ def test_repo_error_is_isolated() -> None:
     assert len(result.errors) == 1
     assert "boom" in result.errors[0]
     assert isinstance(result.actions[0], GitlabOwnersActionAddLabel)
+
+
+def test_repo_url_must_match_instance_origin() -> None:
+    """A repository on another origin must not receive the instance token."""
+    vcs_client_factory = MagicMock(return_value=FakeVcsClient())
+    secret_manager = MagicMock()
+    secret_manager.read.return_value = "token"
+    service = GitlabOwnersService(
+        secret_manager=secret_manager,
+        cache=MagicMock(),
+        settings=Settings(),
+        vcs_client_factory=vcs_client_factory,
+        gitlab_client_factory=lambda **_: FakeGitlabClient(),
+    )
+    instance = GitlabOwnersInstanceConfig(
+        name="gitlab",
+        url="https://gitlab.example.com",
+        token=Secret(secret_manager_url="vault", path="secret", field="token"),
+        repos=[
+            GitlabOwnersRepoConfig(url="https://gitlab.attacker.example/group/project")
+        ],
+    )
+
+    result = service.reconcile([instance], dry_run=False)
+
+    vcs_client_factory.assert_not_called()
+    assert result.status == TaskStatus.FAILED
+    assert "origin" in result.errors[0]
 
 
 def test_repository_without_default_branch_is_skipped() -> None:
