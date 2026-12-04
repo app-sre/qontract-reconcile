@@ -24,10 +24,7 @@ class SecretManager:
         return f"secret:{secret.url}:{secret.path}:{secret.field or ''}:v{version}"
 
     def read(self, secret: Secret) -> str:
-        """Read a secret value, caching only positive version requests."""
-        if (secret.version or 0) <= 0:
-            return self.secret_backends[secret.url].read(secret)
-
+        """Read a secret value, with a five-second cache for latest and pinned reads."""
         cache_key = self._cache_key(secret)
         cached_value = self.cache.get(cache_key)
         if cached_value is not None:
