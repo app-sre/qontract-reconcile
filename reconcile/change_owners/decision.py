@@ -88,13 +88,18 @@ class ChangeDecision:
 
     def __post_init__(self) -> None:
         self.approve: dict[str, bool] = defaultdict(bool)
+        self.approved_by_context: dict[str, set[str]] = defaultdict(set)
         self.hold: dict[str, bool] = defaultdict(bool)
         self.context_auto_approval: dict[str, bool] = defaultdict(bool)
 
     def apply_decision(
-        self, ctx: ChangeTypeContext, decision_cmd: DecisionCommand
+        self, ctx: ChangeTypeContext, decision: Decision
     ) -> ChangeDecision:
-        return self.apply_context_decision(ctx.context, decision_cmd)
+        if decision.command == DecisionCommand.APPROVED:
+            self.approved_by_context[ctx.context].add(decision.approver_name)
+        elif decision.command == DecisionCommand.CANCEL_APPROVED:
+            self.approved_by_context.pop(ctx.context, None)
+        return self.apply_context_decision(ctx.context, decision.command)
 
     def apply_context_decision(
         self, context: str, decision_cmd: DecisionCommand
@@ -128,6 +133,18 @@ class ChangeDecision:
 
     def is_held(self) -> bool:
         return any(self.hold.values())
+
+    @property
+    def approval_usernames(self) -> set[str]:
+        usernames = {
+            username
+            for approvers in self.approved_by_context.values()
+            for username in approvers
+        }
+        if self.approve.get("fragments"):
+            for fragment in self.fragment_decisions:
+                usernames.update(fragment.approval_usernames)
+        return usernames
 
     @property
     def change_responsibles(self) -> list[ChangeResponsibles]:
@@ -224,7 +241,7 @@ def _apply_decision_to_diff(
 
         for decision in approver_decisions:
             if change_type_context.includes_approver(decision.approver_name):
-                change_decision.apply_decision(change_type_context, decision.command)
+                change_decision.apply_decision(change_type_context, decision)
 
     # The MR author can /hold and /hold cancel their own MR even if they are
     # not a change owner. A change owner can also /hold cancel an author's hold.
