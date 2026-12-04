@@ -352,6 +352,11 @@ class VaultClient:
             self._write_v1(secret_path, data)
 
     def _write_v2(self, path: str, data: dict[str, Any], force: bool = False) -> None:
+        """Write a KV v2 secret if it is missing, changed, or forced.
+
+        Clear this client's pinned-read cache after a successful write because
+        Vault can prune older versions to enforce the retention limit.
+        """
         path_split = path.split("/")
         mount_point = path_split[0]
         write_path = "/".join(path_split[1:])
