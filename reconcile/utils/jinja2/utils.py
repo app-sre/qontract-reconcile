@@ -298,7 +298,7 @@ def list_s3_objects(
 def _vault_read_all(
     secret_reader: SecretReaderBase,
     path: str,
-    version: int | str | None,
+    version: int,
 ) -> dict[str, str]:
     return secret_reader.read_all({"path": path, "field": "", "version": version})
 
@@ -339,13 +339,17 @@ def lookup_secret(
             )
     if not secret_reader:
         secret_reader = SecretReader(settings)
-    cache_key = (path, str(version or 0))
+    try:
+        version_number = int(version or 0)
+    except ValueError as e:
+        raise FetchSecretError(e) from e
+    cache_key = (path, version_number)
 
     sr = secret_reader
 
     def _fetch() -> dict[str, str] | None:
         try:
-            return _vault_read_all(sr, path, version)
+            return _vault_read_all(sr, path, version_number)
         except SecretNotFoundError:
             return None
         except Exception as e:

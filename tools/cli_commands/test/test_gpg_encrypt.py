@@ -111,7 +111,7 @@ def test_gpg_encrypt_from_vault_with_version(
 
     secret_reader.read_all.assert_called_once_with({
         "path": vault_secret_path,
-        "version": str(version),
+        "version": version,
     })
     get_users_by_mock.assert_called_once_with(
         refs=False,

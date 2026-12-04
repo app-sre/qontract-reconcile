@@ -202,7 +202,9 @@ class VaultClient:
         """
         secret_path = secret["path"]
         if self._get_mount_version_by_secret_path(secret_path) == 2:
-            data, version = self._read_all_v2(secret_path, secret.get("version") or 0)
+            data, version = self._read_all_v2(
+                secret_path, int(secret.get("version") or 0)
+            )
         else:
             data = self._read_all_v1(secret_path)
             version = None
@@ -235,18 +237,11 @@ class VaultClient:
 
         return version
 
-    def _read_all_v2(
-        self, path: str, version: int | str | None
-    ) -> tuple[dict[str, Any], int]:
-        if version is None:
-            msg = f"version can not be null for secret with path '{path}'."
-            raise SecretVersionIsNoneError(msg)
-
-        version_number = int(version)
-        if version_number > 0:
-            return self._read_pinned_v2(path, version_number)
+    def _read_all_v2(self, path: str, version: int) -> tuple[dict[str, Any], int]:
+        if version > 0:
+            return self._read_pinned_v2(path, version)
         # The current version can change between reads on the same client.
-        return self._fetch_all_v2(path, version_number)
+        return self._fetch_all_v2(path, version)
 
     def _fetch_all_v2(self, path: str, version: int) -> tuple[dict[str, Any], int]:
         mount_point, _, read_path = path.partition("/")
@@ -294,13 +289,12 @@ class VaultClient:
         secret_path = secret["path"]
         secret_field = secret["field"]
         secret_format = secret.get("format", "plain")
-        secret_version = secret.get("version")
-
-        kv_version = self._get_mount_version_by_secret_path(secret_path)
-
-        data = None
-        if kv_version == 2:
-            data = self._read_v2(secret_path, secret_field, secret_version)
+        if self._get_mount_version_by_secret_path(secret_path) == 2:
+            secret_version = secret.get("version")
+            if secret_version is None:
+                msg = f"version can not be null for secret with path '{secret_path}'."
+                raise SecretVersionIsNoneError(msg)
+            data = self._read_v2(secret_path, secret_field, int(secret_version))
         else:
             data = self._read_v1(secret_path, secret_field)
 
@@ -313,7 +307,7 @@ class VaultClient:
             else data
         )
 
-    def _read_v2(self, path: str, field: str, version: int | str | None) -> Any:
+    def _read_v2(self, path: str, field: str, version: int) -> Any:
         data, _ = self._read_all_v2(path, version)
         try:
             secret_field = data[field]

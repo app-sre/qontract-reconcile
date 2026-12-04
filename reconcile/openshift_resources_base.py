@@ -416,7 +416,7 @@ def fetch_provider_resource(
 
 def fetch_provider_vault_secret(
     path: str,
-    version: str,
+    version: int,
     name: str,
     labels: Mapping[str, str] | None,
     annotations: Mapping[str, str],
@@ -480,7 +480,7 @@ def assert_valid_secret_keys(secrets_data: dict[str, str]) -> None:
 def fetch_provider_route(
     resource: Mapping,
     tls_path: str | None,
-    tls_version: str | None,
+    tls_version: int | None,
     secret_reader: SecretReaderBase,
     repo_url: str,
 ) -> OR:

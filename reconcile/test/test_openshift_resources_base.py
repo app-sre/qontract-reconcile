@@ -49,11 +49,11 @@ def resource_settings() -> AppInterfaceSettingsV1:
 
 
 @pytest.fixture
-def vault_resource() -> dict[str, str | None]:
+def vault_resource() -> dict[str, str | int | None]:
     return {
         "provider": "vault-secret",
         "path": "example/secret",
-        "version": "1",
+        "version": 1,
         "name": "example",
         "labels": None,
         "annotations": None,
@@ -62,7 +62,7 @@ def vault_resource() -> dict[str, str | None]:
 
 
 def test_vault_resources_use_supplied_reader(
-    secret_reader: MagicMock, vault_resource: Mapping[str, str | None]
+    secret_reader: MagicMock, vault_resource: Mapping[str, str | int | None]
 ) -> None:
     secret_reader.read_all.return_value = {"key": "value"}
 
@@ -78,12 +78,12 @@ def test_vault_resources_use_supplied_reader(
     assert secret_reader.read_all.call_count == 2
     secret_reader.read_all.assert_called_with({
         "path": "example/secret",
-        "version": "1",
+        "version": 1,
     })
 
 
 def test_vault_resource_reads_rotated_latest_version(
-    vault_resource: Mapping[str, str | None], mocker: MockerFixture
+    vault_resource: Mapping[str, str | int | None], mocker: MockerFixture
 ) -> None:
     hvac_client = mocker.patch("reconcile.utils.vault.hvac.Client").return_value
     hvac_client.is_authenticated.return_value = True
@@ -124,41 +124,29 @@ def test_vault_resource_reads_rotated_latest_version(
 
 
 @pytest.mark.parametrize(
-    ("provider", "template_type", "expression", "version"),
+    ("provider", "template_type", "expression"),
     [
-        ("resource-template", "jinja2", '{{ vault("example", "key") }}', None),
-        (
-            "resource-template",
-            "extracurlyjinja2",
-            '{{{ vault("example", "key") }}}',
-            None,
-        ),
+        ("resource-template", "jinja2", '{{ vault("example", "key") }}'),
+        ("resource-template", "extracurlyjinja2", '{{{ vault("example", "key") }}}'),
         (
             "resource-template",
             "extracurlyjinja2",
             '{{{ vault("example", "key", 0) }}}',
-            0,
         ),
         (
             "prometheus-rule",
             "resource-template-jinja2",
             '{{ vault("example", "key") }}',
-            None,
         ),
         (
             "prometheus-rule",
             "resource-template-extracurlyjinja2",
             '{{{ vault("example", "key") }}}',
-            None,
         ),
     ],
 )
 def test_resource_templates_use_supplied_reader(
-    secret_reader: MagicMock,
-    provider: str,
-    template_type: str,
-    expression: str,
-    version: int | None,
+    secret_reader: MagicMock, provider: str, template_type: str, expression: str
 ) -> None:
     secret_reader.read_all.return_value = {"key": "rendered"}
 
@@ -181,16 +169,16 @@ def test_resource_templates_use_supplied_reader(
     secret_reader.read_all.assert_called_once_with({
         "path": "example",
         "field": "",
-        "version": version,
+        "version": 0,
     })
 
 
 @pytest.mark.parametrize(
     ("tls_path", "tls_version"),
-    [(None, None), (None, "1"), ("example/tls", None), ("example/tls", "1")],
+    [(None, None), (None, 1), ("example/tls", None), ("example/tls", 1)],
 )
 def test_routes_use_supplied_reader_only_for_versioned_tls(
-    secret_reader: MagicMock, tls_path: str | None, tls_version: str | None
+    secret_reader: MagicMock, tls_path: str | None, tls_version: int | None
 ) -> None:
     secret_reader.read_all.return_value = {"termination": "edge", "key": "tls-key"}
 
@@ -323,7 +311,7 @@ def test_early_exit_desired_state_empty_namespaces_skips_settings(
 def test_desired_state_uses_supplied_reader(
     oc_cs1: oc.OCClient,
     secret_reader: MagicMock,
-    vault_resource: Mapping[str, str | None],
+    vault_resource: Mapping[str, str | int | None],
 ) -> None:
     secret_reader.read_all.return_value = {"key": "value"}
     ri = ResourceInventory()
@@ -347,7 +335,7 @@ def test_desired_state_uses_supplied_reader(
     assert resources["desired"]["example"].body["data"] == {"key": "dmFsdWU="}
     secret_reader.read_all.assert_called_once_with({
         "path": "example/secret",
-        "version": "1",
+        "version": 1,
     })
 
 
