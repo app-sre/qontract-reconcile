@@ -41,6 +41,12 @@ class CachedGroupMembers(BaseModel, frozen=True):
     members: list[GitlabGroupMember]
 
 
+class CachedGroupExists(BaseModel, frozen=True):
+    """Serializable wrapper for a group existence check."""
+
+    exists: bool
+
+
 class GitlabWorkspaceClient:
     """Layer 2 for GitLab group/project administration."""
 
@@ -64,6 +70,9 @@ class GitlabWorkspaceClient:
 
     def _cache_key_user(self, username: str) -> str:
         return f"gitlab:{self._url}:user:{username}"
+
+    def _cache_key_group_exists(self, group_name: str) -> str:
+        return f"gitlab:{self._url}:group:{group_name}:exists"
 
     # ------------------------------------------------------------------
     # Cached read
@@ -98,15 +107,43 @@ class GitlabWorkspaceClient:
             )
             return group
 
-    def get_group_members(self, group_name: str) -> list[GitlabGroupMember]:
-        """Fetch a group's members, excluding bot users (cached)."""
+    def group_exists(self, group_name: str) -> bool:
+        """Return whether a group path exists (cached, including misses)."""
+        cache_key = self._cache_key_group_exists(group_name)
+
+        if (cached := self.cache.get_obj(cache_key, CachedGroupExists)) is not None:
+            return cached.exists
+
+        with self.cache.lock(cache_key):
+            if (cached := self.cache.get_obj(cache_key, CachedGroupExists)) is not None:
+                return cached.exists
+
+            exists = self.gitlab_api.group_exists(group_name)
+            ttl = (
+                self.settings.gitlab_projects.group_members_cache_ttl
+                if exists
+                else self.settings.gitlab_projects.group_not_found_cache_ttl
+            )
+            self.cache.set_obj(cache_key, CachedGroupExists(exists=exists), ttl)
+            return exists
+
+    def get_group_members(
+        self, group_name: str, *, use_cache: bool = True
+    ) -> list[GitlabGroupMember]:
+        """Fetch a group's members, excluding bot users.
+
+        Approval decisions use ``use_cache=False`` so a membership removal in
+        GitLab takes effect before the next approval.
+        """
         cache_key = self._cache_key_members(group_name)
 
-        if cached := self.cache.get_obj(cache_key, CachedGroupMembers):
+        if use_cache and (cached := self.cache.get_obj(cache_key, CachedGroupMembers)):
             return cached.members
 
         with self.cache.lock(cache_key):
-            if cached := self.cache.get_obj(cache_key, CachedGroupMembers):
+            if use_cache and (
+                cached := self.cache.get_obj(cache_key, CachedGroupMembers)
+            ):
                 return cached.members
 
             members = self.gitlab_api.get_group_members(group_name)
