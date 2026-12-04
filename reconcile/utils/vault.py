@@ -52,16 +52,8 @@ class VaultConnectionError(Exception):
     pass
 
 
-SECRET_VERSION_LATEST = "LATEST"
-
-
 class VaultClient:
-    """
-    A class representing a Vault client. Allows read/write operations.
-    The client caches read requests in-memory if the request is made
-    to a versioned KV engine (v2), since that includes both a path
-    and a version (no invalidation required).
-    """
+    """Read and write Vault secrets, caching reads pinned to a KV v2 version."""
 
     _instance = None
     _lock = threading.Lock()
@@ -121,7 +113,7 @@ class VaultClient:
             self.kube_auth_enabled = True
 
         self._get_mount_version = lru_cache(maxsize=128)(self.__get_mount_version)
-        self._read_all_v2 = lru_cache(maxsize=2048)(self.__read_all_v2)
+        self._read_pinned_v2 = lru_cache(maxsize=2048)(self._fetch_all_v2)
 
         session = requests.Session()
         # There are at most 10 working threads in reconcile, plus 1 daemon thread for auto refresh
@@ -206,21 +198,14 @@ class VaultClient:
 
         The input secret is a dictionary which contains the following fields:
         * path - path to the secret in Vault
-        * version (optional) - secret version to read (if this is
-                               a v2 KV engine)
+        * version (optional) - KV v2 version to read. Defaults to 0 (latest).
         """
         secret_path = secret["path"]
-        secret_version = secret.get("version") or SECRET_VERSION_LATEST
-
-        kv_version = self._get_mount_version_by_secret_path(secret_path)
-
-        data = None
-        if kv_version == 2:
-            data, version = self._read_all_v2(secret_path, secret_version)
+        if self._get_mount_version_by_secret_path(secret_path) == 2:
+            data, version = self._read_all_v2(secret_path, secret.get("version") or 0)
         else:
-            secret_data = self._read_all_v1(secret_path)
+            data = self._read_all_v1(secret_path)
             version = None
-            data = secret_data
 
         if data is None:
             raise SecretNotFoundError
@@ -232,8 +217,7 @@ class VaultClient:
 
         The input secret is a dictionary which contains the following fields:
         * path - path to the secret in Vault
-        * version (optional) - secret version to read (if this is
-                               a v2 KV engine)
+        * version (optional) - KV v2 version to read. Defaults to 0 (latest).
         """
         return self.read_all_with_version(secret)[0]
 
@@ -251,27 +235,26 @@ class VaultClient:
 
         return version
 
-    def __read_all_v2(
-        self, path: str, version: str | None
+    def _read_all_v2(
+        self, path: str, version: int | str | None
     ) -> tuple[dict[str, Any], int]:
-        path_split = path.split("/")
-        mount_point = path_split[0]
-        read_path = "/".join(path_split[1:])
         if version is None:
             msg = f"version can not be null for secret with path '{path}'."
             raise SecretVersionIsNoneError(msg)
-        # HVAC types expect int | None; "LATEST" means omit version (latest).
-        # https://github.com/hvac/hvac/blob/
-        # ec048ded30d21c13c21cfa950d148c8bfc1467b0/
-        # hvac/api/secrets_engines/kv_v2.py#L85
-        hvac_version: int | None = (
-            None if version == SECRET_VERSION_LATEST else int(version)
-        )
+
+        version_number = int(version)
+        if version_number > 0:
+            return self._read_pinned_v2(path, version_number)
+        # The current version can change between reads on the same client.
+        return self._fetch_all_v2(path, version_number)
+
+    def _fetch_all_v2(self, path: str, version: int) -> tuple[dict[str, Any], int]:
+        mount_point, _, read_path = path.partition("/")
         try:
             secret = self._client.secrets.kv.v2.read_secret_version(
                 mount_point=mount_point,
                 path=read_path,
-                version=hvac_version,
+                version=version,
             )
         except InvalidPath:
             msg = f"version '{version}' not found for secret with path '{path}'."
@@ -306,8 +289,7 @@ class VaultClient:
         * path - path to the secret in Vault
         * field - the key to read from the secret
         * format (optional) - plain or base64 (defaults to plain)
-        * version (optional) - secret version to read (if this is
-                               a v2 KV engine)
+        * version (required for KV v2) - secret version to read, or 0 for latest.
         """
         secret_path = secret["path"]
         secret_field = secret["field"]
@@ -331,7 +313,7 @@ class VaultClient:
             else data
         )
 
-    def _read_v2(self, path: str, field: str, version: str | None) -> Any:
+    def _read_v2(self, path: str, field: str, version: int | str | None) -> Any:
         data, _ = self._read_all_v2(path, version)
         try:
             secret_field = data[field]
@@ -379,7 +361,7 @@ class VaultClient:
         write_path = "/".join(path_split[1:])
 
         try:
-            current_data, _ = self._read_all_v2(path, version=SECRET_VERSION_LATEST)
+            current_data, _ = self._fetch_all_v2(path, version=0)
             if current_data == data and not force:
                 logging.debug(f"current data is up-to-date, skipping {path}")
                 return
@@ -393,7 +375,7 @@ class VaultClient:
                 path=write_path,
                 secret=data,
             )
-            self._read_all_v2.cache_clear()
+            self._read_pinned_v2.cache_clear()
         except hvac.exceptions.Forbidden:
             msg = f"permission denied accessing secret '{path}'"
             raise SecretAccessForbiddenError(msg) from None

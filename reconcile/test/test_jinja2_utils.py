@@ -6,9 +6,12 @@ from reconcile.utils.jinja2.utils import (
     Jinja2TemplateCache,
     list_s3_objects,
     lookup_graphql_query_results,
+    lookup_secret,
 )
 
 if TYPE_CHECKING:
+    from unittest.mock import MagicMock
+
     from pytest_mock import MockerFixture
 
 
@@ -47,3 +50,24 @@ def test_list_s3_objects_does_not_leak_mutations(mocker: MockerFixture) -> None:
     second = list_s3_objects("some-account", "some-bucket", "some/path", cache=cache)
 
     assert second == ["a", "b"]
+
+
+def test_vault_latest_lookups_share_template_cache(secret_reader: MagicMock) -> None:
+    secret_reader.read_all.return_value = {"first": "a", "second": "b"}
+    cache = Jinja2TemplateCache()
+
+    assert (
+        lookup_secret("mount/secret", "first", secret_reader=secret_reader, cache=cache)
+        == "a"
+    )
+    assert (
+        lookup_secret(
+            "mount/secret",
+            "second",
+            version=0,
+            secret_reader=secret_reader,
+            cache=cache,
+        )
+        == "b"
+    )
+    secret_reader.read_all.assert_called_once()
