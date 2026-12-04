@@ -1,10 +1,13 @@
 """GitLab Repository API client with hook system for metrics and rate limiting."""
 
+from __future__ import annotations
+
 import contextlib
 import contextvars
 import secrets
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 import gitlab
@@ -14,6 +17,13 @@ from prometheus_client import Counter, Histogram
 from qontract_utils.hooks import NO_RETRY_CONFIG, Hooks, invoke_with_hooks, with_hooks
 from qontract_utils.metrics import DEFAULT_BUCKETS_EXTERNAL_API
 from qontract_utils.user_agent import DEFAULT_USER_AGENT
+from qontract_utils.vcs.models import (
+    MergeRequest,
+    MergeRequestNote,
+    MergeRequestState,
+    RepoProjectMetadata,
+    RepoTreeItem,
+)
 from qontract_utils.vcs.provider_protocol import (
     AUTO_MERGE_LABEL,
     CreateMergeRequestInput,
@@ -21,9 +31,11 @@ from qontract_utils.vcs.provider_protocol import (
 )
 
 if TYPE_CHECKING:
-    from gitlab.v4.objects import Project
+    from gitlab.v4.objects import Project, ProjectMergeRequest
 
 logger = structlog.get_logger(__name__)
+
+_HTTP_NOT_FOUND = 404
 
 # Prometheus metrics
 gitlab_request = Counter(
@@ -91,6 +103,14 @@ def _request_log_hook(context: GitLabApiCallContext) -> None:
     logger.debug("API request", method=context.method, repo_url=context.repo_url)
 
 
+def _parse_gitlab_datetime(value: str) -> datetime:
+    """Parse a GitLab timestamp into a timezone-aware UTC datetime."""
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
 @with_hooks(
     hooks=Hooks(
         pre_hooks=[
@@ -114,6 +134,7 @@ class GitLabRepoApi:
         user_agent: User-Agent header sent with every request. Defaults to
             identifying qontract-utils itself; callers embedded in a larger
             service should pass their own app name/version instead.
+        ssl_verify: Whether to verify the GitLab server's TLS certificate.
     """
 
     # Set by @with_hooks decorator
@@ -127,10 +148,13 @@ class GitLabRepoApi:
         timeout: int = 30,
         hooks: Hooks | None = None,  # ruff: ignore[unused-method-argument] - Handled by @with_hooks decorator
         user_agent: str = DEFAULT_USER_AGENT,
+        *,
+        ssl_verify: bool = True,
     ) -> None:
         self.project_id = project_id
         self.repo_url = f"{gitlab_url}/{project_id}"
         self._timeout = timeout
+        self._current_username: str | None = None
 
         # Create GitLab client
         self._gitlab = gitlab.Gitlab(
@@ -138,6 +162,7 @@ class GitLabRepoApi:
             private_token=token,
             timeout=timeout,
             user_agent=user_agent,
+            ssl_verify=ssl_verify,
         )
         self._project: Project = self._gitlab.projects.get(project_id)
 
@@ -157,9 +182,13 @@ class GitLabRepoApi:
         try:
             file = self._project.files.get(file_path=path, ref=ref)
             return file.decode().decode("utf-8")
-        except Exception:  # ruff: ignore[blind-except]
-            # File not found or other error - python-gitlab can raise various exceptions
-            return None
+        except gitlab.GitlabGetError as error:
+            # Only a genuine 404 means the file is absent. A 500 must not be
+            # cached as a missing OWNERS file, which would silently widen the
+            # approver set for every path under that directory.
+            if error.response_code == _HTTP_NOT_FOUND:
+                return None
+            raise
 
     @invoke_with_hooks(
         lambda self: GitLabApiCallContext(
@@ -183,6 +212,207 @@ class GitLabRepoApi:
             if mr.title == title:
                 return mr.web_url
         return None
+
+    @invoke_with_hooks(
+        lambda self: GitLabApiCallContext(
+            method="get_project_metadata", repo_url=self.repo_url
+        )
+    )
+    def get_project_metadata(self) -> RepoProjectMetadata:
+        """Return repository metadata needed to resolve OWNERS content.
+
+        Archived and empty projects have no default branch. The GitLab API can
+        omit the attribute entirely instead of returning null, so use getattr
+        rather than attribute access.
+        """
+        return RepoProjectMetadata(
+            id=self._project.id,
+            path_with_namespace=self._project.path_with_namespace,
+            default_branch=getattr(self._project, "default_branch", None),
+            web_url=self._project.web_url,
+        )
+
+    @invoke_with_hooks(
+        lambda self: GitLabApiCallContext(
+            method="get_repository_tree", repo_url=self.repo_url
+        )
+    )
+    def get_repository_tree(
+        self, ref: str = "master", *, recursive: bool = True
+    ) -> list[RepoTreeItem]:
+        """List files and directories in the repository at ``ref``."""
+        items = self._project.repository_tree(
+            ref=ref,
+            recursive=recursive,
+            per_page=100,
+            pagination="keyset",
+            get_all=True,
+        )
+        return [
+            RepoTreeItem(
+                path=item["path"],
+                type=item["type"],
+                sha=item.get("id", ""),
+            )
+            for item in items
+        ]
+
+    @invoke_with_hooks(
+        lambda self: GitLabApiCallContext(
+            method="get_ref_commit_sha", repo_url=self.repo_url
+        )
+    )
+    def get_ref_commit_sha(self, ref: str) -> str:
+        """Return the commit SHA at the tip of ``ref``.
+
+        Raises:
+            ValueError: if the ref has no commits.
+        """
+        commits = self._project.commits.list(ref_name=ref, per_page=1, get_all=False)
+        if not commits:
+            raise ValueError(f"Ref {ref} has no commits in {self.project_id}")
+
+        return commits[0].id
+
+    @invoke_with_hooks(
+        lambda self: GitLabApiCallContext(
+            method="list_open_merge_requests", repo_url=self.repo_url
+        )
+    )
+    def list_open_merge_requests(self) -> list[MergeRequest]:
+        """List open merge requests."""
+        merge_requests = self._project.mergerequests.list(
+            state=MergeRequestState.OPENED.value,
+            iterator=True,
+            per_page=100,
+        )
+        return [
+            MergeRequest(
+                iid=mr.iid,
+                title=mr.title,
+                web_url=mr.web_url,
+                labels=list(mr.labels or []),
+                author_username=mr.author["username"],
+                description=mr.description or "",
+                created_at=_parse_gitlab_datetime(mr.created_at),
+                state=MergeRequestState(mr.state),
+            )
+            for mr in merge_requests
+        ]
+
+    @invoke_with_hooks(
+        lambda self: GitLabApiCallContext(
+            method="get_latest_commit_created_at", repo_url=self.repo_url
+        )
+    )
+    def get_latest_commit_created_at(self, iid: int) -> datetime | None:
+        """Return the newest commit timestamp on a merge request, if any."""
+        commits = self._merge_request(iid).commits()
+        if not commits:
+            return None
+
+        return max(_parse_gitlab_datetime(commit.created_at) for commit in commits)
+
+    @invoke_with_hooks(
+        lambda self: GitLabApiCallContext(
+            method="get_changed_paths", repo_url=self.repo_url
+        )
+    )
+    def get_changed_paths(self, iid: int) -> list[str]:
+        """Return the files changed by a merge request."""
+        response = self._merge_request(iid).changes()
+        if not isinstance(response, dict):
+            raise TypeError("Unexpected merge request changes response")
+
+        changes = response["changes"]
+        paths: set[str] = set()
+        for change in changes:
+            paths.add(change["old_path"])
+            paths.add(change["new_path"])
+        return sorted(paths)
+
+    @invoke_with_hooks(
+        lambda self: GitLabApiCallContext(method="list_notes", repo_url=self.repo_url)
+    )
+    def list_notes(self, iid: int) -> list[MergeRequestNote]:
+        """Return non-system notes on a merge request."""
+        notes = self._merge_request(iid).notes.list(iterator=True, per_page=100)
+        return [
+            MergeRequestNote(
+                id=note.id,
+                author_username=note.author["username"],
+                body=note.body or "",
+                created_at=_parse_gitlab_datetime(note.created_at),
+                system=bool(note.system),
+            )
+            for note in notes
+            if not note.system
+        ]
+
+    @invoke_with_hooks(
+        lambda self: GitLabApiCallContext(
+            method="current_username", repo_url=self.repo_url
+        )
+    )
+    def current_username(self) -> str:
+        """Return the username of the authenticated API user."""
+        if self._current_username is None:
+            # python-gitlab leaves `user` as None until auth() populates it.
+            self._gitlab.auth()
+            user = self._gitlab.user
+            if user is None:
+                raise RuntimeError("GitLab current user is unavailable")
+            self._current_username = user.username
+
+        return self._current_username
+
+    @invoke_with_hooks(
+        lambda self: GitLabApiCallContext(method="add_label", repo_url=self.repo_url),
+        retry_config=NO_RETRY_CONFIG,
+    )
+    def add_label(self, iid: int, label: str) -> None:
+        """Add a label without replacing the merge request's label list."""
+        # python-gitlab 6.5.0 does not expose `add_labels` in its typed update
+        # attributes, so the raw endpoint is used. Sending the incremental
+        # parameter avoids dropping a label added by another actor between the
+        # read and the write.
+        self._gitlab.http_put(
+            f"/projects/{self._project.id}/merge_requests/{iid}",
+            post_data={"add_labels": label},
+        )
+
+    @invoke_with_hooks(
+        lambda self: GitLabApiCallContext(
+            method="remove_label", repo_url=self.repo_url
+        ),
+        retry_config=NO_RETRY_CONFIG,
+    )
+    def remove_label(self, iid: int, label: str) -> None:
+        """Remove a label without replacing the merge request's label list."""
+        self._gitlab.http_put(
+            f"/projects/{self._project.id}/merge_requests/{iid}",
+            post_data={"remove_labels": label},
+        )
+
+    @invoke_with_hooks(
+        lambda self: GitLabApiCallContext(method="create_note", repo_url=self.repo_url),
+        retry_config=NO_RETRY_CONFIG,
+    )
+    def create_note(self, iid: int, body: str) -> None:
+        """Create a note on a merge request."""
+        self._merge_request(iid).notes.create({"body": body})
+
+    @invoke_with_hooks(
+        lambda self: GitLabApiCallContext(method="delete_note", repo_url=self.repo_url),
+        retry_config=NO_RETRY_CONFIG,
+    )
+    def delete_note(self, iid: int, note_id: int) -> None:
+        """Delete a note from a merge request."""
+        self._merge_request(iid).notes.delete(note_id)
+
+    def _merge_request(self, iid: int) -> ProjectMergeRequest:
+        """Fetch a fresh merge request so label writes do not clobber others."""
+        return self._project.mergerequests.get(iid)
 
     @invoke_with_hooks(
         lambda self: GitLabApiCallContext(
@@ -276,3 +506,7 @@ class GitLabRepoApi:
             raise
 
         return mr.web_url
+
+    def close(self) -> None:
+        """Close the underlying HTTP session and release connections."""
+        self._gitlab.session.close()
