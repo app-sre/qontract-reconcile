@@ -502,11 +502,11 @@ class VaultSecretBackend(SecretBackend):
     def _read_kv_v2_secret(
         self, path: str, mount_point: str, version: int | None
     ) -> dict[str, Any]:
-        """Read a KV v2 secret using version 0 for the default latest read."""
+        """Read KV v2 secret API call."""
         response = self._client.secrets.kv.v2.read_secret_version(
             path=path,
             mount_point=mount_point,
-            version=0 if version is None else version,
+            version=version,
         )
         return response["data"]["data"]
 
@@ -533,7 +533,7 @@ class VaultSecretBackend(SecretBackend):
 
         Args:
             path: Secret path WITHOUT mount prefix
-            version: Optional KV v2 version (None or 0 reads latest, ignored for KV v1)
+            version: Optional version number for KV v2 (None = latest, ignored for KV v1)
 
         Returns:
             Dict with all secret fields (field name -> value)
