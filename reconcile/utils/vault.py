@@ -48,6 +48,10 @@ class VaultConnectionError(Exception):
     pass
 
 
+def _parse_secret_version(version: int | str | None) -> int | None:
+    return None if version is None else int(version or 0)
+
+
 class VaultClient:
     """Read and write Vault secrets, caching reads pinned to a KV v2 version."""
 
@@ -199,7 +203,7 @@ class VaultClient:
         secret_path = secret["path"]
         if self._get_mount_version_by_secret_path(secret_path) == 2:
             data, version = self._read_all_v2(
-                secret_path, int(secret.get("version") or 0)
+                secret_path, _parse_secret_version(secret.get("version"))
             )
         else:
             data = self._read_all_v1(secret_path)
@@ -233,7 +237,10 @@ class VaultClient:
 
         return version
 
-    def _read_all_v2(self, path: str, version: int) -> tuple[dict[str, Any], int]:
+    def _read_all_v2(
+        self, path: str, version: int | None
+    ) -> tuple[dict[str, Any], int]:
+        version = 0 if version is None else version
         if version > 0:
             return self._read_pinned_v2(path, version)
         # The current version can change between reads on the same client.
@@ -286,8 +293,7 @@ class VaultClient:
         secret_field = secret["field"]
         secret_format = secret.get("format", "plain")
         if self._get_mount_version_by_secret_path(secret_path) == 2:
-            secret_version = secret.get("version")
-            version = 0 if secret_version is None else int(secret_version)
+            version = _parse_secret_version(secret.get("version"))
             data = self._read_v2(secret_path, secret_field, version)
         else:
             data = self._read_v1(secret_path, secret_field)
@@ -301,12 +307,12 @@ class VaultClient:
             else data
         )
 
-    def _read_v2(self, path: str, field: str, version: int) -> Any:
+    def _read_v2(self, path: str, field: str, version: int | None) -> Any:
         data, _ = self._read_all_v2(path, version)
         try:
             secret_field = data[field]
         except KeyError:
-            raise SecretFieldNotFoundError(f"{path}/{field} ({version})") from None
+            raise SecretFieldNotFoundError(f"{path}/{field} ({version or 0})") from None
         return secret_field
 
     def _read_v1(self, path: str, field: str) -> Any:

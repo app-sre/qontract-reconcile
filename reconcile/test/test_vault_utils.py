@@ -82,9 +82,13 @@ def kv2_client(
         yield client, hvac_client.secrets.kv.v2.read_secret_version
 
 
-@pytest.mark.parametrize("version", [None, 0, "0"])
+@pytest.mark.parametrize(
+    "version_argument",
+    [{}, {"version": None}, {"version": 0}, {"version": "0"}, {"version": ""}],
+)
 def test_kv2_latest_reads_use_version_zero(
-    kv2_client: tuple[vault.VaultClient, MagicMock], version: int | str | None
+    kv2_client: tuple[vault.VaultClient, MagicMock],
+    version_argument: dict[str, int | str | None],
 ) -> None:
     client, read_version = kv2_client
     read_version.side_effect = [
@@ -92,14 +96,9 @@ def test_kv2_latest_reads_use_version_zero(
         {"data": {"data": {"key": "new"}, "metadata": {"version": 2}}},
     ]
 
-    assert client.read_all_with_version({"path": "test/secret"}) == ({"key": "old"}, 1)
-    assert client.read_all_with_version({
-        "path": "test/secret",
-        "version": version,
-    }) == (
-        {"key": "new"},
-        2,
-    )
+    secret = {"path": "test/secret", **version_argument}
+    assert client.read_all_with_version(secret) == ({"key": "old"}, 1)
+    assert client.read({**secret, "field": "key"}) == "new"
     assert read_version.call_args_list == [
         call(mount_point="test", path="secret", version=0),
         call(mount_point="test", path="secret", version=0),
@@ -145,26 +144,6 @@ def test_kv2_latest_read_fails_when_current_version_disappears(
     with pytest.raises(vault.SecretVersionNotFoundError, match="version '0' not found"):
         client.read_all(secret)
     assert all(kwargs["version"] == 0 for _, kwargs in read_version.call_args_list)
-
-
-@pytest.mark.parametrize("version_argument", [{}, {"version": None}, {"version": 0}])
-def test_kv2_single_field_read_defaults_to_latest(
-    kv2_client: tuple[vault.VaultClient, MagicMock],
-    version_argument: dict[str, int | None],
-) -> None:
-    client, read_version = kv2_client
-    read_version.side_effect = [
-        {"data": {"data": {"key": "old"}, "metadata": {"version": 1}}},
-        {"data": {"data": {"key": "new"}, "metadata": {"version": 2}}},
-    ]
-    secret = {"path": "test/secret", "field": "key", **version_argument}
-
-    assert client.read(secret) == "old"
-    assert client.read(secret) == "new"
-    assert read_version.call_args_list == [
-        call(mount_point="test", path="secret", version=0),
-        call(mount_point="test", path="secret", version=0),
-    ]
 
 
 def test_refresh_client_auth_collapses_multiline_exception_message(
