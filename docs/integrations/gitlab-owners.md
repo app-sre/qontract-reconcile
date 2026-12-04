@@ -29,6 +29,10 @@ URL starts with the instance URL. Only repository URLs and the
 `persistentLgtm` flag are sent to qontract-api. The token reference is sent as a
 Vault secret reference; the token value is resolved server-side.
 
+Duplicate enabled code components for the same repository URL are collapsed into
+one repository entry. If any duplicate sets `persistentLgtm` to true, the
+repository keeps persistent LGTMs enabled.
+
 ## Architecture
 
 ### Client-Side

@@ -106,8 +106,7 @@ class GitlabOwnersIntegration(
         code_components: list[AppCodeComponentsV1],
     ) -> GitlabOwnersInstanceConfig:
         """Build the desired repo list for the managed instance."""
-        repos: list[GitlabOwnersRepoConfig] = []
-        seen: dict[str, bool] = {}
+        repos_by_url: dict[str, bool] = {}
         for component in code_components:
             owners_settings = component.gitlab_repo_owners
             if owners_settings is None or not owners_settings.enabled:
@@ -116,21 +115,23 @@ class GitlabOwnersIntegration(
                 continue
 
             persistent_lgtm = bool(owners_settings.persistent_lgtm)
-            if component.url in seen:
-                if seen[component.url] != persistent_lgtm:
-                    raise IntegrationError(
-                        f"{component.url}: conflicting persistentLgtm values "
-                        "across code components"
-                    )
+            if component.url in repos_by_url:
+                # Duplicate code components are allowed in app-interface.
+                # `persistentLgtm` is an explicit opt-in, so retain it when any
+                # entry for the repository enables it. The legacy integration
+                # evaluated both entries; this keeps the explicit setting while
+                # producing one deterministic repository entry.
+                repos_by_url[component.url] = (
+                    repos_by_url[component.url] or persistent_lgtm
+                )
                 continue
 
-            seen[component.url] = persistent_lgtm
-            repos.append(
-                GitlabOwnersRepoConfig(
-                    url=component.url,
-                    persistent_lgtm=persistent_lgtm,
-                )
-            )
+            repos_by_url[component.url] = persistent_lgtm
+
+        repos = [
+            GitlabOwnersRepoConfig(url=url, persistent_lgtm=persistent_lgtm)
+            for url, persistent_lgtm in repos_by_url.items()
+        ]
 
         return GitlabOwnersInstanceConfig(
             name=instance.name,
