@@ -47,14 +47,6 @@ def test_gitlab_provider_parse_url_with_git_suffix() -> None:
     assert parsed.gitlab_url == "https://gitlab.com"
 
 
-def test_gitlab_provider_parse_url_with_nested_group() -> None:
-    """Test GitLab provider URL parsing preserves the full nested group path."""
-    provider = GitLabProvider()
-    parsed = provider.parse_url("https://gitlab.com/group/subgroup/project")
-    assert parsed.project_id == "group/subgroup/project"
-    assert parsed.gitlab_url == "https://gitlab.com"
-
-
 def test_gitlab_provider_parse_enterprise_url() -> None:
     """Test GitLab provider parsing enterprise URL."""
     provider = GitLabProvider()

@@ -16,16 +16,8 @@ from qontract_utils.metrics import DEFAULT_BUCKETS_EXTERNAL_API
 from qontract_utils.user_agent import DEFAULT_USER_AGENT
 
 if TYPE_CHECKING:
-    from datetime import datetime
-
     from github.Repository import Repository
 
-    from qontract_utils.vcs.models import (
-        MergeRequest,
-        MergeRequestNote,
-        RepoProjectMetadata,
-        RepoTreeItem,
-    )
     from qontract_utils.vcs.provider_protocol import CreateMergeRequestInput
 
 logger = structlog.get_logger(__name__)
@@ -193,99 +185,3 @@ class GitHubRepoApi:
             NotImplementedError: GitHub PR search is not yet supported
         """
         raise NotImplementedError("GitHub PR search not yet implemented")
-
-    def get_project_metadata(self) -> RepoProjectMetadata:
-        """Return repository metadata.
-
-        Raises:
-            NotImplementedError: not yet supported for GitHub
-        """
-        raise NotImplementedError("GitHub project metadata not yet implemented")
-
-    def get_repository_tree(self, ref: str, *, recursive: bool) -> list[RepoTreeItem]:
-        """List files and directories.
-
-        Raises:
-            NotImplementedError: not yet supported for GitHub
-        """
-        raise NotImplementedError("GitHub repository tree not yet implemented")
-
-    def get_ref_commit_sha(self, ref: str) -> str:
-        """Return the commit SHA at the tip of a ref.
-
-        Raises:
-            NotImplementedError: not yet supported for GitHub
-        """
-        raise NotImplementedError("GitHub ref commit lookup not yet implemented")
-
-    def list_open_merge_requests(self) -> list[MergeRequest]:
-        """List open pull requests.
-
-        Raises:
-            NotImplementedError: not yet supported for GitHub
-        """
-        raise NotImplementedError("GitHub merge request listing not yet implemented")
-
-    def get_latest_commit_created_at(self, iid: int) -> datetime | None:
-        """Return the newest commit timestamp on a pull request.
-
-        Raises:
-            NotImplementedError: not yet supported for GitHub
-        """
-        raise NotImplementedError("GitHub merge request commits not yet implemented")
-
-    def get_changed_paths(self, iid: int) -> list[str]:
-        """Return files changed by a pull request.
-
-        Raises:
-            NotImplementedError: not yet supported for GitHub
-        """
-        raise NotImplementedError("GitHub merge request changes not yet implemented")
-
-    def list_notes(self, iid: int) -> list[MergeRequestNote]:
-        """Return notes on a pull request.
-
-        Raises:
-            NotImplementedError: not yet supported for GitHub
-        """
-        raise NotImplementedError("GitHub merge request notes not yet implemented")
-
-    def current_username(self) -> str:
-        """Return the authenticated username.
-
-        Raises:
-            NotImplementedError: not yet supported for GitHub
-        """
-        raise NotImplementedError("GitHub current user lookup not yet implemented")
-
-    def add_label(self, iid: int, label: str) -> None:
-        """Add a label to a pull request.
-
-        Raises:
-            NotImplementedError: not yet supported for GitHub
-        """
-        raise NotImplementedError("GitHub merge request labels not yet implemented")
-
-    def remove_label(self, iid: int, label: str) -> None:
-        """Remove a label from a pull request.
-
-        Raises:
-            NotImplementedError: not yet supported for GitHub
-        """
-        raise NotImplementedError("GitHub merge request labels not yet implemented")
-
-    def create_note(self, iid: int, body: str) -> None:
-        """Create a note on a pull request.
-
-        Raises:
-            NotImplementedError: not yet supported for GitHub
-        """
-        raise NotImplementedError("GitHub merge request notes not yet implemented")
-
-    def delete_note(self, iid: int, note_id: int) -> None:
-        """Delete a note from a pull request.
-
-        Raises:
-            NotImplementedError: not yet supported for GitHub
-        """
-        raise NotImplementedError("GitHub merge request notes not yet implemented")
