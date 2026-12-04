@@ -147,14 +147,24 @@ def test_kv2_latest_read_fails_when_current_version_disappears(
     assert all(kwargs["version"] == 0 for _, kwargs in read_version.call_args_list)
 
 
-def test_kv2_single_field_read_requires_version(
-    kv2_client: tuple[vault.VaultClient, MagicMock], patch_sleep: MagicMock
+@pytest.mark.parametrize("version_argument", [{}, {"version": None}, {"version": 0}])
+def test_kv2_single_field_read_defaults_to_latest(
+    kv2_client: tuple[vault.VaultClient, MagicMock],
+    version_argument: dict[str, int | None],
 ) -> None:
     client, read_version = kv2_client
+    read_version.side_effect = [
+        {"data": {"data": {"key": "old"}, "metadata": {"version": 1}}},
+        {"data": {"data": {"key": "new"}, "metadata": {"version": 2}}},
+    ]
+    secret = {"path": "test/secret", "field": "key", **version_argument}
 
-    with pytest.raises(vault.SecretVersionIsNoneError):
-        client.read({"path": "test/secret", "field": "key"})
-    read_version.assert_not_called()
+    assert client.read(secret) == "old"
+    assert client.read(secret) == "new"
+    assert read_version.call_args_list == [
+        call(mount_point="test", path="secret", version=0),
+        call(mount_point="test", path="secret", version=0),
+    ]
 
 
 def test_refresh_client_auth_collapses_multiline_exception_message(

@@ -70,10 +70,7 @@ from reconcile.utils.runtime.integration import DesiredStateShardConfig
 from reconcile.utils.secret_reader import SecretReaderBase, create_secret_reader
 from reconcile.utils.semver_helper import make_semver
 from reconcile.utils.sharding import is_in_shard
-from reconcile.utils.vault import (
-    SecretVersionIsNoneError,
-    SecretVersionNotFoundError,
-)
+from reconcile.utils.vault import SecretVersionNotFoundError
 
 # +-----------------------+-------------------------+-------------+
 # |   Current / Desired   |         Present         | Not Present |
@@ -627,7 +624,7 @@ def fetch_openshift_resource(
                 alertmanager_config_key=alertmanager_config_key,
                 secret_reader=secret_reader,
             )
-        except (SecretVersionNotFoundError, SecretVersionIsNoneError) as e:
+        except SecretVersionNotFoundError as e:
             raise FetchSecretError(e) from None
     elif provider == "route":
         path = resource["resource"]["path"]
