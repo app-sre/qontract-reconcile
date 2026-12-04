@@ -36,10 +36,6 @@ class SecretAccessForbiddenError(Exception):
     pass
 
 
-class SecretVersionIsNoneError(Exception):
-    pass
-
-
 class SecretVersionNotFoundError(Exception):
     pass
 
@@ -284,17 +280,15 @@ class VaultClient:
         * path - path to the secret in Vault
         * field - the key to read from the secret
         * format (optional) - plain or base64 (defaults to plain)
-        * version (required for KV v2) - secret version to read, or 0 for latest.
+        * version (optional) - KV v2 version to read. Defaults to 0 (latest).
         """
         secret_path = secret["path"]
         secret_field = secret["field"]
         secret_format = secret.get("format", "plain")
         if self._get_mount_version_by_secret_path(secret_path) == 2:
             secret_version = secret.get("version")
-            if secret_version is None:
-                msg = f"version can not be null for secret with path '{secret_path}'."
-                raise SecretVersionIsNoneError(msg)
-            data = self._read_v2(secret_path, secret_field, int(secret_version))
+            version = 0 if secret_version is None else int(secret_version)
+            data = self._read_v2(secret_path, secret_field, version)
         else:
             data = self._read_v1(secret_path, secret_field)
 
