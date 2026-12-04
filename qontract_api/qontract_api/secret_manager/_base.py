@@ -19,9 +19,15 @@ class SecretManager:
 
     @staticmethod
     def _cache_key(secret: Secret) -> str:
-        return f"secret:{secret.url}:{secret.path}:{secret.field or ''}:{secret.version or '1'}"
+        version = secret.version or 0
+        # Keep old entries that mixed latest and version 1 out of the new cache.
+        return f"secret:{secret.url}:{secret.path}:{secret.field or ''}:v{version}"
 
     def read(self, secret: Secret) -> str:
+        """Read a secret value, caching only positive version requests."""
+        if (secret.version or 0) <= 0:
+            return self.secret_backends[secret.url].read(secret)
+
         cache_key = self._cache_key(secret)
         cached_value = self.cache.get(cache_key)
         if cached_value is not None:
