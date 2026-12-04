@@ -27,8 +27,6 @@ class Repo(BaseModel):
 class GitLabProviderSettings(BaseModel):
     """GitLab provider settings."""
 
-    ssl_verify: bool = True
-
 
 class GitLabProvider:
     """GitLab VCS provider implementation.
@@ -86,8 +84,8 @@ class GitLabProvider:
             msg = f"Invalid GitLab URL format (expected group/project): {url}"
             raise ValueError(msg)
 
-        # GitLab project paths can include any number of nested groups.
-        project_id = "/".join(parts)
+        # GitLab project_id is "group/project"
+        project_id = f"{parts[0]}/{parts[1]}"
 
         # GitLab instance URL
         gitlab_url = f"{parsed.scheme}://{parsed.netloc}"
@@ -100,7 +98,7 @@ class GitLabProvider:
         token: str,
         timeout: int,
         hooks: Hooks,
-        provider_settings: GitLabProviderSettings,
+        provider_settings: GitLabProviderSettings,  # ruff: ignore[unused-method-argument]
     ) -> VCSApiProtocol:
         """Create GitLabRepoApi instance.
 
@@ -125,5 +123,4 @@ class GitLabProvider:
             gitlab_url=parsed_url.gitlab_url,
             timeout=timeout,
             hooks=hooks,
-            ssl_verify=provider_settings.ssl_verify,
         )

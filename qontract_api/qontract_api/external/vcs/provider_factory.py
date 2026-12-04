@@ -61,8 +61,6 @@ class VCSProviderFactory:
         self,
         url: str,
         provider_type: Provider | None = None,
-        *,
-        ssl_verify: bool = True,
     ) -> tuple[VCSApiProtocol, str]:
         """Create VCS API client with rate limiting.
 
@@ -103,9 +101,7 @@ class VCSProviderFactory:
             token=self._token,
             timeout=provider_config.api_timeout,
             hooks=Hooks(retry_config=DEFAULT_RETRY_CONFIG),
-            provider_settings=self._build_provider_settings(
-                provider_config, ssl_verify=ssl_verify
-            ),
+            provider_settings=self._build_provider_settings(provider_config),
         )
 
         return api_client, provider.type.value
@@ -113,8 +109,6 @@ class VCSProviderFactory:
     @staticmethod
     def _build_provider_settings(
         provider_config: GitHubProviderConfig | GitLabProviderConfig,
-        *,
-        ssl_verify: bool = True,
     ) -> GitHubProviderSettings | GitLabProviderSettings:
         """Build provider-specific settings."""
         match provider_config:
@@ -123,6 +117,6 @@ class VCSProviderFactory:
                     github_api_url=provider_config.api_url,
                 )
             case GitLabProviderConfig():
-                return GitLabProviderSettings(ssl_verify=ssl_verify)
+                return GitLabProviderSettings()
             case _:
                 raise ValueError(f"Unsupported provider config: {provider_config}")

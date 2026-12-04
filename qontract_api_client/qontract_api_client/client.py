@@ -451,30 +451,6 @@ async def gitlab_members_task_status(
     return result
 
 
-@client.post("/api/v1/integrations/gitlab-owners/reconcile")
-async def gitlab_owners(
-    result: schemas.GitlabOwnersTaskResponse, data: schemas.GitlabOwnersReconcileRequest
-) -> schemas.GitlabOwnersTaskResponse:
-    """Gitlab Owners
-
-    Queue a gitlab-owners reconciliation task.
-    """
-    return result
-
-
-@client.get("/api/v1/integrations/gitlab-owners/reconcile/{task_id}")
-async def gitlab_owners_task_status(
-    result: schemas.GitlabOwnersTaskResult,
-    task_id: str,
-    timeout: int | None = None,
-) -> schemas.GitlabOwnersTaskResult:
-    """Gitlab Owners Task Status
-
-    Retrieve a gitlab-owners reconciliation result.
-    """
-    return result
-
-
 @client.post("/api/v1/integrations/gitlab-projects/reconcile")
 async def gitlab_projects(
     result: schemas.GitlabProjectsTaskResponse,
