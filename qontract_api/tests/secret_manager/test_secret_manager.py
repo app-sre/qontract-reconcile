@@ -81,14 +81,13 @@ def test_latest_reads_share_version_zero_cache_without_using_version_one(
     pinned = FakeSecret(field="token", version=1)
     omitted = FakeSecret(field="token")
     explicit_latest = FakeSecret(field="token", version=0)
-    cache.set(f"secret:{pinned.url}:{pinned.path}:{pinned.field}:1", "old-latest")
     cache_set = mocker.spy(cache, "set")
     backend.read.side_effect = ["version-1", "current", "rotated"]
 
     assert manager.read(pinned) == "version-1"
     assert manager.read(omitted) == "current"
     assert manager.read(explicit_latest) == "current"
-    latest_key = manager._cache_key(omitted)
+    latest_key = f"secret:{omitted.url}:{omitted.path}:token:0"
     cache_set.assert_called_with(latest_key, "current", 5)
 
     cache.delete(latest_key)
@@ -105,7 +104,7 @@ def test_latest_reads_share_version_zero_cache_without_using_version_one(
 def test_write_calls_backend_and_invalidates_cache(
     manager: SecretManager, cache: InMemoryCacheBackend, backend: MagicMock
 ) -> None:
-    secret = FakeSecret(version=1)
+    secret = FakeSecret()
     cache_key = manager._cache_key(secret)
     cache.set(cache_key, "stale-value")
 
@@ -128,7 +127,7 @@ def test_write_does_not_invalidate_cache_on_backend_error(
     manager: SecretManager, cache: InMemoryCacheBackend, backend: MagicMock
 ) -> None:
     """A failed backend write must not clear a still-valid cache entry."""
-    secret = FakeSecret(version=1)
+    secret = FakeSecret()
     cache_key = manager._cache_key(secret)
     cache.set(cache_key, "stale-value")
     backend.write.side_effect = RuntimeError("boom")
@@ -142,7 +141,7 @@ def test_write_does_not_invalidate_cache_on_backend_error(
 def test_delete_calls_backend_and_invalidates_cache(
     manager: SecretManager, cache: InMemoryCacheBackend, backend: MagicMock
 ) -> None:
-    secret = FakeSecret(version=1)
+    secret = FakeSecret()
     cache_key = manager._cache_key(secret)
     cache.set(cache_key, "stale-value")
 
@@ -156,7 +155,7 @@ def test_delete_calls_backend_and_invalidates_cache(
 def test_delete_does_not_invalidate_cache_on_backend_error(
     manager: SecretManager, cache: InMemoryCacheBackend, backend: MagicMock
 ) -> None:
-    secret = FakeSecret(version=1)
+    secret = FakeSecret()
     cache_key = manager._cache_key(secret)
     cache.set(cache_key, "stale-value")
     backend.delete.side_effect = RuntimeError("boom")

@@ -172,7 +172,7 @@ class TestVaultSecretBackendRead:
         self.mock_client.secrets.kv.v2.read_secret_version.assert_called_once_with(
             path="workspace-1/token",
             mount_point="secret",
-            version=0,
+            version=None,
         )
 
     def test_read_with_field_parameter(self) -> None:
@@ -194,7 +194,7 @@ class TestVaultSecretBackendRead:
         self.mock_client.secrets.kv.v2.read_secret_version.assert_called_once_with(
             path="account1/creds",
             mount_point="secret",
-            version=0,
+            version=None,
         )
 
     def test_read_with_version_parameter(self) -> None:
@@ -351,7 +351,7 @@ class TestVaultSecretBackendReadAll:
         self.mock_client.secrets.kv.v2.read_secret_version.assert_called_once_with(
             path="account1/creds",
             mount_point="secret",
-            version=0,
+            version=None,
         )
 
     def test_read_all_with_version(self) -> None:
@@ -896,7 +896,7 @@ class TestVaultSecretBackendCustomMountPoint:
             mock_client.secrets.kv.v2.read_secret_version.assert_called_once_with(
                 path="workspace-1/token",
                 mount_point="app-sre-secrets",
-                version=0,
+                version=None,
             )
 
 
