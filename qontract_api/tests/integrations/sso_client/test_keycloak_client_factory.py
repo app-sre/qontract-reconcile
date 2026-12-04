@@ -8,6 +8,7 @@ Both must resolve to a working KeycloakApi.
 
 from unittest.mock import MagicMock, patch
 
+from qontract_api.config import Settings
 from qontract_api.integrations.sso_client.domain import KeycloakInstanceSecret
 from qontract_api.integrations.sso_client.keycloak_client_factory import (
     build_keycloak_instances,
@@ -39,10 +40,15 @@ def test_rotation_format_secret_resolves_current_iat_token() -> None:
     with patch(
         "qontract_api.integrations.sso_client.keycloak_client_factory.KeycloakApi"
     ) as mock_api:
-        build_keycloak_instances([_secret(field=None)], MagicMock(), secret_manager)
+        build_keycloak_instances(
+            [_secret(field=None)], MagicMock(), secret_manager, Settings()
+        )
 
     mock_api.assert_called_once_with(
-        url=ISSUER_URL, initial_access_token="rotation-token", require_https=True
+        url=ISSUER_URL,
+        initial_access_token="rotation-token",
+        require_https=True,
+        proxy=None,
     )
 
 
@@ -53,8 +59,35 @@ def test_plain_format_secret_resolves_token() -> None:
     with patch(
         "qontract_api.integrations.sso_client.keycloak_client_factory.KeycloakApi"
     ) as mock_api:
-        build_keycloak_instances([_secret(field="token")], MagicMock(), secret_manager)
+        build_keycloak_instances(
+            [_secret(field="token")], MagicMock(), secret_manager, Settings()
+        )
 
     mock_api.assert_called_once_with(
-        url=ISSUER_URL, initial_access_token="plain-token", require_https=True
+        url=ISSUER_URL,
+        initial_access_token="plain-token",
+        require_https=True,
+        proxy=None,
+    )
+
+
+def test_configured_proxy_is_passed_to_keycloak_api() -> None:
+    secret_manager = MagicMock()
+    secret_manager.read_all.return_value = {"token": "plain-token"}
+
+    with patch(
+        "qontract_api.integrations.sso_client.keycloak_client_factory.KeycloakApi"
+    ) as mock_api:
+        build_keycloak_instances(
+            [_secret(field="token")],
+            MagicMock(),
+            secret_manager,
+            Settings(keycloak_proxy_url="http://squid.example.com:3128"),
+        )
+
+    mock_api.assert_called_once_with(
+        url=ISSUER_URL,
+        initial_access_token="plain-token",
+        require_https=True,
+        proxy="http://squid.example.com:3128",
     )

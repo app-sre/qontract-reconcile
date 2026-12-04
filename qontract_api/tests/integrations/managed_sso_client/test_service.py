@@ -7,6 +7,7 @@ from qontract_utils.keycloak_api import (
     ManagedKeycloakClient,
     ManagedKeycloakProtocolMapper,
 )
+from qontract_utils.keycloak_api.client import KeycloakDeleteUnauthorizedError
 from qontract_utils.secret_reader import SecretNotFoundError
 from structlog.testing import capture_logs
 
@@ -1057,7 +1058,10 @@ def test_delete_builds_throwaway_client_when_realm_absent_from_keycloak_instance
 
     assert result.status == TaskStatus.SUCCESS
     mock_api_cls.assert_called_once_with(
-        url=management.issuer, initial_access_token="", require_https=True
+        url=management.issuer,
+        initial_access_token="",
+        require_https=True,
+        proxy=None,
     )
     mock_api_cls.return_value.delete_client.assert_called_once_with(
         client_id="my-app-old-bot", registration_access_token="reg-token"
@@ -1065,29 +1069,33 @@ def test_delete_builds_throwaway_client_when_realm_absent_from_keycloak_instance
     mock_api_cls.return_value.close.assert_called_once()
 
 
-def test_delete_treats_404_as_already_deleted(
+def test_delete_unauthorized_keeps_secrets(
     service: ManagedSsoClientService,
     mock_secret_manager: MagicMock,
     mock_keycloak: MagicMock,
 ) -> None:
-    import httpx2
+    """KeycloakDeleteUnauthorizedError must keep the vault secrets.
 
+    Raised when Keycloak answers 401 and the client provably still exists
+    (stale registration access token). The vault secrets must survive so the
+    client can be reconciled again once the token issue is resolved -
+    deleting the secrets here orphans the Keycloak client.
+    """
     management = _management("my-app-old-bot")
     mock_secret_manager.list.return_value = ["my-app-old-bot"]
     mock_secret_manager.read_all.return_value = management.model_dump()
-    response = MagicMock()
-    response.status_code = httpx2.codes.NOT_FOUND
-    mock_keycloak.delete_client.side_effect = httpx2.HTTPStatusError(
-        "not found", request=MagicMock(), response=response
+    mock_keycloak.delete_client.side_effect = KeycloakDeleteUnauthorizedError(
+        "Keycloak refused to delete client 'my-app-old-bot' with 401 "
+        "Unauthorized while the client still exists"
     )
 
     result = service.reconcile([], dry_run=False)
 
-    assert result.status == TaskStatus.SUCCESS
-    assert mock_secret_manager.delete.call_count == 2
+    assert result.status == TaskStatus.FAILED
+    mock_secret_manager.delete.assert_not_called()
 
 
-def test_delete_reraises_non_404_401_errors(
+def test_delete_reraises_other_errors(
     service: ManagedSsoClientService,
     mock_secret_manager: MagicMock,
     mock_keycloak: MagicMock,

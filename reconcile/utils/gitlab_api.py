@@ -22,6 +22,8 @@ from gitlab import (
     Gitlab,
     GitlabCreateError,
     GitlabGetError,
+    GitlabListError,
+    GitlabOperationError,
 )
 from gitlab.const import (
     DEVELOPER_ACCESS,
@@ -30,6 +32,7 @@ from gitlab.const import (
     OWNER_ACCESS,
     REPORTER_ACCESS,
     AccessLevel,
+    PipelineStatus,
 )
 from gitlab.v4.objects import (
     CurrentUser,
@@ -84,6 +87,10 @@ def ensure_branch_prefix(branch_name: str) -> str:
     return f"{BRANCH_NAME_PREFIX}{branch_name}"
 
 
+class PermanentProjectHookLookupError(GitlabOperationError):
+    """A project hook lookup that cannot be fixed by retrying."""
+
+
 class MRState:
     """
     Data class to help users selecting the correct Merge Request state.
@@ -126,6 +133,54 @@ class Comment:
     body: str
     created_at: str
     note: ProjectMergeRequestNote | None = None
+
+
+_WORST_PIPELINE_STATUS_SEVERITY = 2
+
+_PIPELINE_STATUS_SEVERITY: dict[PipelineStatus, int] = {
+    PipelineStatus.SUCCESS: 0,
+    PipelineStatus.RUNNING: 1,
+    PipelineStatus.PENDING: 1,
+}
+
+
+def pipeline_status_severity(status: Any) -> int:
+    """Ranking used to compare pipeline statuses: SUCCESS < RUNNING/PENDING < any other."""
+    return _PIPELINE_STATUS_SEVERITY.get(status, _WORST_PIPELINE_STATUS_SEVERITY)
+
+
+def usable_sha_status(pipelines: list[Any], sha: str) -> Any:
+    """Worst status among every usable (non-skipped, non-push) pipeline at this sha.
+
+    A native GitLab pipeline and an external one (Jenkins, Konflux, ...) can
+    both report for the same sha. Returning the first match in whatever order
+    the API happened to return is order-dependent and unsafe: a lighter
+    pipeline reporting SUCCESS first could mask a real failure reported by
+    another pipeline for the same commit. Require every matching pipeline to
+    agree (treat any non-SUCCESS as the result) before this sha counts as
+    usable.
+
+    FAILED outranks every other status sharing the worst severity tier
+    (canceled, unrecognized), and CANCELED outranks the unrecognized ones:
+    max() keeps the first item of the maximal key, so without these rules
+    a canceled or manual pipeline listed before a failed one would mask
+    the failure, and row order could flip consumers that treat canceled
+    and unrecognized statuses differently (e.g. the OMM member eject).
+    """
+    statuses = [
+        getattr(p, "status", None)
+        for p in pipelines
+        if getattr(p, "sha", None) == sha
+        and getattr(p, "status", None) != PipelineStatus.SKIPPED
+        and getattr(p, "source", None) != "push"
+    ]
+    if not statuses:
+        return None
+    if PipelineStatus.FAILED in statuses:
+        return PipelineStatus.FAILED
+    if PipelineStatus.CANCELED in statuses:
+        return PipelineStatus.CANCELED
+    return max(statuses, key=pipeline_status_severity)
 
 
 class GitLabApi:
@@ -556,6 +611,28 @@ class GitLabApi:
     ) -> None:
         merge_request.notes.create({"body": body})
 
+    def upsert_merge_request_comment(
+        self, merge_request: ProjectMergeRequest, header: str, body: str
+    ) -> None:
+        """Edit the oldest matching note authored by the authenticated user."""
+        existing = min(
+            (
+                comment
+                for comment in self.get_merge_request_comments(merge_request)
+                if comment.note is not None
+                and comment.username == self.user.username
+                and comment.body.partition("\n")[0] == header
+            ),
+            key=attrgetter("created_at", "id"),
+            default=None,
+        )
+        body = body.rstrip()
+        if existing is None:
+            self.add_comment_to_merge_request(merge_request, body)
+        elif existing.body != body and existing.note is not None:
+            existing.note.body = body
+            existing.note.save()
+
     def create_label(self, label_text: str, label_color: str) -> None:
         self.project.labels.create({"name": label_text, "color": label_color})
 
@@ -633,12 +710,22 @@ class GitLabApi:
             return None
         return user[0]
 
-    @retry()
+    @retry(no_retry_exceptions=(PermanentProjectHookLookupError,))
     def get_project_hooks(self, repo_url: str) -> list[ProjectHook]:
-        p = self.get_project(repo_url)
-        if p is None:
-            return []
-        return p.hooks.list(per_page=100, get_all=True)
+        repo = repo_url.removeprefix(self.server).strip("/")
+        # A failed project lookup must not look like an empty hook list: callers
+        # would create every desired hook again during a GitLab API outage.
+        try:
+            p = self.gl.projects.get(repo)
+            return p.hooks.list(per_page=100, get_all=True)
+        except (GitlabGetError, GitlabListError) as e:
+            if e.response_code not in {403, 404}:
+                raise
+            raise PermanentProjectHookLookupError(
+                e.error_message,
+                response_code=e.response_code,
+                response_body=e.response_body,
+            ) from e
 
     def create_project_hook(self, repo_url: str, data: Mapping) -> None:
         p = self.get_project(repo_url)

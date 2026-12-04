@@ -1,0 +1,22 @@
+# qenerate: plugin=pydantic_v2
+
+query SlackWebhooks {
+  slack_workspaces: slack_workspaces_v1 {
+    name
+    incomingWebhooks {
+      channel
+      targets {
+        type
+        ... on SlackWorkspaceIncomingWebhookVaultSecretTarget_v1 {
+          path
+          field
+        }
+        ... on SlackWorkspaceIncomingWebhookHcpTerraformVariableSetTarget_v1 {
+          project
+          name
+          variable
+        }
+      }
+    }
+  }
+}

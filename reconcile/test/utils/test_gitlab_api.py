@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock, create_autospec
 
 import pytest
-from gitlab.exceptions import GitlabGetError
+from gitlab.const import PipelineStatus
+from gitlab.exceptions import GitlabGetError, GitlabListError
 from gitlab.v4.objects import (
     CurrentUser,
     Group,
@@ -41,7 +42,13 @@ from gitlab.v4.objects import (
 )
 from requests.exceptions import ConnectTimeout
 
-from reconcile.utils.gitlab_api import Assignment, Comment, GitLabApi
+from reconcile.utils.gitlab_api import (
+    Assignment,
+    Comment,
+    GitLabApi,
+    PermanentProjectHookLookupError,
+    usable_sha_status,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -95,6 +102,61 @@ def mocked_gitlab_api(
     """creates a gitlab api instance where the internal gitlab client
     is replaced with a mock"""
     return GitLabApi(instance, project_id=1)
+
+
+def test_get_project_hooks_fails_closed_when_project_lookup_is_degraded(
+    mocked_gitlab_api: GitLabApi,
+    mocked_gl: Mock,
+    patch_sleep: None,
+) -> None:
+    mocked_gl.projects.get.reset_mock()
+    mocked_gl.projects.get.side_effect = GitlabGetError(
+        "too many requests", response_code=429
+    )
+
+    with pytest.raises(GitlabGetError, match="too many requests"):
+        mocked_gitlab_api.get_project_hooks("http://some-url/group/project")
+    assert mocked_gl.projects.get.call_count == 3
+
+
+@pytest.mark.parametrize("response_code", [403, 404])
+def test_get_project_hooks_does_not_retry_permanent_lookup_errors(
+    response_code: int,
+    mocked_gitlab_api: GitLabApi,
+    mocked_gl: Mock,
+    patch_sleep: None,
+) -> None:
+    mocked_gl.projects.get.reset_mock()
+    mocked_gl.projects.get.side_effect = GitlabGetError(
+        "project unavailable", response_code=response_code
+    )
+
+    with pytest.raises(PermanentProjectHookLookupError) as exc_info:
+        mocked_gitlab_api.get_project_hooks("http://some-url/group/project")
+
+    assert exc_info.value.response_code == response_code
+    mocked_gl.projects.get.assert_called_once()
+
+
+@pytest.mark.parametrize("response_code", [403, 404])
+def test_get_project_hooks_does_not_retry_permanent_list_errors(
+    response_code: int,
+    mocked_gitlab_api: GitLabApi,
+    mocked_gl: Mock,
+    patch_sleep: None,
+) -> None:
+    mocked_gl.projects.get.reset_mock()
+    hooks_list = mocked_gl.projects.get.return_value.hooks.list
+    hooks_list.side_effect = GitlabListError(
+        "hooks unavailable", response_code=response_code
+    )
+
+    with pytest.raises(PermanentProjectHookLookupError) as exc_info:
+        mocked_gitlab_api.get_project_hooks("http://some-url/group/project")
+
+    assert exc_info.value.response_code == response_code
+    mocked_gl.projects.get.assert_called_once()
+    hooks_list.assert_called_once()
 
 
 def test_gitlab_api_init(
@@ -293,6 +355,41 @@ def test_add_comment_to_merge_request() -> None:
     mr.notes.create.assert_called_once_with({
         "body": body,
     })
+
+
+def test_upsert_merge_request_comment_preserves_note(
+    mocked_gitlab_api: GitLabApi,
+) -> None:
+    mocked_gitlab_api.user.username = "bot"
+    mr = create_autospec(ProjectMergeRequest)
+    mr.notes = create_autospec(ProjectMergeRequestNoteManager)
+
+    def make_note(note_id: int, username: str) -> Mock:
+        note = create_autospec(ProjectMergeRequestNote)
+        note.id = note_id
+        note.author = {"username": username}
+        note.system = False
+        note.body = "Coverage\n\nOriginal"
+        note.created_at = f"2026-01-0{note_id}T00:00:00Z"
+        return note
+
+    other_author = make_note(1, "reviewer")
+    original_note = make_note(2, "bot")
+    newer_note = make_note(3, "bot")
+    mr.notes.list.return_value = [newer_note, original_note, other_author]
+
+    mocked_gitlab_api.upsert_merge_request_comment(
+        mr, "Coverage", "Coverage\n\nUpdated"
+    )
+    mocked_gitlab_api.upsert_merge_request_comment(
+        mr, "Coverage", "Coverage\n\nUpdated\n"
+    )
+
+    assert original_note.body == "Coverage\n\nUpdated"
+    original_note.save.assert_called_once_with()
+    other_author.save.assert_not_called()
+    newer_note.save.assert_not_called()
+    mr.notes.create.assert_not_called()
 
 
 def test_get_merge_request_comments() -> None:
@@ -929,3 +1026,131 @@ def test_commit_methods_add_branch_prefix(
     assert project.commits.create.call_args.args[0]["branch"] == (
         "qontract-reconcile-app-interface-reporter-abc123"
     )
+
+
+# --- usable_sha_status: multiple usable pipelines for the same sha ---
+
+
+def _pipeline(
+    status: str,
+    sha: str,
+    *,
+    source: str = "external",
+) -> Mock:
+    pipeline = create_autospec(ProjectMergeRequestPipeline, status=status)
+    pipeline.sha = sha
+    pipeline.source = source
+    return pipeline
+
+
+def test_usable_sha_status_single_pipeline_returns_its_status() -> None:
+    pipelines = [_pipeline(PipelineStatus.SUCCESS, "sha1", source="external")]
+    assert usable_sha_status(pipelines, "sha1") == PipelineStatus.SUCCESS
+
+
+def test_usable_sha_status_all_success_returns_success() -> None:
+    """A native GitLab pipeline and an external one (Jenkins) both reporting
+    for the same sha, both SUCCESS: the sha is usable."""
+    pipelines = [
+        _pipeline(PipelineStatus.SUCCESS, "sha1", source="merge_request_event"),
+        _pipeline(PipelineStatus.SUCCESS, "sha1", source="external"),
+    ]
+    assert usable_sha_status(pipelines, "sha1") == PipelineStatus.SUCCESS
+
+
+def test_usable_sha_status_requires_all_matching_pipelines_to_succeed() -> None:
+    """Regression guard: a native GitLab pipeline reporting SUCCESS must not
+    mask a real failure from another pipeline (e.g. external Jenkins/Konflux)
+    for the same sha. Returning the first match, as this function used to,
+    is order-dependent and unsafe."""
+    pipelines = [
+        _pipeline(PipelineStatus.SUCCESS, "sha1", source="merge_request_event"),
+        _pipeline(PipelineStatus.FAILED, "sha1", source="external"),
+    ]
+    assert usable_sha_status(pipelines, "sha1") == PipelineStatus.FAILED
+
+
+def test_usable_sha_status_result_is_order_independent() -> None:
+    """Same two pipelines as above, reversed order: the result must not
+    change depending on which one the API happened to list first."""
+    pipelines = [
+        _pipeline(PipelineStatus.FAILED, "sha1", source="external"),
+        _pipeline(PipelineStatus.SUCCESS, "sha1", source="merge_request_event"),
+    ]
+    assert usable_sha_status(pipelines, "sha1") == PipelineStatus.FAILED
+
+
+def test_usable_sha_status_running_does_not_mask_failure() -> None:
+    pipelines = [
+        _pipeline(PipelineStatus.RUNNING, "sha1", source="merge_request_event"),
+        _pipeline(PipelineStatus.FAILED, "sha1", source="external"),
+    ]
+    assert usable_sha_status(pipelines, "sha1") == PipelineStatus.FAILED
+
+
+def test_usable_sha_status_success_does_not_mask_running() -> None:
+    """A still-running pipeline must not be shadowed by another, already-
+    successful one for the same sha - merging must still wait."""
+    pipelines = [
+        _pipeline(PipelineStatus.SUCCESS, "sha1", source="merge_request_event"),
+        _pipeline(PipelineStatus.RUNNING, "sha1", source="external"),
+    ]
+    assert usable_sha_status(pipelines, "sha1") == PipelineStatus.RUNNING
+
+
+def test_usable_sha_status_failed_outranks_canceled() -> None:
+    """FAILED and CANCELED share the worst severity tier and max() keeps the
+    first item of the maximal key: without an explicit tie-break, a canceled
+    pipeline listed before a failed one would mask the failure for consumers
+    that treat the two differently."""
+    pipelines = [
+        _pipeline(PipelineStatus.CANCELED, "sha1", source="merge_request_event"),
+        _pipeline(PipelineStatus.FAILED, "sha1", source="external"),
+    ]
+    assert usable_sha_status(pipelines, "sha1") == PipelineStatus.FAILED
+
+
+def test_usable_sha_status_failed_outranks_canceled_reversed_order() -> None:
+    pipelines = [
+        _pipeline(PipelineStatus.FAILED, "sha1", source="external"),
+        _pipeline(PipelineStatus.CANCELED, "sha1", source="merge_request_event"),
+    ]
+    assert usable_sha_status(pipelines, "sha1") == PipelineStatus.FAILED
+
+
+def test_usable_sha_status_failed_outranks_unrecognized_status() -> None:
+    """Unrecognized statuses (manual, scheduled, ...) also share the worst
+    severity tier and must not mask a failure either."""
+    pipelines = [
+        _pipeline("manual", "sha1", source="merge_request_event"),
+        _pipeline(PipelineStatus.FAILED, "sha1", source="external"),
+    ]
+    assert usable_sha_status(pipelines, "sha1") == PipelineStatus.FAILED
+
+
+def test_usable_sha_status_failed_outranks_unrecognized_status_reversed() -> None:
+    pipelines = [
+        _pipeline(PipelineStatus.FAILED, "sha1", source="external"),
+        _pipeline("manual", "sha1", source="merge_request_event"),
+    ]
+    assert usable_sha_status(pipelines, "sha1") == PipelineStatus.FAILED
+
+
+def test_usable_sha_status_canceled_outranks_unrecognized_status() -> None:
+    """CANCELED and unrecognized statuses (manual, scheduled, ...) share the
+    worst severity tier below FAILED: without a tie-break, row order decides
+    between them, and consumers that treat them differently (the OMM member
+    eject) would flip on API row order."""
+    pipelines = [
+        _pipeline("manual", "sha1", source="merge_request_event"),
+        _pipeline(PipelineStatus.CANCELED, "sha1", source="external"),
+    ]
+    assert usable_sha_status(pipelines, "sha1") == PipelineStatus.CANCELED
+
+
+def test_usable_sha_status_canceled_outranks_unrecognized_status_reversed() -> None:
+    pipelines = [
+        _pipeline(PipelineStatus.CANCELED, "sha1", source="external"),
+        _pipeline("manual", "sha1", source="merge_request_event"),
+    ]
+    assert usable_sha_status(pipelines, "sha1") == PipelineStatus.CANCELED
