@@ -742,35 +742,122 @@ def test_get_latest_commit_created_at_without_commits(
     assert gitlab_api.get_latest_commit_created_at(7) is None
 
 
-def test_get_changed_paths(
+def test_get_changed_paths_uses_paginated_diffs(
     gitlab_api: GitLabRepoApi,
     mock_gitlab_client: MagicMock,
 ) -> None:
-    """Test changed paths include both sides and are deduplicated."""
-    merge_request = _project(mock_gitlab_client).mergerequests.get.return_value
-    merge_request.changes.return_value = {
-        "changes": [
-            {"old_path": "b.txt", "new_path": "c.txt"},
-            {"old_path": "a.txt", "new_path": "b.txt"},
-        ]
-    }
+    """Changed paths include both sides, are deduplicated, and use /diffs."""
+    project = _project(mock_gitlab_client)
+    project.id = 123
+    merge_request = project.mergerequests.get.return_value
+    merge_request.changes_count = "2"
+    mock_gitlab_client.return_value.http_list.return_value = [
+        {"old_path": "b.txt", "new_path": "c.txt"},
+        {"old_path": "a.txt", "new_path": "b.txt"},
+    ]
 
     assert gitlab_api.get_changed_paths(7) == ["a.txt", "b.txt", "c.txt"]
+    mock_gitlab_client.return_value.http_list.assert_called_once_with(
+        "/projects/123/merge_requests/7/diffs",
+        get_all=True,
+        per_page=100,
+    )
 
 
-def test_get_changed_paths_rejects_overflow(
+def test_get_changed_paths_returns_empty_list_for_no_diffs(
     gitlab_api: GitLabRepoApi,
     mock_gitlab_client: MagicMock,
 ) -> None:
-    """A truncated GitLab changes response must not be treated as complete."""
+    """An empty diff list produces no changed paths."""
     merge_request = _project(mock_gitlab_client).mergerequests.get.return_value
-    merge_request.changes.return_value = {
-        "changes": [{"old_path": "a.txt", "new_path": "a.txt"}],
-        "overflow": True,
-    }
+    merge_request.changes_count = "0"
+    mock_gitlab_client.return_value.http_list.return_value = []
+
+    assert gitlab_api.get_changed_paths(7) == []
+
+
+def test_get_changed_paths_rejects_capped_changes_count(
+    gitlab_api: GitLabRepoApi,
+    mock_gitlab_client: MagicMock,
+) -> None:
+    """A capped changes count means the diff list may be incomplete."""
+    merge_request = _project(mock_gitlab_client).mergerequests.get.return_value
+    merge_request.changes_count = "1000+"
+    mock_gitlab_client.return_value.http_list.return_value = [
+        {"old_path": "a.txt", "new_path": "a.txt"},
+    ]
 
     with pytest.raises(ValueError, match="overflow"):
         gitlab_api.get_changed_paths(7)
+
+
+def test_get_changed_paths_rejects_truncated_diffs(
+    gitlab_api: GitLabRepoApi,
+    mock_gitlab_client: MagicMock,
+) -> None:
+    """A diff list shorter than changes_count must not be treated as complete."""
+    merge_request = _project(mock_gitlab_client).mergerequests.get.return_value
+    merge_request.changes_count = "3"
+    mock_gitlab_client.return_value.http_list.return_value = [
+        {"old_path": "a.txt", "new_path": "a.txt"},
+        {"old_path": "b.txt", "new_path": "b.txt"},
+    ]
+
+    with pytest.raises(ValueError, match="truncated"):
+        gitlab_api.get_changed_paths(7)
+
+
+def test_get_changed_paths_rejects_missing_changes_count(
+    gitlab_api: GitLabRepoApi,
+    mock_gitlab_client: MagicMock,
+) -> None:
+    """An unpopulated changes count cannot prove the diff list is complete."""
+    merge_request = _project(mock_gitlab_client).mergerequests.get.return_value
+    merge_request.changes_count = ""
+    mock_gitlab_client.return_value.http_list.return_value = []
+
+    with pytest.raises(ValueError, match="unavailable"):
+        gitlab_api.get_changed_paths(7)
+
+
+def test_get_changed_paths_does_not_retry_validation_errors(
+    gitlab_api: GitLabRepoApi,
+    mock_gitlab_client: MagicMock,
+    enable_retry: None,
+) -> None:
+    """A deterministic overflow error must not be retried."""
+    project = _project(mock_gitlab_client)
+    merge_request = project.mergerequests.get.return_value
+    merge_request.changes_count = "1000+"
+    mock_gitlab_client.return_value.http_list.return_value = [
+        {"old_path": "a.txt", "new_path": "a.txt"},
+    ]
+
+    with pytest.raises(ValueError, match="overflow"):
+        gitlab_api.get_changed_paths(7)
+
+    project.mergerequests.get.assert_called_once_with(7)
+
+
+def test_get_changed_paths_retries_transient_errors(
+    gitlab_api: GitLabRepoApi,
+    mock_gitlab_client: MagicMock,
+    enable_retry: None,
+) -> None:
+    """A non-validation error is still retried."""
+    project = _project(mock_gitlab_client)
+    merge_request = project.mergerequests.get.return_value
+    merge_request.changes_count = "1"
+    project.mergerequests.get.side_effect = [
+        RuntimeError("transient"),
+        merge_request,
+    ]
+    mock_gitlab_client.return_value.http_list.return_value = [
+        {"old_path": "a.txt", "new_path": "a.txt"},
+    ]
+
+    assert gitlab_api.get_changed_paths(7) == ["a.txt"]
+    assert project.mergerequests.get.call_count == 2
 
 
 def test_list_notes_excludes_system_notes(

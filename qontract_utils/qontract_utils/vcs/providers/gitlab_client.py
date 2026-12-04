@@ -14,7 +14,13 @@ import gitlab
 import structlog
 from prometheus_client import Counter, Histogram
 
-from qontract_utils.hooks import NO_RETRY_CONFIG, Hooks, invoke_with_hooks, with_hooks
+from qontract_utils.hooks import (
+    NO_RETRY_CONFIG,
+    Hooks,
+    RetryConfig,
+    invoke_with_hooks,
+    with_hooks,
+)
 from qontract_utils.metrics import DEFAULT_BUCKETS_EXTERNAL_API
 from qontract_utils.user_agent import DEFAULT_USER_AGENT
 from qontract_utils.vcs.models import (
@@ -36,6 +42,10 @@ if TYPE_CHECKING:
 logger = structlog.get_logger(__name__)
 
 _HTTP_NOT_FOUND = 404
+
+# Validation failures are deterministic. Retry transport and server errors,
+# but fail fast on invalid data so each affected merge request is not retried.
+RETRY_EXCEPT_VALUE_ERROR = RetryConfig(on=lambda exc: not isinstance(exc, ValueError))
 
 # Prometheus metrics
 gitlab_request = Counter(
@@ -316,24 +326,42 @@ class GitLabRepoApi:
     @invoke_with_hooks(
         lambda self: GitLabApiCallContext(
             method="get_changed_paths", repo_url=self.repo_url
-        )
+        ),
+        retry_config=RETRY_EXCEPT_VALUE_ERROR,
     )
     def get_changed_paths(self, iid: int) -> list[str]:
-        """Return the files changed by a merge request."""
-        response = self._merge_request(iid).changes()
-        if not isinstance(response, dict):
-            raise TypeError("Unexpected merge request changes response")
-        if response.get("overflow"):
+        """Return the files changed by a merge request.
+
+        The ``/changes`` endpoint is deprecated. Use the paginated ``/diffs``
+        endpoint instead, but still fail closed when GitLab limits the result.
+        """
+        merge_request = self._merge_request(iid)
+        diffs = self._gitlab.http_list(
+            f"/projects/{self._project.id}/merge_requests/{iid}/diffs",
+            get_all=True,
+            per_page=100,
+        )
+
+        changes_count = merge_request.changes_count
+        if changes_count == "1000+":
             raise ValueError(
-                f"GitLab changes overflow: truncated changed paths for merge "
+                "GitLab changes overflow: changes count is capped for merge "
                 f"request {iid}"
             )
+        if not changes_count:
+            raise ValueError(
+                f"GitLab changes count is unavailable for merge request {iid}"
+            )
+        if len(diffs) < int(changes_count):
+            raise ValueError(
+                "GitLab changes truncated: /diffs returned "
+                f"{len(diffs)} of {changes_count} changes for merge request {iid}"
+            )
 
-        changes = response["changes"]
         paths: set[str] = set()
-        for change in changes:
-            paths.add(change["old_path"])
-            paths.add(change["new_path"])
+        for diff in diffs:
+            paths.add(diff["old_path"])
+            paths.add(diff["new_path"])
         return sorted(paths)
 
     @invoke_with_hooks(

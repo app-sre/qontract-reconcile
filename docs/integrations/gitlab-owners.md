@@ -57,6 +57,10 @@ performs these steps:
   a default branch, such as archived or empty projects, are skipped.
 * Builds and caches the recursive OWNERS map keyed by that commit SHA.
 * Lists open merge requests, changed paths, commits, and notes.
+* Reads changed paths from GitLab's paginated `/diffs` endpoint. A capped
+  `changes_count` of `1000+`, an unpopulated count, or a diff list shorter than
+  the count is an error, so approval is never calculated from a partial path
+  list.
 * Computes approval status and the report for each merge request.
 * Applies label and comment actions when `dry_run` is false.
 
@@ -133,6 +137,9 @@ edits merge request content.
   approval.
 * A changed path with no approvers in any OWNERS file is never auto-approved,
   and its label is removed if present.
+* If planning a merge request fails and `bot/approved` is present, a label
+  removal is planned so a stale approval cannot be consumed. The task still
+  reports the error.
 * The Unleash toggle `gitlab-owners-api-enabled` stops all reconciliation when
   set to false.
 
@@ -148,7 +155,8 @@ edits merge request content.
 * Recursive OWNERS maps use `vcs:owners_map:<repo_url>:<commit_sha>` with a
   12-hour default TTL.
 * Group membership uses `gitlab:<url>:group:<name>:members` with a one-hour
-  default TTL.
+  default TTL for group administration. Approval checks bypass the member cache
+  and read the current membership.
 * Missing groups use `gitlab:<url>:group:<name>:exists` with a ten-minute
   default TTL.
 * Merge request state is never cached.
@@ -207,11 +215,13 @@ Solution: check the posted report, the path's OWNERS chain, and the
 
 Symptom: a new group member's LGTM is ignored.
 
-Cause: group membership is cached for one hour.
+Cause: the LGTM author is not a current member of the configured approver group,
+or the group is still negative-cached as missing.
 
-Solution: wait for the cache TTL or flush the group members cache key. The TTL
-bounds only the cache contribution to approval delay. Reconciliation
-scheduling, queue wait, and task execution add to it. Choose a TTL that keeps
+Solution: check the current group membership in GitLab. Approval checks refresh
+member lists, but a missing group can remain negative-cached for ten minutes.
+Reconciliation scheduling, queue wait, and task execution also add to approval
+delay. Choose a TTL that keeps
 the cache contribution within the overall approval-delay target.
 
 To size the cost of a shorter TTL, use

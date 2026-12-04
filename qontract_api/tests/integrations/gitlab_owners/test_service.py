@@ -52,6 +52,7 @@ class FakeVcsClient:
         merge_requests: list[MergeRequest] | None = None,
         commit_times: dict[int, datetime | None] | None = None,
         changed_paths: dict[int, list[str]] | None = None,
+        changed_paths_error: Exception | None = None,
         notes: dict[int, list[MergeRequestNote]] | None = None,
         default_branch: str | None = "main",
         commit_sha: str | None = "abc123",
@@ -68,6 +69,7 @@ class FakeVcsClient:
         self.changed_paths = changed_paths or {
             mr.iid: ["src/main.py"] for mr in self.merge_requests
         }
+        self.changed_paths_error = changed_paths_error
         self.notes = notes or {}
         self.mutations: list[tuple[Any, ...]] = []
 
@@ -103,6 +105,8 @@ class FakeVcsClient:
         return self.commit_times.get(iid)
 
     def get_changed_paths(self, iid: int) -> list[str]:
+        if self.changed_paths_error is not None:
+            raise self.changed_paths_error
         return self.changed_paths.get(iid, [])
 
     def list_notes(self, iid: int) -> list[MergeRequestNote]:
@@ -279,6 +283,62 @@ def test_unapproved_merge_request_removes_label_and_comments() -> None:
     assert comment.body.startswith(REPORT)
     assert ("remove_label", 1, APPROVED_LABEL) in client.mutations
     assert any(mutation[0] == "create_note" for mutation in client.mutations)
+
+
+def test_planning_error_removes_approval_label() -> None:
+    """A planning failure must not leave a stale approval label."""
+    client = FakeVcsClient(
+        merge_requests=[_mr(labels=[APPROVED_LABEL])],
+        changed_paths_error=ValueError("changes overflow"),
+    )
+
+    result = _service(client).reconcile([_instance()], dry_run=False)
+
+    assert result.status == TaskStatus.FAILED
+    assert "changes overflow" in result.errors[0]
+    assert result.actions == [
+        GitlabOwnersActionRemoveLabel(
+            repo_url="https://gitlab.example.com/group/project",
+            merge_request_iid=1,
+            label=APPROVED_LABEL,
+        )
+    ]
+    assert client.mutations == [("remove_label", 1, APPROVED_LABEL)]
+
+
+def test_planning_error_dry_run_plans_label_removal() -> None:
+    """A dry run shows the fail-closed label removal without mutating GitLab."""
+    client = FakeVcsClient(
+        merge_requests=[_mr(labels=[APPROVED_LABEL])],
+        changed_paths_error=ValueError("changes overflow"),
+    )
+
+    result = _service(client).reconcile([_instance()], dry_run=True)
+
+    assert result.status == TaskStatus.FAILED
+    assert result.actions == [
+        GitlabOwnersActionRemoveLabel(
+            repo_url="https://gitlab.example.com/group/project",
+            merge_request_iid=1,
+            label=APPROVED_LABEL,
+        )
+    ]
+    assert result.applied_actions == []
+    assert client.mutations == []
+
+
+def test_planning_error_without_label_plans_no_action() -> None:
+    """An unlabelled MR needs no fail-closed mutation after a planning error."""
+    client = FakeVcsClient(
+        merge_requests=[_mr()],
+        changed_paths_error=ValueError("changes overflow"),
+    )
+
+    result = _service(client).reconcile([_instance()], dry_run=False)
+
+    assert result.status == TaskStatus.FAILED
+    assert result.actions == []
+    assert client.mutations == []
 
 
 def test_identical_current_report_comment_is_not_duplicated() -> None:

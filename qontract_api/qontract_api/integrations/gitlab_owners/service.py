@@ -251,7 +251,11 @@ class GitlabOwnersService:
                     )
                     logger.exception(message)
                     errors.append(message)
-                    continue
+                    # Fail closed: an existing approval cannot be trusted when
+                    # planning could not establish the current state.
+                    merge_request_actions = self._failed_plan_actions(
+                        merge_request, repo.url
+                    )
 
                 actions.extend(merge_request_actions)
 
@@ -446,6 +450,23 @@ class GitlabOwnersService:
         return [
             GitlabOwnersActionRemoveLabel(
                 repo_url="",
+                merge_request_iid=merge_request.iid,
+                label=APPROVED_LABEL,
+            )
+        ]
+
+    @staticmethod
+    def _failed_plan_actions(
+        merge_request: MergeRequest,
+        repo_url: str,
+    ) -> list[GitlabOwnersAction]:
+        """Fail closed when planning cannot prove the approval is current."""
+        if APPROVED_LABEL not in merge_request.labels:
+            return []
+
+        return [
+            GitlabOwnersActionRemoveLabel(
+                repo_url=repo_url,
                 merge_request_iid=merge_request.iid,
                 label=APPROVED_LABEL,
             )
