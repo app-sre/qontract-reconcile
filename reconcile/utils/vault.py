@@ -240,11 +240,11 @@ class VaultClient:
     def _read_all_v2(
         self, path: str, version: int | None
     ) -> tuple[dict[str, Any], int]:
-        version = 0 if version is None else version
-        if version > 0:
-            return self._read_pinned_v2(path, version)
+        version_number = 0 if version is None else version
+        if version_number > 0:
+            return self._read_pinned_v2(path, version_number)
         # The current version can change between reads on the same client.
-        return self._fetch_all_v2(path, version)
+        return self._fetch_all_v2(path, version_number)
 
     def _fetch_all_v2(self, path: str, version: int) -> tuple[dict[str, Any], int]:
         mount_point, _, read_path = path.partition("/")
