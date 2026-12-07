@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import TYPE_CHECKING
 
 import click
@@ -69,6 +70,7 @@ class VaultSecretInventoryMetric(OverviewBaseMetric, GaugeMetric):
     kv_version: str
     owner_source: str
     classified: str
+    shared: str
 
     @classmethod
     def name(cls) -> str:
@@ -108,6 +110,7 @@ def publish_vault_secret_inventory(
                 kv_version=bucket.kv_version,
                 owner_source=bucket.owner_source,
                 classified=bucket.classified,
+                shared=bucket.shared,
             ),
             count,
         )
@@ -122,11 +125,17 @@ def publish_vault_secret_inventory(
     default=None,
     help="Optional Vault instance address to scope secret inventory metrics.",
 )
+@click.option(
+    "--superuser-role-pattern",
+    default=None,
+    help="Optional regex matching tenant-wide superuser roles to separate from sub-team write owners.",
+)
 def main(
     configfile: str,
     dry_run: bool,
     log_level: str,
     vault_instance: str | None = None,
+    superuser_role_pattern: str | None = None,
 ) -> None:
     init_env(log_level=log_level, config_file=configfile)
     gqlapi = gql.get_api()
@@ -134,8 +143,17 @@ def main(
     publish_tf_repo_inventory(repos)
     onboarding_status = get_onboarding_status(gqlapi)
     publish_onboarding_status_metrics(onboarding_status)
+    compiled_superuser = (
+        re.compile(superuser_role_pattern, re.IGNORECASE)
+        if superuser_role_pattern
+        else None
+    )
     gql_data = query_inventory_data(gqlapi.query)
-    secret_records = build_inventory(gql_data, vault_instance=vault_instance)
+    secret_records = build_inventory(
+        gql_data,
+        vault_instance=vault_instance,
+        superuser_role_pattern=compiled_superuser,
+    )
     publish_vault_secret_inventory(compute_metric_buckets(secret_records))
 
 

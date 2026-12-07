@@ -229,6 +229,7 @@ class SecretRecord:
     owner_source: str
     owner_app_code: str | None
     write_rbac_roles: tuple[str, ...]
+    superuser_write_rbac_roles: tuple[str, ...]
     admin_write_rbac_roles: tuple[str, ...]
     machine_write_roles: tuple[str, ...]
     producer: str
@@ -248,6 +249,7 @@ class SecretInventoryMetricBucket:
     kv_version: str
     owner_source: str
     classified: str
+    shared: str
 
 
 def normalize_instance_key(instance: Mapping[str, Any] | None) -> str:
@@ -444,6 +446,7 @@ def build_inventory(
     *,
     vault_instance: str | None = None,
     admin_role_pattern: re.Pattern[str] = DEFAULT_ADMIN_ROLE_RE,
+    superuser_role_pattern: re.Pattern[str] | None = None,
 ) -> list[SecretRecord]:
     """Join GraphQL Vault RBAC, ER specs, and namespace consumers into SecretRecords."""
     target_inst = vault_instance.rstrip("/") if vault_instance else None
@@ -611,6 +614,7 @@ def build_inventory(
                 er_match = er_path_index.get(vpath[idx:])
 
         human_writers: set[str] = set()
+        superuser_writers: set[str] = set()
         admin_writers: set[str] = set()
         machine_writers: set[str] = set()
         for pkey, rules in policy_rules.items():
@@ -619,6 +623,8 @@ def build_inventory(
             for rname in policy_to_human_roles.get(pkey, ()):
                 if admin_role_pattern.search(rname):
                     admin_writers.add(rname)
+                elif superuser_role_pattern and superuser_role_pattern.search(rname):
+                    superuser_writers.add(rname)
                 else:
                     human_writers.add(rname)
             machine_writers.update(policy_to_machine_roles.get(pkey, ()))
@@ -636,6 +642,9 @@ def build_inventory(
         elif human_writers:
             owners = tuple(sorted(human_writers))
             owner_source = "vault-rbac-write"
+        elif superuser_writers:
+            owners = tuple(sorted(superuser_writers))
+            owner_source = "vault-rbac-superuser-only"
         elif admin_writers:
             owners = tuple(sorted(admin_writers))
             owner_source = "vault-rbac-admin-only"
@@ -685,6 +694,7 @@ def build_inventory(
                 owner_source=owner_source,
                 owner_app_code=owner_app_code,
                 write_rbac_roles=tuple(sorted(human_writers)),
+                superuser_write_rbac_roles=tuple(sorted(superuser_writers)),
                 admin_write_rbac_roles=tuple(sorted(admin_writers)),
                 machine_write_roles=tuple(sorted(machine_writers)),
                 producer=producer,
@@ -735,6 +745,7 @@ def compute_metric_buckets(
             kv_version=r.kv_version,
             owner_source=r.owner_source,
             classified="false" if r.is_opaque_unclassified else "true",
+            shared="true" if r.is_shared_secret else "false",
         )
         counts[bucket] += 1
     return counts
@@ -753,6 +764,7 @@ def to_cli_rows(records: Iterable[SecretRecord]) -> list[dict[str, str]]:
             "owner_source": r.owner_source,
             "producer": r.producer,
             "credential_type": r.credential_type,
+            "consumer_app_count": str(len(consumer_apps)),
             "consumer_apps": ", ".join(consumer_apps),
             "pickup_modes": ", ".join(pickup_modes),
             "gaps": ", ".join(r.gaps) if r.gaps else "none",
@@ -767,6 +779,7 @@ CLI_COLUMNS = [
     "owner_source",
     "producer",
     "credential_type",
+    "consumer_app_count",
     "consumer_apps",
     "pickup_modes",
     "gaps",
@@ -776,7 +789,7 @@ CLI_COLUMNS = [
 def render_markdown_report(
     records: list[SecretRecord], *, vault_instance: str | None = None
 ) -> str:
-    """Render a deterministic Markdown inventory report suitable for GitLab output repos."""
+    """Render a deterministic Markdown inventory report suitable for internal output repos."""
     total_paths = len(records)
     total_refs = sum(len(r.consumers) for r in records)
     shared_count = sum(1 for r in records if r.is_shared_secret)
@@ -793,6 +806,8 @@ def render_markdown_report(
     scope_label = vault_instance or "all configured Vault instances"
     lines = [
         "# Vault Secret Inventory Report",
+        "",
+        "> **Internal use only:** This report catalogs Vault secret paths, owners, and consumers (zero secret values). Publish only to access-controlled internal repositories.",
         "",
         f"**Vault Instance Scope:** `{scope_label}`",
         "",
@@ -829,7 +844,11 @@ def render_markdown_report(
     for mount, cnt in sorted(mount_counts.items(), key=lambda x: (-x[1], x[0])):
         ms = by_mount[mount]
         kv = ms[0].kv_version
-        t_rbac = sum(1 for r in ms if r.owner_source == "vault-rbac-write")
+        t_rbac = sum(
+            1
+            for r in ms
+            if r.owner_source in {"vault-rbac-write", "vault-rbac-superuser-only"}
+        )
         a_rbac = sum(1 for r in ms if r.owner_source == "vault-rbac-admin-only")
         er_cnt = sum(1 for r in ms if r.owner_source == "graphql-er-spec")
         op_cnt = sum(1 for r in ms if r.is_opaque_unclassified)
@@ -837,20 +856,42 @@ def render_markdown_report(
             f"| `{mount}` | {kv} | {cnt} | {t_rbac} | {a_rbac} | {er_cnt} | {op_cnt} ({_pct(op_cnt, cnt)}) |"
         )
 
+    multi_app_shared = sorted(
+        (
+            (r, len({c.app for c in r.consumers}))
+            for r in records
+            if len({c.app for c in r.consumers}) > 1
+        ),
+        key=lambda item: (-item[1], -len(item[0].consumers), item[0].vault_path),
+    )[:20]
+    if multi_app_shared:
+        lines.extend([
+            "",
+            "## Top Shared Secrets (Blast Radius)",
+            "",
+            "| Vault Path | KV | Owner(s) | Consuming Apps | Total Refs | Cred Type |",
+            "| :--- | :---: | :--- | ---: | ---: | :--- |",
+        ])
+        for r, app_count in multi_app_shared:
+            lines.append(
+                f"| `{r.vault_path}` | {r.kv_version} | {', '.join(r.owners)} "
+                f"| {app_count} | {len(r.consumers)} | `{r.credential_type}` |"
+            )
+
     lines.extend([
         "",
         "## Secret Paths",
         "",
-        "| Vault Path | KV | Owner(s) | Owner Source | Producer | Cred Type | Consumers | Gaps |",
-        "| :--- | :---: | :--- | :--- | :--- | :--- | :--- | :--- |",
+        "| Vault Path | KV | Owner(s) | Owner Source | Producer | Cred Type | Consuming Apps | Gaps |",
+        "| :--- | :---: | :--- | :--- | :--- | :--- | ---: | :--- |",
     ])
     for r in records:
         owners_str = ", ".join(r.owners)
-        consumer_apps = ", ".join(sorted({c.app for c in r.consumers}))
+        app_count = len({c.app for c in r.consumers})
         gaps_str = ", ".join(r.gaps) if r.gaps else "none"
         lines.append(
             f"| `{r.vault_path}` | {r.kv_version} | {owners_str} | `{r.owner_source}` "
-            f"| `{r.producer}` | `{r.credential_type}` | {consumer_apps} | {gaps_str} |"
+            f"| `{r.producer}` | `{r.credential_type}` | {app_count} | {gaps_str} |"
         )
 
     return "\n".join(lines) + "\n"

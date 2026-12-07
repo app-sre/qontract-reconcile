@@ -3144,6 +3144,11 @@ def systems_and_tools(ctx: click.Context) -> None:
     help="Scope Vault policies and mounts to one Vault instance address (e.g. https://vault.devshift.net).",
 )
 @click.option(
+    "--superuser-role-pattern",
+    default=None,
+    help="Optional regex matching tenant-wide superuser roles to separate from sub-team write owners.",
+)
+@click.option(
     "--app",
     default=None,
     help="Filter to secrets owned or consumed by the specified app.",
@@ -3163,6 +3168,7 @@ def systems_and_tools(ctx: click.Context) -> None:
 def secret_inventory(
     ctx: click.Context,
     vault_instance: str | None,
+    superuser_role_pattern: str | None,
     app: str | None,
     mount: str | None,
     only_gaps: bool,
@@ -3175,8 +3181,17 @@ def secret_inventory(
         to_cli_rows,
     )
 
+    compiled_superuser = (
+        re.compile(superuser_role_pattern, re.IGNORECASE)
+        if superuser_role_pattern
+        else None
+    )
     gql_data = query_inventory_data(gql.get_api().query)
-    records = build_inventory(gql_data, vault_instance=vault_instance)
+    records = build_inventory(
+        gql_data,
+        vault_instance=vault_instance,
+        superuser_role_pattern=compiled_superuser,
+    )
     filtered = filter_inventory(records, app=app, mount=mount, only_gaps=only_gaps)
     print_output(ctx.obj["options"], to_cli_rows(filtered), CLI_COLUMNS)
 

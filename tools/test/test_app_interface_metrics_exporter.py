@@ -39,6 +39,7 @@ def secret_inventory_buckets() -> Counter[SecretInventoryMetricBucket]:
             kv_version="kv-v2",
             owner_source="vault-rbac-write",
             classified="false",
+            shared="false",
         ): 3,
     })
 
@@ -93,6 +94,7 @@ def test_app_interface_metrics_exporter_main(
             kv_version="kv-v2",
             owner_source="vault-rbac-write",
             classified="false",
+            shared="false",
         ),
         3,
     )

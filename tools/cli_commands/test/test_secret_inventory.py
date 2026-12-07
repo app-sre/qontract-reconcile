@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from tools.cli_commands.secret_inventory import (
@@ -345,6 +346,7 @@ def test_filter_metrics_rows_and_markdown() -> None:
                 kv_version="kv-v2",
                 owner_source="vault-rbac-write",
                 classified="false",
+                shared="false",
             )
         ]
         == 1
@@ -356,6 +358,19 @@ def test_filter_metrics_rows_and_markdown() -> None:
                 kv_version="kv-v1",
                 owner_source="graphql-er-spec",
                 classified="true",
+                shared="false",
+            )
+        ]
+        == 1
+    )
+    assert (
+        buckets[
+            SecretInventoryMetricBucket(
+                mount="app-sre",
+                kv_version="kv-v1",
+                owner_source="vault-rbac-admin-only",
+                classified="false",
+                shared="true",
             )
         ]
         == 1
@@ -363,9 +378,75 @@ def test_filter_metrics_rows_and_markdown() -> None:
 
     rows = to_cli_rows(records)
     assert len(rows) == 4
+    assert rows[0]["consumer_app_count"] == "1"
     md = render_markdown_report(records, vault_instance="https://vault.devshift.net")
     assert "# Vault Secret Inventory Report" in md
+    assert "Internal use only" in md
     assert "`osd-sre/ims/ims-prod`" in md
+
+
+def test_superuser_role_pattern_and_shared_blast_radius_section() -> None:
+    data = _sample_gql_data()
+    # Add a tenant superuser role on osd-sre and a second consuming app on app-sre/creds/sast
+    data["roles"].append({
+        "name": "tenant-superuser",
+        "description": "Tenant-wide superuser",
+        "expirationDate": None,
+        "oidc_permissions": [
+            {
+                "name": "tenant-superuser-vault",
+                "service": "vault",
+                "instance": {
+                    "address": "https://vault.devshift.net",
+                    "namespace": None,
+                },
+                "vault_policies": [{"name": "osd-sre-ims-rw"}],
+            }
+        ],
+        "users": [{"org_username": "carol"}],
+    })
+    data["namespaces"].append({
+        "name": "other-app-prod",
+        "path": "/services/other-app/namespaces/prod.yml",
+        "delete": False,
+        "cluster": {"name": "appsrep09ue1"},
+        "environment": {"name": "production"},
+        "app": {
+            "name": "other-app",
+            "appCode": "APP-OT01",
+            "serviceOwners": [],
+            "escalationPolicy": {"name": "other-esc"},
+        },
+        "openshiftResources": [
+            {
+                "provider": "vault-secret",
+                "path": "app-sre/creds/sast",
+                "version": 2,
+                "name": "sast-creds",
+                "type": None,
+                "annotations": None,
+                "labels": None,
+                "metadata": None,
+            }
+        ],
+        "sharedResources": [],
+        "externalResources": [],
+    })
+
+    records = build_inventory(
+        data,
+        vault_instance="https://vault.devshift.net",
+        superuser_role_pattern=re.compile(r"^tenant-superuser$"),
+    )
+    by_path = {r.vault_path: r for r in records}
+
+    ims = by_path["osd-sre/ims/ims-prod"]
+    assert ims.owners == ("sre",)
+    assert ims.superuser_write_rbac_roles == ("tenant-superuser",)
+
+    md = render_markdown_report(records, vault_instance="https://vault.devshift.net")
+    assert "## Top Shared Secrets (Blast Radius)" in md
+    assert "| `app-sre/creds/sast` | kv-v1 | app-sre | 2 | 2 | `unknown` |" in md
 
 
 def test_query_inventory_data_falls_back_on_missing_newer_fields() -> None:
