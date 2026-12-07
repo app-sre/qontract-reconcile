@@ -3008,6 +3008,73 @@ def test_process_settled_job_on_moved_endpoint_is_not_settled(
     dbam_controller.enqueue_job.assert_not_called()
 
 
+@pytest.mark.parametrize("entry", ["db_access", "db_access_role"])
+def test_process_settled_entry_keeps_repair_record_on_moved_endpoint(
+    request: pytest.FixtureRequest,
+    dbam_controller: MagicMock,
+    db_access_namespace: NamespaceV1,
+    secret_reader: MagicMock,
+    vault_mock: MagicMock,
+    oc: MagicMock,
+    oc_map: MagicMock,
+    entry: str,
+) -> None:
+    """A settled entry (matching state, no pending marker) whose
+    finished job is still observed while the admin secret moves during
+    the reconcile. The deferred settlement must leave a repair record:
+    without a pending marker, the next reconcile after the job expired
+    would see matching state and return early, keeping the credential
+    of the old endpoint. With the marker, the next reconcile replaces
+    the job on the current endpoint."""
+    db_access: DatabaseAccessV1 = request.getfixturevalue(entry)
+    state = _settled_job_reconcile(
+        db_access, dbam_controller, oc, [ADMIN_SECRET, MOVED_ADMIN_SECRET]
+    )
+    state.rm(f"{STATE_KEY}#pending")
+    state.add(STATE_KEY, value=db_access.model_dump(by_alias=True))
+
+    run_process(db_access, state, secret_reader, vault_mock, db_access_namespace)
+
+    vault_mock.write.assert_not_called()
+    dbam_controller.enqueue_job.assert_not_called()
+    assert state.exists(f"{STATE_KEY}#pending")
+
+    # the next reconcile: consistent admin reads, the job has expired
+    dbam_controller.get_job_status.side_effect = [
+        JobStatus.NOT_EXISTS,  # legacy-format job: not found
+        JobStatus.NOT_EXISTS,  # new-format job: expired
+        JobStatus.IN_PROGRESS,  # the replacement is running
+    ]
+    run_process(db_access, state, secret_reader, vault_mock, db_access_namespace)
+
+    dbam_controller.enqueue_job.assert_called_once()
+    assert enqueued_job(dbam_controller).user_connection.host == "moved.example.com"
+
+
+def test_process_settled_entry_on_moved_endpoint_dry_run_writes_nothing(
+    db_access: DatabaseAccessV1,
+    dbam_controller: MagicMock,
+    db_access_namespace: NamespaceV1,
+    secret_reader: MagicMock,
+    vault_mock: MagicMock,
+    oc: MagicMock,
+    oc_map: MagicMock,
+) -> None:
+    """Dry-run counterpart: the deferred settlement writes no marker."""
+    state = _settled_job_reconcile(
+        db_access, dbam_controller, oc, [ADMIN_SECRET, MOVED_ADMIN_SECRET]
+    )
+    state.rm(f"{STATE_KEY}#pending")
+    state.add(STATE_KEY, value=db_access.model_dump(by_alias=True))
+
+    run_process(
+        db_access, state, secret_reader, vault_mock, db_access_namespace, dry_run=True
+    )
+
+    assert not state.exists(f"{STATE_KEY}#pending")
+    assert state.get(STATE_KEY) == db_access.model_dump(by_alias=True)
+
+
 @pytest.mark.parametrize("delete", [False, True])
 def test_process_settled_job_on_unchanged_endpoint_is_settled(
     db_access_role: DatabaseAccessV1,

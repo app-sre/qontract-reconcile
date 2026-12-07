@@ -852,10 +852,19 @@ def _process_db_access(
                     # if it moved, neither settle, publish nor replace:
                     # publication and the replacement would use the
                     # endpoint read at the start, and the admin
-                    # identity checks above ran against that read. The
-                    # pending marker stays, so the next reconcile
-                    # starts with consistent reads
+                    # identity checks above ran against that read. A
+                    # pending marker is kept, or written for a settled
+                    # entry that has none, so the next reconcile
+                    # repairs the entry even after the job expired
                     if not _same_endpoint(admin_connection, current_admin_connection):
+                        if not dry_run:
+                            state.add(
+                                pending_key,
+                                value=_merge_pending_config(
+                                    pending_config, db_access
+                                ).model_dump(by_alias=True),
+                                force=True,
+                            )
                         logging.warning(
                             f"admin endpoint of {state_key} changed during "
                             "this reconciliation, not settling job "
