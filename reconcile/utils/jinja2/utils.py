@@ -340,7 +340,8 @@ def lookup_secret(
     if not secret_reader:
         secret_reader = SecretReader(settings)
     try:
-        version_number = int(version or 0)
+        # Jinja renders an explicit null in a version expression as "None".
+        version_number = 0 if version == "None" else int(version or 0)
     except ValueError as e:
         raise FetchSecretError(e) from e
     cache_key = (path, version_number)

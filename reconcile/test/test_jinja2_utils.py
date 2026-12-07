@@ -2,11 +2,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import pytest
+
 from reconcile.utils.jinja2.utils import (
     Jinja2TemplateCache,
     list_s3_objects,
     lookup_graphql_query_results,
     lookup_secret,
+    process_jinja2_template,
 )
 
 if TYPE_CHECKING:
@@ -108,4 +111,30 @@ def test_vault_templated_pin_is_normalized_before_caching(
         "path": "mount/secret",
         "field": "",
         "version": 2,
+    })
+
+
+@pytest.mark.parametrize(
+    ("token", "expected_version"),
+    [({}, 1), ({"version": None}, 0), ({"version": 0}, 0), ({"version": "02"}, 2)],
+)
+def test_vault_templated_optional_version(
+    secret_reader: MagicMock,
+    token: dict[str, int | str | None],
+    expected_version: int,
+) -> None:
+    secret_reader.read_all.return_value = {"key": "value"}
+
+    result = process_jinja2_template(
+        body="{{{ vault('mount/secret', 'key', '{{ token.version | default(1) }}') }}}",
+        vars={"token": token},
+        extra_curly=True,
+        secret_reader=secret_reader,
+    )
+
+    assert result == "value"
+    secret_reader.read_all.assert_called_once_with({
+        "path": "mount/secret",
+        "field": "",
+        "version": expected_version,
     })
