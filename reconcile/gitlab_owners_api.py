@@ -25,6 +25,7 @@ from qontract_api_client.schemas import (
     TaskStatus,
 )
 from qontract_utils.exceptions import IntegrationError
+from qontract_utils.urls import same_origin
 
 from reconcile.gql_definitions.gitlab_owners_api.app_code_components import (
     AppCodeComponentsV1,
@@ -56,7 +57,10 @@ def _repo_belongs_to_instance(instance_url: str, repo_url: str) -> bool:
     """Match a repository URL to an instance at URL boundaries."""
     instance = urlparse(instance_url)
     repo = urlparse(repo_url)
-    if (instance.scheme, instance.netloc) != (repo.scheme, repo.netloc):
+    try:
+        if not same_origin(instance, repo):
+            return False
+    except ValueError:
         return False
 
     instance_path = instance.path.rstrip("/")

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
-from urllib.parse import ParseResult, urlparse
+from urllib.parse import urlparse
 
+from qontract_utils.urls import same_origin
 from qontract_utils.vcs.repo_owners import PathOwnersResolver
 
 from qontract_api.external.vcs.vcs_factory import create_vcs_workspace_client
@@ -46,28 +47,9 @@ logger = get_logger(__name__)
 
 APPROVED_LABEL = "bot/approved"
 
-_DEFAULT_PORTS = {"http": 80, "https": 443}
-
-
-def _effective_port(parsed: ParseResult) -> int | None:
-    """Return the explicit port or the scheme's default port."""
-    if parsed.port is not None:
-        return parsed.port
-    return _DEFAULT_PORTS.get(parsed.scheme.lower())
-
 
 def _repo_matches_instance_origin(instance_url: str, repo_url: str) -> bool:
-    instance = urlparse(instance_url)
-    repo = urlparse(repo_url)
-    return (
-        instance.scheme.lower(),
-        instance.hostname,
-        _effective_port(instance),
-    ) == (
-        repo.scheme.lower(),
-        repo.hostname,
-        _effective_port(repo),
-    )
+    return same_origin(urlparse(instance_url), urlparse(repo_url))
 
 
 class OwnerNotFoundError(Exception):
@@ -326,15 +308,11 @@ class GitlabOwnersService:
             # The legacy integration removed stale reports even when the MR
             # became approved in the same cycle. Keep that behaviour, but do
             # not post a new report for an approved MR.
-            stale_deletions = (
-                self._stale_report_deletions(
-                    merge_request,
-                    notes,
-                    top_commit_created_at,
-                    current_username,
-                )
-                if change_owners_map
-                else []
+            stale_deletions = self._stale_report_deletions(
+                merge_request,
+                notes,
+                top_commit_created_at,
+                current_username,
             )
             return [*stale_deletions, *self._approved_actions(merge_request)]
 

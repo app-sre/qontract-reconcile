@@ -336,12 +336,6 @@ class GitLabRepoApi:
         endpoint instead, but still fail closed when GitLab limits the result.
         """
         merge_request = self._merge_request(iid)
-        diffs = self._gitlab.http_list(
-            f"/projects/{self._project.id}/merge_requests/{iid}/diffs",
-            get_all=True,
-            per_page=100,
-        )
-
         changes_count = merge_request.changes_count
         if changes_count == "1000+":
             raise ValueError(
@@ -352,6 +346,12 @@ class GitLabRepoApi:
             raise ValueError(
                 f"GitLab changes count is unavailable for merge request {iid}"
             )
+
+        diffs = self._gitlab.http_list(
+            f"/projects/{self._project.id}/merge_requests/{iid}/diffs",
+            get_all=True,
+            per_page=100,
+        )
         if len(diffs) < int(changes_count):
             raise ValueError(
                 "GitLab changes truncated: /diffs returned "

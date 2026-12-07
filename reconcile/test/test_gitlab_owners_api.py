@@ -156,6 +156,26 @@ def test_compile_desired_state_matches_url_boundaries_and_deduplicates() -> None
 
 
 @pytest.mark.parametrize(
+    "component_url",
+    [
+        "https://gitlab.example.com:443/group/project",
+        "https://GITLAB.EXAMPLE.COM/group/project",
+    ],
+)
+def test_compile_desired_state_accepts_equivalent_instance_origins(
+    component_url: str,
+) -> None:
+    """The client accepts origins the server considers equal."""
+    desired = make_integration().compile_desired_state(
+        make_instance(),
+        [make_component(component_url)],
+    )
+
+    assert desired.repos is not None
+    assert [repo.url for repo in desired.repos] == [component_url]
+
+
+@pytest.mark.parametrize(
     "persistent_lgtm_values",
     [
         (False, True),

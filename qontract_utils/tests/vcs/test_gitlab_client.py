@@ -790,6 +790,8 @@ def test_get_changed_paths_rejects_capped_changes_count(
     with pytest.raises(ValueError, match="overflow"):
         gitlab_api.get_changed_paths(7)
 
+    mock_gitlab_client.return_value.http_list.assert_not_called()
+
 
 def test_get_changed_paths_rejects_truncated_diffs(
     gitlab_api: GitLabRepoApi,
@@ -818,6 +820,8 @@ def test_get_changed_paths_rejects_missing_changes_count(
 
     with pytest.raises(ValueError, match="unavailable"):
         gitlab_api.get_changed_paths(7)
+
+    mock_gitlab_client.return_value.http_list.assert_not_called()
 
 
 def test_get_changed_paths_does_not_retry_validation_errors(
