@@ -73,3 +73,21 @@ class GitlabOwnersInstanceConfig(BaseModel, frozen=True):
 
     def lock_key(self) -> str:
         return self.name
+
+
+# The task lock currently supports one lock key. Increase this only together
+# with per-instance lock acquisition.
+SUPPORTED_INSTANCE_COUNT = 1
+
+
+def validate_supported_instance_count(
+    instances: list[GitlabOwnersInstanceConfig],
+) -> None:
+    """Enforce the current single-instance execution model."""
+    if len(instances) != SUPPORTED_INSTANCE_COUNT:
+        expected = (
+            "one instance"
+            if SUPPORTED_INSTANCE_COUNT == 1
+            else f"{SUPPORTED_INSTANCE_COUNT} instances"
+        )
+        raise ValueError(f"gitlab-owners currently supports exactly {expected}")

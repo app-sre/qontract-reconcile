@@ -9,6 +9,9 @@ from qontract_utils.events import Event
 from qontract_api.cache.factory import get_cache
 from qontract_api.config import settings
 from qontract_api.event_manager import get_event_manager
+from qontract_api.integrations.gitlab_owners.domain import (
+    validate_supported_instance_count,
+)
 from qontract_api.integrations.gitlab_owners.schemas import (
     GitlabOwnersErrorEvent,
     GitlabOwnersTaskResult,
@@ -38,7 +41,17 @@ def generate_lock_key(
     overlapping repository sets from writing to the same merge request at the
     same time.
     """
-    return ",".join(sorted({instance.name for instance in instances}))
+    return ",".join(sorted({instance.lock_key() for instance in instances}))
+
+
+def _build_service() -> GitlabOwnersService:
+    cache = get_cache()
+    secret_manager = get_secret_manager(cache=cache)
+    return GitlabOwnersService(
+        secret_manager=secret_manager,
+        cache=cache,
+        settings=settings,
+    )
 
 
 @celery_app.task(bind=True, name="gitlab-owners.reconcile", acks_late=True)
@@ -55,14 +68,8 @@ def reconcile_gitlab_owners_task(
 
     try:
         event_manager = get_event_manager()
-        cache = get_cache()
-        secret_manager = get_secret_manager(cache=cache)
-        service = GitlabOwnersService(
-            secret_manager=secret_manager,
-            cache=cache,
-            settings=settings,
-        )
-
+        validate_supported_instance_count(instances)
+        service = _build_service()
         result = service.reconcile(instances=instances, dry_run=dry_run)
     except Exception as err:
         logger.exception(f"Task {request_id} failed with error")

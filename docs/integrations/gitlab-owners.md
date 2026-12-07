@@ -1,6 +1,6 @@
 # GitLab Owners
 
-Last Updated: 2026-11-30
+Last Updated: 2026-12-07
 
 ## Description
 
@@ -23,9 +23,10 @@ approvers and reviewers still needed.
 
 ## Desired State Details
 
-The client selects the single `gitlabinstance_v1` configured in App-Interface and
-every code component where `gitlabRepoOwners.enabled` is true and the repository
-URL starts with the instance URL. Only repository URLs and the
+The client requires exactly one `gitlabinstance_v1` configured in App-Interface
+and selects every code component where `gitlabRepoOwners.enabled` is true and
+the repository URL starts with the instance URL. Zero instances or more than one
+fail the run before a request is sent. Only repository URLs and the
 `persistentLgtm` flag are sent to qontract-api. The token reference is sent as a
 Vault secret reference; the token value is resolved server-side.
 
@@ -131,8 +132,8 @@ edits merge request content.
 ### Safety
 
 * The API request defaults `dry_run` to `true`.
-* The CLI defaults `--dry-run` to false; use
-  `qontract-reconcile --dry-run gitlab-owners-api` for a non-mutating run.
+* The CLI applies changes by default. Pass `--dry-run` to
+  `qontract-reconcile gitlab-owners-api` for a non-mutating run.
 * Reviewer LGTMs clear reviewer entries in the report but never affect
   approval.
 * A changed path with no approvers in any OWNERS file is never auto-approved,
@@ -148,7 +149,8 @@ edits merge request content.
 * Only open merge requests in repositories with `gitlabRepoOwners.enabled`.
 * Repositories without a default branch, including archived and empty
   projects, are skipped without failing the task.
-* Only the `bot/approved` label and `[OWNERS]` comments created by the bot.
+* The integration only manages the `bot/approved` label and `[OWNERS]` comments
+  created by the bot.
 
 ### Caching
 
@@ -168,6 +170,57 @@ GitLab calls, but per-merge-request reads are never cached, so a full run takes
 longer than the legacy integration's 10-thread pool. Compare the task duration
 with `qontract_reconcile_last_run_seconds` from the legacy integration before
 cutover.
+
+| Model | Run serialization |
+| --- | --- |
+| Legacy | Single-replica loop, one instance, post-run sleep |
+| Current qontract-api | One instance per task, Redis lock, blocking acquisition, 600 second TTL |
+
+#### Legacy serialization
+
+The legacy integration ran as a single-replica Deployment. [run_integration.py](https://github.com/app-sre/qontract-reconcile/blob/62f2504678156ed2a18d764a527cea2607700a4c/reconcile/run_integration.py)
+called the integration, waited for the run to finish, slept for
+`sleepDurationSecs`, then started the next run. The app-interface definition
+uses a post-run sleep, currently 120 seconds in production and 600 seconds in
+stage. A long run therefore delayed the next start instead of overlapping with
+it.
+
+The legacy client selected one GitLab instance and filtered code components to
+that instance in [queries.py](https://github.com/app-sre/qontract-reconcile/blob/62f2504678156ed2a18d764a527cea2607700a4c/reconcile/queries.py).
+It had no Redis task lock and no task deduplication. Within one run,
+[gitlab_owners.py](https://github.com/app-sre/qontract-reconcile/blob/62f2504678156ed2a18d764a527cea2607700a4c/reconcile/gitlab_owners.py)
+processed repositories with a 10-thread pool.
+
+#### Current qontract-api serialization
+
+The client in [gitlab_owners_api.py](../../reconcile/gitlab_owners_api.py)
+sends one instance per request. It raises `AppInterfaceSettingsError` with
+`No gitlab instance found!` or `More than one gitlab instance found!` when
+App-Interface contains zero or more than one `gitlabinstance_v1`.
+
+The request schema and Celery task also enforce exactly one instance. The
+request model keeps the list shape so multi-instance support can be added later,
+but enabling it requires per-instance lock acquisition first.
+
+The task uses `deduplicated_task` with the single instance lock key and a 600
+second timeout in [tasks.py](../../qontract_api/qontract_api/integrations/gitlab_owners/tasks.py).
+The cache lock in [redis.py](../../qontract_api/qontract_api/cache/redis.py)
+uses a fixed TTL, has no renewal, and acquires with `blocking=True` and no
+`blocking_timeout`.
+
+The current consequences are:
+
+* A duplicate task for the same instance waits for the lock instead of
+  returning `SKIPPED`.
+* If a run exceeds 600 seconds, the lock expires while the first task is still
+  running. Another task can then acquire the lock and write to the same merge
+  requests.
+* Overlapping instance sets cannot be submitted while the single-instance
+  invariant is enforced.
+* Dry runs bypass the task lock and do not mutate GitLab.
+
+The lock TTL, renewal, and acquisition behaviour are still to be decided. The
+single-instance limit is deliberate until per-instance locking exists.
 
 ## Configuration
 
@@ -219,16 +272,19 @@ Cause: the LGTM author is not a current member of the configured approver group,
 or the group is still negative-cached as missing.
 
 Solution: check the current group membership in GitLab. Approval checks refresh
-member lists, but a missing group can remain negative-cached for ten minutes.
-Reconciliation scheduling, queue wait, and task execution also add to approval
-delay. Choose a TTL that keeps
-the cache contribution within the overall approval-delay target.
+member lists and bypass the member cache. A missing group can still remain
+negative-cached for ten minutes. Reconciliation scheduling, queue wait, and task
+execution also add to approval delay. Size the missing-group cache TTL against
+the approval-delay target. The group-members cache TTL affects group
+administration traffic only.
 
-To size the cost of a shorter TTL, use
+The request counters
 `qontract_reconcile_external_api_gitlab_projects_requests_total{method="get_group_members"}`
-and `{method="group_exists"}`. Group member calls are approximately distinct
-groups divided by the TTL, so a five-minute TTL can multiply a one-hour TTL's
-calls by up to 12. Task duration is visible in
+and `{method="group_exists"}` include both cached administration reads and
+uncached approval reads, so they cannot isolate cache savings. Approval reads
+scale with reconciliation frequency, evaluated merge requests, and distinct
+groups checked, not with the group-members cache TTL. Task duration is visible
+in
 `qontract_reconcile_worker_task_execution_elapsed_seconds{name="gitlab-owners.reconcile"}`.
 
 No metric currently measures approval delay or cache age. If end-to-end
@@ -242,7 +298,7 @@ members.
 
 * Server: [gitlab_owners](../../qontract_api/qontract_api/integrations/gitlab_owners/)
 * Client: [gitlab_owners_api.py](../../reconcile/gitlab_owners_api.py)
-* Legacy: [gitlab_owners.py](../../reconcile/gitlab_owners.py)
+* Legacy: [gitlab_owners.py](https://github.com/app-sre/qontract-reconcile/blob/62f2504678156ed2a18d764a527cea2607700a4c/reconcile/gitlab_owners.py)
 
 ### External
 

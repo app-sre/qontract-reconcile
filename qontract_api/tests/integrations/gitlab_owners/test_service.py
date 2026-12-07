@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Self
 from unittest.mock import MagicMock
 
+import pytest
 from qontract_utils.gitlab_api import GitlabGroupMember
 from qontract_utils.vcs.models import (
     MergeRequest,
@@ -134,6 +135,7 @@ class FakeGitlabClient:
         groups: dict[str, list[str]] | None = None,
     ) -> None:
         self.groups = groups or {}
+        self.group_member_calls: list[tuple[str, bool]] = []
 
     def __enter__(self) -> Self:
         return self
@@ -147,7 +149,7 @@ class FakeGitlabClient:
     def get_group_members(
         self, group_name: str, *, use_cache: bool = True
     ) -> list[GitlabGroupMember]:
-        del use_cache
+        self.group_member_calls.append((group_name, use_cache))
         return [
             GitlabGroupMember(
                 id=index, username=username, name=username, access_level=30
@@ -571,6 +573,71 @@ def test_repo_url_must_match_instance_origin() -> None:
     vcs_client_factory.assert_not_called()
     assert result.status == TaskStatus.FAILED
     assert "origin" in result.errors[0]
+
+
+@pytest.mark.parametrize(
+    ("instance_url", "repo_url"),
+    [
+        ("https://gitlab.example.com", "https://gitlab.example.com:443/group/project"),
+        ("http://localhost", "http://localhost:80/group/project"),
+    ],
+)
+def test_repo_url_with_explicit_default_port_matches_instance(
+    instance_url: str,
+    repo_url: str,
+) -> None:
+    """An explicit default port is the same origin as an omitted port."""
+    instance = _instance().model_copy(
+        update={
+            "url": instance_url,
+            "repos": [GitlabOwnersRepoConfig(url=repo_url)],
+        }
+    )
+    client = FakeVcsClient(merge_requests=[_mr(labels=[APPROVED_LABEL])])
+
+    result = _service(client).reconcile([instance], dry_run=False)
+
+    assert result.status == TaskStatus.SUCCESS
+    assert ("remove_label", 1, APPROVED_LABEL) in client.mutations
+
+
+def test_invalid_repo_url_does_not_abort_valid_repositories() -> None:
+    """A malformed repository URL is isolated to that repository."""
+    instance = _instance().model_copy(
+        update={
+            "repos": [
+                GitlabOwnersRepoConfig(
+                    url="https://gitlab.example.com:bad/group/project"
+                ),
+                GitlabOwnersRepoConfig(url="https://gitlab.example.com/group/project"),
+            ]
+        }
+    )
+    client = FakeVcsClient(merge_requests=[_mr(labels=[APPROVED_LABEL])])
+
+    result = _service(client).reconcile([instance], dry_run=False)
+
+    assert result.status == TaskStatus.FAILED
+    assert any("bad" in error or "origin" in error for error in result.errors)
+    assert any(
+        isinstance(action, GitlabOwnersActionRemoveLabel) for action in result.actions
+    )
+    assert ("remove_label", 1, APPROVED_LABEL) in client.mutations
+
+
+def test_group_membership_is_read_once_per_mr() -> None:
+    """A group is read once while evaluating one merge request."""
+    client = FakeVcsClient(
+        owners={".": RepoOwners(approvers=["team"])},
+        merge_requests=[_mr()],
+        changed_paths={1: ["a.txt", "b.txt"]},
+        notes={1: [_note(username="bob", created_at=NOW + timedelta(minutes=1))]},
+    )
+    gitlab = FakeGitlabClient(groups={"team": ["alice"]})
+
+    _service(client, gitlab).reconcile([_instance()], dry_run=False)
+
+    assert gitlab.group_member_calls == [("team", False)]
 
 
 def test_repository_without_default_branch_is_skipped() -> None:

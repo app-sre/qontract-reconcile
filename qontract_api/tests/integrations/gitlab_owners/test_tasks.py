@@ -5,6 +5,7 @@ from collections.abc import Callable
 from unittest.mock import MagicMock, patch
 
 import pytest
+from pydantic import ValidationError
 
 from qontract_api.integrations.gitlab_owners.domain import (
     GitlabOwnersInstanceConfig,
@@ -12,6 +13,7 @@ from qontract_api.integrations.gitlab_owners.domain import (
 )
 from qontract_api.integrations.gitlab_owners.schemas import (
     GitlabOwnersActionAddLabel,
+    GitlabOwnersReconcileRequest,
     GitlabOwnersTaskResult,
 )
 from qontract_api.integrations.gitlab_owners.tasks import (
@@ -85,6 +87,44 @@ def test_overlapping_repo_sets_share_a_lock_key() -> None:
     assert generate_lock_key(MagicMock(), [instance]) == generate_lock_key(
         MagicMock(), [expanded]
     )
+
+
+def test_reconcile_request_rejects_multiple_instances() -> None:
+    """The request schema enforces the single-instance execution model."""
+    with pytest.raises(ValidationError, match="exactly one instance"):
+        GitlabOwnersReconcileRequest(
+            instances=[_instance("a-instance"), _instance("b-instance")]
+        )
+
+
+def test_reconcile_request_accepts_one_instance() -> None:
+    """A single-instance request remains valid."""
+    request = GitlabOwnersReconcileRequest(instances=[_instance()])
+
+    assert len(request.instances) == 1
+
+
+@patch("qontract_api.integrations.gitlab_owners.tasks.get_event_manager")
+@patch("qontract_api.integrations.gitlab_owners.tasks.get_secret_manager")
+@patch("qontract_api.integrations.gitlab_owners.tasks.get_cache")
+@patch("qontract_api.integrations.gitlab_owners.tasks.GitlabOwnersService")
+def test_task_rejects_multiple_instances(
+    mock_service_cls: MagicMock,
+    mock_get_cache: MagicMock,
+    mock_get_secret_manager: MagicMock,
+    mock_get_event_manager: MagicMock,
+    mock_self: MagicMock,
+) -> None:
+    """A direct multi-instance task call fails before reconciliation."""
+    result = _task_func()(
+        mock_self,
+        instances=[_instance("a-instance"), _instance("b-instance")],
+        dry_run=False,
+    )
+
+    assert result.status == TaskStatus.FAILED
+    assert "exactly one instance" in result.errors[0]
+    mock_service_cls.assert_not_called()
 
 
 @patch("qontract_api.integrations.gitlab_owners.tasks.get_event_manager")

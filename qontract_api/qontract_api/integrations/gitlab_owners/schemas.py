@@ -2,10 +2,11 @@
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from qontract_api.integrations.gitlab_owners.domain import (
     GitlabOwnersInstanceConfig,
+    validate_supported_instance_count,
 )
 from qontract_api.models import TaskResult, TaskStatus
 
@@ -20,6 +21,14 @@ class GitlabOwnersReconcileRequest(BaseModel, frozen=True):
         default=True,
         description="If True, only calculate actions without executing. Default: True.",
     )
+
+    @field_validator("instances")
+    @classmethod
+    def validate_instance_count(
+        cls, value: list[GitlabOwnersInstanceConfig]
+    ) -> list[GitlabOwnersInstanceConfig]:
+        validate_supported_instance_count(value)
+        return value
 
 
 class GitlabOwnersActionAddLabel(BaseModel, frozen=True):

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlparse
+from urllib.parse import ParseResult, urlparse
 
 from qontract_utils.vcs.repo_owners import PathOwnersResolver
 
@@ -46,6 +46,15 @@ logger = get_logger(__name__)
 
 APPROVED_LABEL = "bot/approved"
 
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _effective_port(parsed: ParseResult) -> int | None:
+    """Return the explicit port or the scheme's default port."""
+    if parsed.port is not None:
+        return parsed.port
+    return _DEFAULT_PORTS.get(parsed.scheme.lower())
+
 
 def _repo_matches_instance_origin(instance_url: str, repo_url: str) -> bool:
     instance = urlparse(instance_url)
@@ -53,11 +62,11 @@ def _repo_matches_instance_origin(instance_url: str, repo_url: str) -> bool:
     return (
         instance.scheme.lower(),
         instance.hostname,
-        instance.port,
+        _effective_port(instance),
     ) == (
         repo.scheme.lower(),
         repo.hostname,
-        repo.port,
+        _effective_port(repo),
     )
 
 
@@ -151,7 +160,14 @@ class GitlabOwnersService:
 
         valid_repos: list[GitlabOwnersRepoConfig] = []
         for repo in instance.repos:
-            if not _repo_matches_instance_origin(instance.url, repo.url):
+            try:
+                matches_origin = _repo_matches_instance_origin(instance.url, repo.url)
+            except ValueError as error:
+                errors.append(
+                    f"{instance.name}/{repo.url}: invalid repository URL: {error}"
+                )
+                continue
+            if not matches_origin:
                 errors.append(
                     f"{instance.name}/{repo.url}: repository URL does not "
                     f"match instance origin {instance.url}"
@@ -376,12 +392,18 @@ class GitlabOwnersService:
         # removed the label and posted no report in that case.
         approved = bool(change_owners_map)
         report: dict[str, ChangeReport] = {}
+        group_members_cache: dict[str, set[str]] = {}
 
         for path, owners in change_owners_map.items():
             change_approved = bool(set(owners.approvers) & lgtms)
             if not change_approved and lgtms:
                 change_approved = bool(
-                    self._expand_groups(gitlab_client, owners.approvers) & lgtms
+                    self._expand_groups(
+                        gitlab_client,
+                        owners.approvers,
+                        group_members_cache,
+                    )
+                    & lgtms
                 )
 
             entry = ChangeReport()
@@ -414,14 +436,26 @@ class GitlabOwnersService:
         return approved, report
 
     @staticmethod
-    def _expand_groups(gitlab_client: Any, owners: list[str]) -> set[str]:
+    def _expand_groups(
+        gitlab_client: Any,
+        owners: list[str],
+        group_members_cache: dict[str, set[str]],
+    ) -> set[str]:
+        """Expand groups with membership cached for one MR evaluation."""
         members: set[str] = set()
         for name in owners:
-            if gitlab_client.group_exists(name):
-                members.update(
-                    member.username
-                    for member in gitlab_client.get_group_members(name, use_cache=False)
+            if name not in group_members_cache:
+                group_members_cache[name] = (
+                    {
+                        member.username
+                        for member in gitlab_client.get_group_members(
+                            name, use_cache=False
+                        )
+                    }
+                    if gitlab_client.group_exists(name)
+                    else set()
                 )
+            members.update(group_members_cache[name])
 
         return members | set(owners)
 
