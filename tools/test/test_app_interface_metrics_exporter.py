@@ -8,8 +8,10 @@ from click.testing import CliRunner
 
 from tools.app_interface_metrics_exporter import (
     OverviewOnboardingStatus,
+    VaultSecretInventoryMetric,
     main,
 )
+from tools.cli_commands.secret_inventory import SecretInventoryMetricBucket
 
 if TYPE_CHECKING:
     from pytest_mock import MockerFixture
@@ -29,10 +31,23 @@ def repo_inventory() -> Counter:
     })
 
 
+@pytest.fixture
+def secret_inventory_buckets() -> Counter[SecretInventoryMetricBucket]:
+    return Counter({
+        SecretInventoryMetricBucket(
+            mount="osd-sre",
+            kv_version="kv-v2",
+            owner_source="vault-rbac-write",
+            classified="false",
+        ): 3,
+    })
+
+
 def test_app_interface_metrics_exporter_main(
     mocker: MockerFixture,
     onboarding_status: Counter,
     repo_inventory: Counter,
+    secret_inventory_buckets: Counter[SecretInventoryMetricBucket],
 ) -> None:
     mocked_metrics = mocker.patch("tools.app_interface_metrics_exporter.metrics")
     mocked_init_env = mocker.patch("tools.app_interface_metrics_exporter.init_env")
@@ -45,6 +60,18 @@ def test_app_interface_metrics_exporter_main(
         "tools.app_interface_metrics_exporter.get_tf_repo_inventory",
         return_value=repo_inventory,
     )
+    mocker.patch(
+        "tools.app_interface_metrics_exporter.query_inventory_data",
+        return_value={},
+    )
+    mocker.patch(
+        "tools.app_interface_metrics_exporter.build_inventory",
+        return_value=[],
+    )
+    mocker.patch(
+        "tools.app_interface_metrics_exporter.compute_metric_buckets",
+        return_value=secret_inventory_buckets,
+    )
 
     result = CliRunner().invoke(
         main,
@@ -52,12 +79,22 @@ def test_app_interface_metrics_exporter_main(
     )
 
     assert result.exit_code == 0
-    mocked_metrics.set_gauge.assert_called_with(
+    mocked_metrics.set_gauge.assert_any_call(
         OverviewOnboardingStatus(
             integration="app-interface-metrics-exporter",
             status="OnBoarded",
         ),
         2,
+    )
+    mocked_metrics.set_gauge.assert_any_call(
+        VaultSecretInventoryMetric(
+            integration="app-interface-metrics-exporter",
+            mount="osd-sre",
+            kv_version="kv-v2",
+            owner_source="vault-rbac-write",
+            classified="false",
+        ),
+        3,
     )
     mocked_init_env.assert_called_with(
         config_file="config.toml",

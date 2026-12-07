@@ -3134,6 +3134,53 @@ def systems_and_tools(ctx: click.Context) -> None:
     print_output(ctx.obj["options"], inventory.data, inventory.columns)
 
 
+@get.command(
+    name="secret-inventory",
+    short_help="get read-only Vault secret inventory derived from GraphQL and Vault RBAC",
+)
+@click.option(
+    "--vault-instance",
+    default=None,
+    help="Scope Vault policies and mounts to one Vault instance address (e.g. https://vault.devshift.net).",
+)
+@click.option(
+    "--app",
+    default=None,
+    help="Filter to secrets owned or consumed by the specified app.",
+)
+@click.option(
+    "--mount",
+    default=None,
+    help="Filter to secrets under the specified Vault mount.",
+)
+@click.option(
+    "--only-gaps",
+    is_flag=True,
+    default=False,
+    help="Show only secrets with at least one ownership or metadata gap.",
+)
+@click.pass_context
+def secret_inventory(
+    ctx: click.Context,
+    vault_instance: str | None,
+    app: str | None,
+    mount: str | None,
+    only_gaps: bool,
+) -> None:
+    from tools.cli_commands.secret_inventory import (
+        CLI_COLUMNS,
+        build_inventory,
+        filter_inventory,
+        query_inventory_data,
+        to_cli_rows,
+    )
+
+    gql_data = query_inventory_data(gql.get_api().query)
+    records = build_inventory(gql_data, vault_instance=vault_instance)
+    filtered = filter_inventory(records, app=app, mount=mount, only_gaps=only_gaps)
+    print_output(ctx.obj["options"], to_cli_rows(filtered), CLI_COLUMNS)
+
+
 @get.command(short_help="get integration logs")
 @click.argument("integration_name")
 @click.option(

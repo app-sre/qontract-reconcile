@@ -110,6 +110,7 @@ qontract-reconcile = "reconcile.cli:integration"
 run-integration = "reconcile.run_integration:main"
 saas-metrics-exporter = "tools.saas_metrics_exporter.main:main"
 template-validation = "tools.template_validation:main"
+vault-secret-inventory-reporter = "tools.vault_secret_inventory_reporter:main"
 
 [project.urls]
 homepage = "https://github.com/app-sre/qontract-reconcile"

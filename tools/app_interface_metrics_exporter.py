@@ -23,6 +23,12 @@ from reconcile.utils import (
 )
 from reconcile.utils.metrics import GaugeMetric
 from reconcile.utils.runtime.environment import init_env
+from tools.cli_commands.secret_inventory import (
+    SecretInventoryMetricBucket,
+    build_inventory,
+    compute_metric_buckets,
+    query_inventory_data,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -56,6 +62,19 @@ class TerraformRepoInventory(OverviewBaseMetric, GaugeMetric):
         return "qontract_reconcile_terraform_repo_inventory"
 
 
+class VaultSecretInventoryMetric(OverviewBaseMetric, GaugeMetric):
+    """Bounded-cardinality overview of Vault secret inventory coverage and gaps."""
+
+    mount: str
+    kv_version: str
+    owner_source: str
+    classified: str
+
+    @classmethod
+    def name(cls) -> str:
+        return "qontract_reconcile_vault_secret_inventory"
+
+
 def publish_onboarding_status_metrics(
     onboarding_status: Mapping[str, int],
 ) -> None:
@@ -78,20 +97,46 @@ def publish_tf_repo_inventory(repos: Mapping[str, int]) -> None:
         )
 
 
+def publish_vault_secret_inventory(
+    buckets: Mapping[SecretInventoryMetricBucket, int],
+) -> None:
+    for bucket, count in buckets.items():
+        metrics.set_gauge(
+            VaultSecretInventoryMetric(
+                integration=INTEGRATION,
+                mount=bucket.mount,
+                kv_version=bucket.kv_version,
+                owner_source=bucket.owner_source,
+                classified=bucket.classified,
+            ),
+            count,
+        )
+
+
 @click.command()
 @config_file
 @dry_run
 @log_level
+@click.option(
+    "--vault-instance",
+    default=None,
+    help="Optional Vault instance address to scope secret inventory metrics.",
+)
 def main(
     configfile: str,
     dry_run: bool,
     log_level: str,
+    vault_instance: str | None = None,
 ) -> None:
     init_env(log_level=log_level, config_file=configfile)
-    repos = get_tf_repo_inventory(gql.get_api())
+    gqlapi = gql.get_api()
+    repos = get_tf_repo_inventory(gqlapi)
     publish_tf_repo_inventory(repos)
-    onboarding_status = get_onboarding_status(gql.get_api())
+    onboarding_status = get_onboarding_status(gqlapi)
     publish_onboarding_status_metrics(onboarding_status)
+    gql_data = query_inventory_data(gqlapi.query)
+    secret_records = build_inventory(gql_data, vault_instance=vault_instance)
+    publish_vault_secret_inventory(compute_metric_buckets(secret_records))
 
 
 if __name__ == "__main__":

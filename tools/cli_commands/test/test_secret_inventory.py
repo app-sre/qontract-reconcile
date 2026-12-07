@@ -1,0 +1,384 @@
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from tools.cli_commands.secret_inventory import (
+    SecretInventoryMetricBucket,
+    build_inventory,
+    compute_metric_buckets,
+    filter_inventory,
+    parse_vault_policy_hcl,
+    policy_grants_write,
+    query_inventory_data,
+    render_markdown_report,
+    to_cli_rows,
+)
+
+
+def _sample_gql_data() -> dict[str, Any]:
+    return {
+        "vault_secret_engines": [
+            {
+                "_path": "app-sre/",
+                "type": "kv",
+                "description": "Legacy AppSRE KV v1",
+                "instance": {
+                    "address": "https://vault.devshift.net",
+                    "namespace": None,
+                },
+                "options": {"version": "1"},
+            },
+            {
+                "_path": "osd-sre/",
+                "type": "kv",
+                "description": "OSD SRE KV v2",
+                "instance": {
+                    "address": "https://vault.devshift.net",
+                    "namespace": None,
+                },
+                "options": {"version": "2"},
+            },
+            {
+                "_path": "osd-sre/",
+                "type": "kv",
+                "description": "Staging mount should not bleed into prod",
+                "instance": {
+                    "address": "https://vault.stage.devshift.net",
+                    "namespace": None,
+                },
+                "options": {"version": "1"},
+            },
+        ],
+        "vault_policies": [
+            {
+                "name": "app-sre-policy",
+                "instance": {
+                    "address": "https://vault.devshift.net",
+                    "namespace": None,
+                },
+                "rules": """
+                path "app-sre/*" {
+                  capabilities = ["create", "read", "update", "delete", "list"]
+                }
+                path "osd-sre/data/*" {
+                  capabilities = ["create", "read", "update", "delete", "list"]
+                }
+                """,
+            },
+            {
+                "name": "osd-sre-ims-rw",
+                "instance": {
+                    "address": "https://vault.devshift.net",
+                    "namespace": None,
+                },
+                "rules": """
+                path "osd-sre/data/ims/*" {
+                  capabilities = ["create", "read", "update", "list"]
+                }
+                path "osd-sre/data/ims/restricted" {
+                  capabilities = ["deny"]
+                }
+                """,
+            },
+            {
+                "name": "backplane-ro",
+                "instance": {
+                    "address": "https://vault.devshift.net",
+                    "namespace": None,
+                },
+                "rules": """
+                path "osd-sre/data/ims/*" {
+                  capabilities = ["read", "list"]
+                }
+                path "osd-sre/metadata/ims/*" {
+                  capabilities = ["read", "list", "update"]
+                }
+                """,
+            },
+            {
+                "name": "stage-only-rw",
+                "instance": {
+                    "address": "https://vault.stage.devshift.net",
+                    "namespace": None,
+                },
+                "rules": """
+                path "osd-sre/data/ims/*" {
+                  capabilities = ["create", "update"]
+                }
+                """,
+            },
+        ],
+        "vault_roles": [
+            {
+                "name": "qontract-reconcile",
+                "type": "kubernetes",
+                "instance": {
+                    "address": "https://vault.devshift.net",
+                    "namespace": None,
+                },
+                "options": {
+                    "bound_service_account_names": ["qontract-reconcile"],
+                    "bound_service_account_namespaces": ["app-interface"],
+                    "token_policies": [{"name": "app-sre-policy"}],
+                },
+            }
+        ],
+        "roles": [
+            {
+                "name": "app-sre",
+                "description": "AppSRE",
+                "expirationDate": None,
+                "oidc_permissions": [
+                    {
+                        "name": "app-sre-oidc-vault",
+                        "service": "vault",
+                        "instance": {
+                            "address": "https://vault.devshift.net",
+                            "namespace": None,
+                        },
+                        "vault_policies": [{"name": "app-sre-policy"}],
+                    }
+                ],
+                "users": [{"org_username": "jmosco"}],
+            },
+            {
+                "name": "sre",
+                "description": "OSD SRE",
+                "expirationDate": None,
+                "oidc_permissions": [
+                    {
+                        "name": "sd-sre-oidc-vault",
+                        "service": "vault",
+                        "instance": {
+                            "address": "https://vault.devshift.net",
+                            "namespace": None,
+                        },
+                        "vault_policies": [{"name": "osd-sre-ims-rw"}],
+                    }
+                ],
+                "users": [{"org_username": "alice"}],
+            },
+            {
+                "name": "backplane-readers",
+                "description": "Read-only consumers",
+                "expirationDate": None,
+                "oidc_permissions": [
+                    {
+                        "name": "backplane-ro-vault",
+                        "service": "vault",
+                        "instance": {
+                            "address": "https://vault.devshift.net",
+                            "namespace": None,
+                        },
+                        "vault_policies": [{"name": "backplane-ro"}],
+                    },
+                    {
+                        "name": "stage-only-vault",
+                        "service": "vault",
+                        "instance": {
+                            "address": "https://vault.stage.devshift.net",
+                            "namespace": None,
+                        },
+                        "vault_policies": [{"name": "stage-only-rw"}],
+                    },
+                ],
+                "users": [{"org_username": "bob"}],
+            },
+        ],
+        "external_resources_settings": [
+            {"vault_secrets_path": "app-sre/integrations-output/external-resources"}
+        ],
+        "namespaces": [
+            {
+                "name": "backplane-prod",
+                "path": "/services/backplane/namespaces/backplane-prod.yml",
+                "delete": False,
+                "cluster": {"name": "backplanep05ue1"},
+                "environment": {"name": "production"},
+                "app": {
+                    "name": "backplane",
+                    "appCode": "APP-BP01",
+                    "serviceOwners": [
+                        {"name": "Backplane Team", "email": "bp@example.com"}
+                    ],
+                    "escalationPolicy": {"name": "bp-escalation"},
+                },
+                "openshiftResources": [
+                    {
+                        "provider": "vault-secret",
+                        "path": "osd-sre/ims/ims-prod",
+                        "version": 3,
+                        "name": None,
+                        "type": None,
+                        "annotations": json.dumps({"qontract.recycle": "true"}),
+                        "labels": None,
+                        "metadata": None,
+                    },
+                    {
+                        "provider": "vault-secret",
+                        "path": "app-sre/integrations-output/external-resources/backplanep05ue1/backplane-prod/backplane-db-rds",
+                        "version": 1,
+                        "name": "backplane-db-rds",
+                        "type": "Opaque",
+                        "annotations": None,
+                        "labels": None,
+                        "metadata": None,
+                    },
+                ],
+                "sharedResources": [
+                    {
+                        "name": "shared-sast-and-pull",
+                        "path": "/shared/sast-and-pull.yml",
+                        "openshiftResources": [
+                            {
+                                "provider": "vault-secret",
+                                "path": "app-sre/creds/sast",
+                                "version": 2,
+                                "name": "sast-creds",
+                                "type": None,
+                                "annotations": None,
+                                "labels": None,
+                                "metadata": None,
+                            },
+                            {
+                                "provider": "vault-secret",
+                                "path": "app-sre/creds/global-pull-secret",
+                                "version": 5,
+                                "name": "pull-secret",
+                                "type": "kubernetes.io/dockerconfigjson",
+                                "annotations": None,
+                                "labels": None,
+                                "metadata": None,
+                            },
+                        ],
+                    }
+                ],
+                "externalResources": [
+                    {
+                        "provider": "aws",
+                        "provisioner": {"name": "backplane-aws"},
+                        "resources": [
+                            {
+                                "provider": "rds",
+                                "identifier": "backplane-db",
+                                "output_resource_name": "backplane-db-rds",
+                            }
+                        ],
+                    }
+                ],
+            }
+        ],
+    }
+
+
+def test_parse_hcl_kv2_deny_and_metadata_exclusion() -> None:
+    hcl = """
+    # comment
+    path "osd-sre/data/ims/*" {
+      capabilities = ["create", "read", "update"]
+    }
+    path "osd-sre/data/ims/restricted" {
+      capabilities = ["deny"]
+    }
+    path "other/metadata/foo/*" {
+      capabilities = ["update", "read"]
+    }
+    """
+    rules = parse_vault_policy_hcl("pol", hcl)
+    assert policy_grants_write(rules, "osd-sre/ims/ims-prod") is True
+    assert policy_grants_write(rules, "osd-sre/ims/restricted") is False
+    assert policy_grants_write(rules, "other/foo/bar") is False
+
+
+def test_build_inventory_scopes_vault_instance_and_separates_owners() -> None:
+    records = {
+        r.vault_path: r
+        for r in build_inventory(
+            _sample_gql_data(), vault_instance="https://vault.devshift.net"
+        )
+    }
+
+    ims = records["osd-sre/ims/ims-prod"]
+    assert ims.kv_version == "kv-v2"
+    # stage-only-rw on vault.stage.devshift.net must not leak into prod owners
+    assert ims.owners == ("sre",)
+    assert ims.owner_source == "vault-rbac-write"
+    assert ims.admin_write_rbac_roles == ("app-sre",)
+    assert ims.consumers[0].pickup_mode == "qontract-recycle"
+    assert ims.is_opaque_unclassified is True
+
+    sast = records["app-sre/creds/sast"]
+    assert sast.kv_version == "kv-v1"
+    assert sast.owners == ("app-sre",)
+    assert sast.owner_source == "vault-rbac-admin-only"
+    assert sast.is_shared_secret is True
+    assert sast.is_opaque_unclassified is True
+
+    pull = records["app-sre/creds/global-pull-secret"]
+    assert pull.credential_type == "pull-secret"
+    assert pull.is_opaque_unclassified is False
+
+    rds = records[
+        "app-sre/integrations-output/external-resources/backplanep05ue1/backplane-prod/backplane-db-rds"
+    ]
+    assert rds.owners == ("backplane",)
+    assert rds.owner_source == "graphql-er-spec"
+    assert rds.producer == "erv2"
+    assert rds.credential_type == "rds-password"
+    assert rds.is_opaque_unclassified is False
+
+
+def test_filter_metrics_rows_and_markdown() -> None:
+    records = build_inventory(
+        _sample_gql_data(), vault_instance="https://vault.devshift.net"
+    )
+
+    filtered = filter_inventory(records, mount="osd-sre", only_gaps=True)
+    assert [r.vault_path for r in filtered] == ["osd-sre/ims/ims-prod"]
+
+    buckets = compute_metric_buckets(records)
+    assert (
+        buckets[
+            SecretInventoryMetricBucket(
+                mount="osd-sre",
+                kv_version="kv-v2",
+                owner_source="vault-rbac-write",
+                classified="false",
+            )
+        ]
+        == 1
+    )
+    assert (
+        buckets[
+            SecretInventoryMetricBucket(
+                mount="app-sre",
+                kv_version="kv-v1",
+                owner_source="graphql-er-spec",
+                classified="true",
+            )
+        ]
+        == 1
+    )
+
+    rows = to_cli_rows(records)
+    assert len(rows) == 4
+    md = render_markdown_report(records, vault_instance="https://vault.devshift.net")
+    assert "# Vault Secret Inventory Report" in md
+    assert "`osd-sre/ims/ims-prod`" in md
+
+
+def test_query_inventory_data_falls_back_on_missing_newer_fields() -> None:
+    calls: list[str] = []
+
+    def fake_query(q: str) -> dict[str, Any]:
+        calls.append(q)
+        if len(calls) == 1:
+            raise RuntimeError('Cannot query field "metadata" on type')
+        return {"namespaces": []}
+
+    result = query_inventory_data(fake_query)
+    assert result == {"namespaces": []}
+    assert len(calls) == 2
+    assert "metadata {" in calls[0]
+    assert "metadata {" not in calls[1]
