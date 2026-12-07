@@ -5826,18 +5826,6 @@ def test_two_rotation_entries_share_fresh_role(
     result = pg.exec_psql(EXECUTOR, db, "CREATE SCHEMA sharedschema;")
     assert result.returncode == 0, result.stderr
 
-    # the harness controller double does not implement delete_job:
-    # model the production behavior -- a deleted job no longer exists
-    # (neither in the status cache nor among the runnable enqueued
-    # jobs) -- so the retry after the transient failure converges
-    def _delete_job(job_name: str) -> None:
-        harness._job_status.pop(job_name, None)
-        harness.enqueued_jobs[:] = [
-            j for j in harness.enqueued_jobs if j.name() != job_name
-        ]
-
-    harness.controller.delete_job.side_effect = _delete_job
-
     valid_a = make_db_access(
         database=db,
         role="cs_shared",
@@ -10532,6 +10520,18 @@ def test_fresh_database_public_create_warns_when_executor_cannot_revoke(
             schemas_csv="public",
         ),
     )
+    warned = "PUBLIC keeps CREATE on schema public in the new database" in (
+        result.stderr
+    )
+    entries = _public_schema_create_entries(pg, "o23_fresh")
+    if int(pg.version) < 15:
+        assert warned, result.stderr
+        assert entries == "1"
+    else:
+        assert not warned, result.stderr
+        assert entries == "0"
+
+
 def _public_database_create_entries(pg: PostgresContainer, db: str) -> str:
     """How many PUBLIC CREATE entries the database's ACL carries."""
     return pg.query(
@@ -10587,18 +10587,6 @@ def test_concurrently_created_database_keeps_public_privileges(
 
     _run_provision(pg, script)
     assert _public_database_create_entries(pg, db) == "1"
-
-
-    warned = "PUBLIC keeps CREATE on schema public in the new database" in (
-        result.stderr
-    )
-    entries = _public_schema_create_entries(pg, "o23_fresh")
-    if int(pg.version) < 15:
-        assert warned, result.stderr
-        assert entries == "1"
-    else:
-        assert not warned, result.stderr
-        assert entries == "0"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -10690,6 +10678,8 @@ def test_empty_quoted_search_path_elements_are_skipped(
         "CREATE SCHEMA ee_sales; "
         "CREATE TABLE ee_sales.orders (id int, note text); "
         "INSERT INTO ee_sales.orders VALUES (1, 'ee-sales'); "
+        "CREATE TABLE ee_sales.sales_only (id int, note text); "
+        "INSERT INTO ee_sales.sales_only VALUES (1, 'ee-sales-only'); "
         "CREATE SCHEMA ee_mk; "
         "CREATE TABLE ee_mk.orders (id int, note text); "
         "INSERT INTO ee_mk.orders VALUES (1, 'ee-marker'); "
@@ -10735,15 +10725,25 @@ def test_empty_quoted_search_path_elements_are_skipped(
             where=where,
         )
 
+    def assert_configured_suffix(user: str, password: str, where: str) -> None:
+        # a table only the configured schema has: the stored prefix
+        # alone cannot resolve it, so this proves the configured
+        # schemas are still appended to the applied path
+        result = pg.login(user, password, db, "SELECT note FROM sales_only;")
+        assert result.returncode == 0, f"{where}: {result.stderr}"
+        assert "ee-sales-only" in result.stdout, f"{where}: {result.stdout}"
+
     assert_marker(login, DB_PASSWORD, "before the switch")
 
     role_config = make_db_access(database=db, username=login, role=role, access=access)
     _run_provision(pg, build_script(role_config, legacy_config))
     assert_marker(login, DB_PASSWORD, "after the switch")
+    assert_configured_suffix(login, DB_PASSWORD, "after the switch")
     assert _stored_search_path(pg, db, role) == spec.expected_store
 
     _run_provision(pg, build_script(role_config))
     assert_marker(login, DB_PASSWORD, "after an unchanged rerun")
+    assert_configured_suffix(login, DB_PASSWORD, "after an unchanged rerun")
     assert _stored_search_path(pg, db, role) == spec.expected_store
 
     rotation_config = make_db_access(
@@ -10751,3 +10751,4 @@ def test_empty_quoted_search_path_elements_are_skipped(
     )
     _run_provision(pg, build_script(rotation_config), password=P27_ROTATION_PASSWORD)
     assert_marker(f"{login}2", P27_ROTATION_PASSWORD, "rotation login")
+    assert_configured_suffix(f"{login}2", P27_ROTATION_PASSWORD, "rotation login")

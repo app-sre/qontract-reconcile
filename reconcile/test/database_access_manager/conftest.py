@@ -748,6 +748,7 @@ class DamJobHarness:
         self.controller = MagicMock()
         self.controller.get_job_status.side_effect = self._poll_job_status
         self.controller.enqueue_job.side_effect = self._enqueue
+        self.controller.delete_job.side_effect = self._delete_job
         mocker.patch(
             "reconcile.database_access_manager.integration.K8sJobController",
             return_value=self.controller,
@@ -803,6 +804,13 @@ class DamJobHarness:
         self.enqueued_jobs.append(job)
         # a replacement job has not run yet
         self._job_status.pop(job.name(), None)
+
+    def _delete_job(self, job_name: str) -> None:
+        # like the real controller: the job is gone (neither in the
+        # status cache nor among the runnable enqueued jobs), its
+        # job-bound secret is not touched
+        self._job_status.pop(job_name, None)
+        self.enqueued_jobs[:] = [j for j in self.enqueued_jobs if j.name() != job_name]
 
     def _poll_job_status(self, job_name: str) -> JobStatus:
         if job_name in self._held_jobs:

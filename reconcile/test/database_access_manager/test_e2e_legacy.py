@@ -29,17 +29,19 @@ Run explicitly:
 # | L10 | Password authentication is enforced for app logins        | Only the correct password connects; wrong or missing passwords are rejected; only fixture roles keep trust.                                               | `test_legacy_password_auth_enforced`              |
 # | L11 | A failed run on an adopted database                        | PUBLIC keeps CONNECT after a failed run (the revoke rolls back with the transaction); a successful run still revokes it and locks PUBLIC-connecting logins out.| `test_legacy_revoke_public_rolls_back_with_failed_run` |
 # | L12 | Deprovision with a nonempty access list for an absent login | The missing-login guard runs BEFORE the revoke block: the deprovision is a successful no-op (nothing to deprovision) and the access list's schema keeps its objects.  | `test_legacy_deprovision_missing_login_nonempty_access` |
+# | L13 | A failed replacement of a stale job is retried            | The retry revokes the schema only the stale job granted (bar) and keeps the desired grant (foo) on real privileges; its success settles the entry.            | `test_legacy_failed_replacement_retry_revokes_stale_schema` |
 
 from __future__ import annotations
 
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from reconcile.database_access_manager.integration import JobFailedError
 from reconcile.test.database_access_manager.conftest import (
     DB_PASSWORD,
+    E2E_STATE_KEY,
     EXECUTOR,
     PG_VERSIONS,
     _create_database,
@@ -49,11 +51,13 @@ from reconcile.test.database_access_manager.conftest import (
     build_script,
     make_db_access,
 )
+from reconcile.utils.jobcontroller.models import JobStatus
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from subprocess import CompletedProcess
 
+    from reconcile.database_access_manager.jobs import DatabaseAccessJob
     from reconcile.test.database_access_manager.conftest import (
         DamJobHarness,
         PostgresContainer,
@@ -711,3 +715,96 @@ def test_legacy_revoke_public_rolls_back_with_failed_run(
     assert "permission denied" in result.stderr, result.stderr
     result = pg.login("rb_user", DB_PASSWORD, db)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("postgres", PG_VERSIONS, indirect=True)
+def test_legacy_failed_replacement_retry_revokes_stale_schema(
+    postgres: PostgresContainer,
+    dam_harness_factory: Callable[..., DamJobHarness],
+) -> None:
+    """L13 — the failed-replacement retry converges on real privileges.
+
+    The configuration (SELECT on foo) is settled. It is changed to one
+    that also grants SELECT on bar and reverted to foo while that job
+    runs, so the settled state matches the desired configuration again.
+
+    1. The finished bar job is stale: its replacement is enqueued with
+       the merged pending marker {foo, bar}.
+    2. The replacement fails (foo is temporarily renamed, so its grant
+       fails inside the transaction) and is removed.
+    3. The retry uses the marker -- with the matching settled state it
+       is the only record of bar -- and its success settles the entry.
+
+    Required behavior: the login published by the retry has lost every
+    access to bar and keeps SELECT on foo.
+    """
+    pg = postgres
+    harness = dam_harness_factory(pg)
+    db = "legacy_retry_db"
+    _create_database(pg, db)
+    # legacy mode grants table privileges only: PUBLIC holds USAGE on
+    # both schemas (like on public), so the table grants decide access
+    setup = pg.exec_psql(
+        EXECUTOR,
+        db,
+        "CREATE SCHEMA foo; CREATE TABLE foo.t (id int); INSERT INTO foo.t VALUES (1); "
+        "CREATE SCHEMA bar; CREATE TABLE bar.t (id int); INSERT INTO bar.t VALUES (2); "
+        "GRANT USAGE ON SCHEMA foo, bar TO PUBLIC;",
+    )
+    assert setup.returncode == 0, setup.stderr
+
+    desired = make_db_access(
+        database=db, username="retry_user", access=[("foo", ("SELECT",))]
+    )
+    with_bar = make_db_access(
+        database=db,
+        username="retry_user",
+        access=[("foo", ("SELECT",)), ("bar", ("SELECT",))],
+    )
+    harness.run(desired)
+
+    # the bar configuration's job stays in flight after its enqueue
+    enqueue = harness.controller.enqueue_job.side_effect
+
+    def enqueue_and_hold(job: DatabaseAccessJob, **kwargs: Any) -> None:
+        enqueue(job, **kwargs)
+        harness.hold_job(job.name())
+
+    harness.controller.enqueue_job.side_effect = enqueue_and_hold
+    harness.run(with_bar)
+    harness.controller.enqueue_job.side_effect = enqueue
+    bar_job = harness.enqueued_jobs[-1]
+
+    # the configuration is reverted while the bar job runs; it finishes
+    # and grants bar (premise)
+    harness.release_job(bar_job.name())
+    assert harness.controller.get_job_status(bar_job.name()) == JobStatus.SUCCESS
+    result = pg.login(
+        "retry_user", bar_job.user_connection.password, db, "SELECT id FROM bar.t;"
+    )
+    assert result.returncode == 0, result.stderr
+    assert "2" in result.stdout, result.stdout
+
+    # 1 + 2: the stale bar job is replaced, and the replacement fails
+    rename = pg.exec_psql(EXECUTOR, db, "ALTER SCHEMA foo RENAME TO foo_off;")
+    assert rename.returncode == 0, rename.stderr
+    with pytest.raises(JobFailedError):
+        harness.run(desired)
+    rename = pg.exec_psql(EXECUTOR, db, "ALTER SCHEMA foo_off RENAME TO foo;")
+    assert rename.returncode == 0, rename.stderr
+    with pytest.raises(JobFailedError):
+        harness.run(desired)  # removes the failed replacement
+
+    # 3: the retry succeeds and settles
+    harness.run(desired)
+    assert harness.state.get(E2E_STATE_KEY) == desired.model_dump(by_alias=True)
+    assert not harness.state.exists(f"{E2E_STATE_KEY}#pending")
+
+    login = harness.last_published_credential()
+    result = pg.login(login.user, login.password, db, "SELECT id FROM foo.t;")
+    assert result.returncode == 0, result.stderr
+    assert "1" in result.stdout, result.stdout
+    result = pg.login(login.user, login.password, db, "SELECT id FROM bar.t;")
+    assert result.returncode != 0, "the login kept access to bar after the retry"
+    assert "permission denied for table t" in result.stderr, result.stderr
