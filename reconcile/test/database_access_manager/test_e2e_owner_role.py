@@ -133,6 +133,7 @@ if TYPE_CHECKING:
 # | P27 | A raw path with EMPTY quoted elements (from SET search_path = '', public: leading, between names, trailing) | Empty quoted elements are skipped like PostgreSQL skips them: the native resolution (public, or the marker schema) survives the migration, a rerun and a rotation login, the configured schema never wins, and a user's trailing "" is never stored as the no-append marker. | `test_empty_quoted_search_path_elements_are_skipped` |
 # | O22 | A database DAM creates in role mode, unrelated login with CONNECT via PUBLIC | PUBLIC's CREATE on schema public is revoked in the fresh database (red on 13/14, no-op on 15+): the unrelated login connects but cannot create a table in public; the DAM login keeps creating role-owned tables; an adopted database keeps its schema ACL. | `test_fresh_database_public_schema_closed_to_unrelated_logins` |
 # | O23 | A fresh database whose public schema the executor does not own (PG13/14 template1 owned by the bootstrap superuser) | The job still succeeds and emits an explicit WARNING with the manual REVOKE; PUBLIC keeps CREATE on 13/14; no warning and no PUBLIC CREATE on 15+. | `test_fresh_database_public_create_warns_when_executor_cannot_revoke` |
+# | O24 | Another session creates the target database between the job's existence check and its CREATE DATABASE | The job fails on "already exists" before any fresh-database revoke: PUBLIC keeps the CREATE right the other session granted, also after the retry, which treats the database as adopted. | `test_concurrently_created_database_keeps_public_privileges` |
 
 
 # test passwords (annotated for the secret scanner; not secrets)
@@ -10531,6 +10532,63 @@ def test_fresh_database_public_create_warns_when_executor_cannot_revoke(
             schemas_csv="public",
         ),
     )
+def _public_database_create_entries(pg: PostgresContainer, db: str) -> str:
+    """How many PUBLIC CREATE entries the database's ACL carries."""
+    return pg.query(
+        EXECUTOR,
+        "postgres",
+        "SELECT count(*) FROM pg_database d "
+        "CROSS JOIN LATERAL aclexplode(d.datacl) AS a "
+        f"WHERE d.datname = '{db}' AND a.grantee = 0 "
+        "AND a.privilege_type = 'CREATE'",
+    )
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("postgres", PG_VERSIONS, indirect=True)
+def test_concurrently_created_database_keeps_public_privileges(
+    postgres: PostgresContainer,
+) -> None:
+    """O24 — A database created concurrently is never treated as fresh.
+
+    The job records whether the target database exists, then creates
+    it. If another session creates it in between (e.g. the job of
+    another entry on the same new database) and grants PUBLIC CREATE on
+    it, the job did not create that database and must not change its
+    PUBLIC privileges.
+
+    Required behavior: the job fails on "already exists" before any
+    fresh-database revoke, PUBLIC keeps CREATE on the database, and the
+    retry treats the database as adopted and keeps it too. The
+    concurrent session is simulated by a statement injected right after
+    the existence check.
+    """
+    pg = postgres
+    db = "o24_race"
+    script = _render_provision(
+        db, "o24_app", role="o24_own", access_list="public|ALL", schemas_csv="public"
+    )
+    anchor = "AS dam_db_new \\gset\n"
+    assert script.count(anchor) == 1
+    raced_script = script.replace(
+        anchor,
+        f'{anchor}CREATE DATABASE "{db}";\nGRANT CREATE ON DATABASE "{db}" TO PUBLIC;\n',
+    )
+
+    result = pg.exec_psql(
+        EXECUTOR,
+        "postgres",
+        raced_script,
+        extra_args=["-v", f"db_user_password={DB_PASSWORD}"],
+    )
+    assert result.returncode != 0, "the raced job did not fail"
+    assert "already exists" in result.stderr, result.stderr
+    assert _public_database_create_entries(pg, db) == "1"
+
+    _run_provision(pg, script)
+    assert _public_database_create_entries(pg, db) == "1"
+
+
     warned = "PUBLIC keeps CREATE on schema public in the new database" in (
         result.stderr
     )

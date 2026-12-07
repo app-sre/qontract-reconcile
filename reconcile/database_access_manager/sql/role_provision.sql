@@ -18,8 +18,12 @@
 -- default database) and only revoke public access for freshly
 -- created databases (postgres 15 compliance)
 SELECT NOT EXISTS (SELECT FROM pg_database WHERE datname = '{database_literal}') AS dam_db_new \gset
-SELECT 'CREATE DATABASE "{database}"'
-WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '{database_literal}');\gexec
+-- unconditional inside the \if: a database another session created
+-- after the check above fails the job on "already exists" before any
+-- fresh-database revoke, and the retry treats it as adopted
+\if :dam_db_new
+CREATE DATABASE "{database}";
+\endif
 \if :dam_db_new
 /* revoke only CREATE for postgres 15 compliance (public cannot create
    objects in the database). CONNECT stays with PUBLIC: multiple
