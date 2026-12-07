@@ -849,6 +849,20 @@ def _process_db_access(
                     current_admin_connection = _admin_connection(
                         oc, namespace_name, admin_secret_name
                     )
+                    # if it moved, neither settle, publish nor replace:
+                    # publication and the replacement would use the
+                    # endpoint read at the start, and the admin
+                    # identity checks above ran against that read. The
+                    # pending marker stays, so the next reconcile
+                    # starts with consistent reads
+                    if not _same_endpoint(admin_connection, current_admin_connection):
+                        logging.warning(
+                            f"admin endpoint of {state_key} changed during "
+                            "this reconciliation, not settling job "
+                            f"{job_name} -- it will be reconciled on the "
+                            "next run"
+                        )
+                        return
                     if job_digest == _configuration_digest(
                         db_access
                     ) and _same_endpoint(job_connection, current_admin_connection):

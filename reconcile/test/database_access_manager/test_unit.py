@@ -2660,7 +2660,10 @@ def test_process_settled_job_on_different_endpoint_is_replaced(
     # have applied (what it applied against the current endpoint is
     # unknown)
     dbam_controller.enqueue_job.assert_called_once()
-    assert "foo|ALL" in enqueued_job(dbam_controller).script
+    replacement = enqueued_job(dbam_controller)
+    assert "foo|ALL" in replacement.script
+    assert replacement.user_connection.host == "localhost"
+    assert replacement.user_connection.port == "5432"
     # no credential is published: the settled job's password belongs
     # to the old endpoint, and the replacement has not finished yet
     vault_mock.write.assert_not_called()
@@ -2929,12 +2932,13 @@ def _settled_job_reconcile(
     dbam_controller: MagicMock,
     oc: MagicMock,
     admin_secrets: list[dict[str, dict[str, str]]],
+    job_host: str = "localhost",
 ) -> FakeDamState:
     """Set up a reconcile that observes the entry's job as finished
     SUCCESS on its first poll: the job ran the current configuration on
-    the endpoint of the first admin secret read (localhost:5432) and
-    its pending marker is still unsettled. The admin secret reads
-    return the given secrets in order, the last one repeatedly."""
+    job_host:5432 (by default the endpoint of the first admin secret
+    read) and its pending marker is still unsettled. The admin secret
+    reads return the given secrets in order, the last one repeatedly."""
     state = FakeDamState()
     state.add(f"{STATE_KEY}#pending", value=db_access.model_dump(by_alias=True))
     job_name = _job_name(STATE_KEY, JOB_IMAGE, ADMIN_SECRET_NAME, None)
@@ -2942,7 +2946,7 @@ def _settled_job_reconcile(
         _build_script(
             db_access, None, _resolve_username(db_access, STATE_KEY), "admin"
         ),
-        host="localhost",
+        host=job_host,
         port="5432",
     )
     admin_secret_reads = iter(admin_secrets)
@@ -2965,6 +2969,7 @@ def _settled_job_reconcile(
     return state
 
 
+@pytest.mark.parametrize("job_host", ["localhost", "moved.example.com"])
 @pytest.mark.parametrize("delete", [False, True])
 def test_process_settled_job_on_moved_endpoint_is_not_settled(
     db_access_role: DatabaseAccessV1,
@@ -2975,28 +2980,32 @@ def test_process_settled_job_on_moved_endpoint_is_not_settled(
     oc: MagicMock,
     oc_map: MagicMock,
     delete: bool,
+    job_host: str,
 ) -> None:
     """The admin secret moves to another endpoint after DAM read it at
     the start of the reconcile, while the job-status lookups ran. The
-    finished job ran on the old endpoint: settling it would publish the
-    old endpoint (provision) or record a deletion on the current
-    endpoint that never happened (delete), and clear the pending
-    marker. The endpoint comparison uses a fresh admin secret read, so
-    the job is treated as stale: it is replaced with a full revoke,
-    nothing is published or settled and the pending marker stays."""
+    finished job ran either on the endpoint read first (localhost) or
+    on the moved one. Either way the two admin reads disagree: settling
+    would publish the endpoint read first with a password the job set
+    on the moved one, and a replacement would target the endpoint read
+    first. Nothing is settled, published or enqueued in this reconcile:
+    the pending marker stays, and the next reconcile starts with
+    consistent admin reads."""
     db_access = db_access_role.model_copy(deep=True)
     db_access.delete = delete
     state = _settled_job_reconcile(
-        db_access, dbam_controller, oc, [ADMIN_SECRET, MOVED_ADMIN_SECRET]
+        db_access,
+        dbam_controller,
+        oc,
+        [ADMIN_SECRET, MOVED_ADMIN_SECRET],
+        job_host=job_host,
     )
     run_process(db_access, state, secret_reader, vault_mock, db_access_namespace)
 
     vault_mock.write.assert_not_called()
     assert not state.exists(STATE_KEY)
     assert state.exists(f"{STATE_KEY}#pending")
-    dbam_controller.enqueue_job.assert_called_once()
-    if not delete:
-        assert "foo|ALL" in enqueued_job(dbam_controller).script
+    dbam_controller.enqueue_job.assert_not_called()
 
 
 @pytest.mark.parametrize("delete", [False, True])
