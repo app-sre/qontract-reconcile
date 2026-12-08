@@ -48,10 +48,12 @@ async def _authorize(request: Request, user: User) -> None:
     if opa_client.should_skip(request.url.path):
         return
 
-    params: dict[str, str | list[str]] = {}
-    for key in request.query_params:
-        values = request.query_params.getlist(key)
-        params[key] = values[0] if len(values) == 1 else values
+    query: dict[str, list[str]] = {}
+    for key, value in request.query_params.multi_items():
+        query.setdefault(key, []).append(value)
+    params: dict[str, str | list[str]] = {
+        k: v[0] if len(v) == 1 else v for k, v in query.items()
+    }
 
     with contextlib.suppress(ValueError, UnicodeDecodeError):
         body = await request.json()
