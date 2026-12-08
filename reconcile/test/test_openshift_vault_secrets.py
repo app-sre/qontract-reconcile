@@ -1,18 +1,16 @@
 from __future__ import annotations
 
 import logging
-from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from threading import Event
 from typing import TYPE_CHECKING, Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 import yaml
 
 from reconcile import openshift_base as ob
 from reconcile import openshift_vault_secrets as sut
-from reconcile.utils.oc import BoundedResourceItems, FieldIsImmutableError
+from reconcile.utils.oc import FieldIsImmutableError
 from reconcile.utils.openshift_resource import OpenshiftResource, ResourceInventory
 
 if TYPE_CHECKING:
@@ -52,16 +50,8 @@ def _managed_secret(name: str) -> OpenshiftResource:
     ).annotate(canonicalize=False)
 
 
-def _set_pods(
-    oc: MagicMock,
-    pods: list[dict[str, Any]],
-    *,
-    truncated: bool = False,
-) -> None:
-    oc.get_pods_bounded.return_value = BoundedResourceItems(
-        items=pods,
-        truncated=truncated,
-    )
+def _set_pods(oc: MagicMock, pods: list[dict[str, Any]]) -> None:
+    oc.get_items.return_value = pods
 
 
 def _apply_options(
@@ -304,13 +294,13 @@ def test_deletion_detector_rejects_malformed_supported_references(
         sut.get_secret_references_for_deletion_guard(pod_spec)
 
 
-def test_secret_in_use_gate_warns_for_live_consumer(
+def test_secret_usage_advisory_warns_for_live_consumer(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     oc = MagicMock()
     _set_pods(oc, [_pod("consumer", SECRET_NAME)])
 
-    sut.SecretInUseDeletionGate().check_before_delete(
+    sut.SecretUsageAdvisory().check_before_delete(
         oc=oc,
         cluster="cluster",
         namespace="namespace",
@@ -321,9 +311,10 @@ def test_secret_in_use_gate_warns_for_live_consumer(
     assert "Secret referenced-secret is referenced" in caplog.text
     assert "Pod/consumer" in caplog.text
     assert "deletion will continue" in caplog.text
+    oc.get_items.assert_called_once_with("Pod", namespace="namespace")
 
 
-def test_secret_in_use_gate_reuses_bounded_namespace_snapshot(
+def test_secret_usage_advisory_scans_for_each_secret(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     oc = MagicMock()
@@ -334,7 +325,7 @@ def test_secret_in_use_gate_reuses_bounded_namespace_snapshot(
             _pod("second-consumer", "second-secret"),
         ],
     )
-    gate = sut.SecretInUseDeletionGate()
+    gate = sut.SecretUsageAdvisory()
 
     for secret_name in ("first-secret", "second-secret"):
         gate.check_before_delete(
@@ -345,68 +336,18 @@ def test_secret_in_use_gate_reuses_bounded_namespace_snapshot(
             resource_name=secret_name,
         )
 
-    oc.get_pods_bounded.assert_called_once_with(
-        namespace="namespace", limit=sut.MAX_PODS_PER_SNAPSHOT
-    )
+    assert oc.get_items.call_count == 2
+    oc.get_items.assert_has_calls([
+        call("Pod", namespace="namespace"),
+        call("Pod", namespace="namespace"),
+    ])
     assert "Pod/first-consumer" in caplog.text
     assert "Pod/second-consumer" in caplog.text
 
 
-def test_secret_in_use_gate_single_flights_concurrent_snapshot_builds(
-    mocker: MockerFixture,
-) -> None:
-    inventory_started = Event()
-    release_inventory = Event()
-    second_worker_waiting = Event()
-    oc = MagicMock()
-
-    class SignalingFuture(Future[Any]):
-        def result(self, timeout: float | None = None) -> Any:
-            second_worker_waiting.set()
-            return super().result(timeout=timeout)
-
-    def get_pods_bounded(**_kwargs: Any) -> BoundedResourceItems:
-        inventory_started.set()
-        assert release_inventory.wait(timeout=10)
-        return BoundedResourceItems(
-            items=[_pod("consumer", SECRET_NAME)],
-            truncated=False,
-        )
-
-    oc.get_pods_bounded.side_effect = get_pods_bounded
-    mocker.patch.object(sut, "Future", SignalingFuture)
-    gate = sut.SecretInUseDeletionGate()
-
-    def check_reference() -> None:
-        gate.check_before_delete(
-            oc=oc,
-            cluster="cluster",
-            namespace="namespace",
-            resource_type="Secret",
-            resource_name=SECRET_NAME,
-        )
-
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        first = executor.submit(check_reference)
-        assert inventory_started.wait(timeout=5)
-        second = executor.submit(check_reference)
-        try:
-            assert second_worker_waiting.wait(timeout=5)
-        finally:
-            release_inventory.set()
-        first.result(timeout=5)
-        second.result(timeout=5)
-
-    oc.get_pods_bounded.assert_called_once_with(
-        namespace="namespace", limit=sut.MAX_PODS_PER_SNAPSHOT
-    )
-
-
-def test_secret_in_use_gate_bounds_consumer_samples_and_sanitizes_names(
+def test_secret_usage_advisory_logs_all_consumers_and_sanitizes_names(
     caplog: pytest.LogCaptureFixture,
-    mocker: MockerFixture,
 ) -> None:
-    mocker.patch.object(sut, "MAX_CONSUMER_SAMPLES", 2)
     oc = MagicMock()
     _set_pods(
         oc,
@@ -417,7 +358,7 @@ def test_secret_in_use_gate_bounds_consumer_samples_and_sanitizes_names(
         ],
     )
 
-    sut.SecretInUseDeletionGate().check_before_delete(
+    sut.SecretUsageAdvisory().check_before_delete(
         oc=oc,
         cluster="cluster",
         namespace="namespace",
@@ -425,105 +366,22 @@ def test_secret_in_use_gate_bounds_consumer_samples_and_sanitizes_names(
         resource_name=SECRET_NAME,
     )
 
-    assert "referenced by 3 non-terminal Pod(s)" in caplog.text
+    assert "referenced by non-terminal Pods" in caplog.text
     assert "Pod/first?forged" in caplog.text
     assert "Pod/second" in caplog.text
-    assert "not-logged" not in caplog.text
+    assert "Pod/not-logged" in caplog.text
     assert "first\nforged" not in caplog.text
 
 
-def test_secret_in_use_gate_bounds_snapshot_work(
-    caplog: pytest.LogCaptureFixture,
-    mocker: MockerFixture,
-) -> None:
-    mocker.patch.object(sut, "MAX_PODS_PER_SNAPSHOT", 1)
-    oc = MagicMock()
-    _set_pods(oc, [_pod("first", "first-secret")], truncated=True)
-    gate = sut.SecretInUseDeletionGate()
-
-    gate.check_before_delete(
-        oc=oc,
-        cluster="cluster",
-        namespace="namespace",
-        resource_type="Secret",
-        resource_name="first-secret",
-    )
-    gate.check_before_delete(
-        oc=oc,
-        cluster="cluster",
-        namespace="namespace",
-        resource_type="Secret",
-        resource_name="second-secret",
-    )
-
-    assert "inspected at most 1 Pods; additional Pods exist" in caplog.text
-    assert "Secret first-secret is referenced" in caplog.text
-    assert "Secret second-secret is referenced" not in caplog.text
-    oc.get_pods_bounded.assert_called_once_with(namespace="namespace", limit=1)
-
-
-def test_secret_in_use_gate_bounds_reference_associations(
-    caplog: pytest.LogCaptureFixture,
-    mocker: MockerFixture,
-) -> None:
-    mocker.patch.object(sut, "MAX_REFERENCE_ASSOCIATIONS_PER_SNAPSHOT", 1)
-    oc = MagicMock()
-    pod = _pod("consumer", "first-secret")
-    pod["spec"]["volumes"].append({"secret": {"secretName": "second-secret"}})
-    _set_pods(oc, [pod])
-    gate = sut.SecretInUseDeletionGate()
-
-    for secret_name in ("first-secret", "second-secret"):
-        gate.check_before_delete(
-            oc=oc,
-            cluster="cluster",
-            namespace="namespace",
-            resource_type="Secret",
-            resource_name=secret_name,
-        )
-
-    assert "reached its 1-reference limit" in caplog.text
-    assert caplog.text.count("non-terminal Pod(s)") == 1
-    oc.get_pods_bounded.assert_called_once_with(
-        namespace="namespace", limit=sut.MAX_PODS_PER_SNAPSHOT
-    )
-
-
-def test_secret_in_use_gate_bounds_malformed_pod_warnings(
-    caplog: pytest.LogCaptureFixture,
-    mocker: MockerFixture,
-) -> None:
-    mocker.patch.object(sut, "MAX_PARSE_WARNING_SAMPLES", 1)
-    oc = MagicMock()
-    _set_pods(
-        oc,
-        [
-            {"metadata": {"name": f"malformed-{index}"}, "spec": {}}
-            for index in range(3)
-        ],
-    )
-
-    sut.SecretInUseDeletionGate().check_before_delete(
-        oc=oc,
-        cluster="cluster",
-        namespace="namespace",
-        resource_type="Secret",
-        resource_name=SECRET_NAME,
-    )
-
-    assert caplog.text.count("pod_index=") == 1
-    assert "Suppressed 2 additional malformed-Pod advisory warnings" in caplog.text
-
-
 @pytest.mark.parametrize("phase", ["Failed", "Succeeded"])
-def test_secret_in_use_gate_ignores_terminal_pods(
+def test_secret_usage_advisory_ignores_terminal_pods(
     phase: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     oc = MagicMock()
     _set_pods(oc, [_pod("consumer", SECRET_NAME, phase)])
 
-    sut.SecretInUseDeletionGate().check_before_delete(
+    sut.SecretUsageAdvisory().check_before_delete(
         oc=oc,
         cluster="cluster",
         namespace="namespace",
@@ -535,14 +393,14 @@ def test_secret_in_use_gate_ignores_terminal_pods(
 
 
 @pytest.mark.parametrize("phase", [None, "Pending", "Running", "Unknown"])
-def test_secret_in_use_gate_warns_for_every_non_terminal_phase(
+def test_secret_usage_advisory_warns_for_every_non_terminal_phase(
     phase: str | None,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     oc = MagicMock()
     _set_pods(oc, [_pod("consumer", SECRET_NAME, phase)])
 
-    sut.SecretInUseDeletionGate().check_before_delete(
+    sut.SecretUsageAdvisory().check_before_delete(
         oc=oc,
         cluster="cluster",
         namespace="namespace",
@@ -553,13 +411,13 @@ def test_secret_in_use_gate_warns_for_every_non_terminal_phase(
     assert "Secret referenced-secret is referenced" in caplog.text
 
 
-def test_secret_in_use_gate_ignores_unreferenced_secret(
+def test_secret_usage_advisory_ignores_unreferenced_secret(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     oc = MagicMock()
     _set_pods(oc, [_pod("consumer", "another-secret")])
 
-    sut.SecretInUseDeletionGate().check_before_delete(
+    sut.SecretUsageAdvisory().check_before_delete(
         oc=oc,
         cluster="cluster",
         namespace="namespace",
@@ -570,10 +428,10 @@ def test_secret_in_use_gate_ignores_unreferenced_secret(
     assert "referenced" not in caplog.text
 
 
-def test_secret_in_use_gate_ignores_non_secret_deletions() -> None:
+def test_secret_usage_advisory_ignores_non_secret_deletions() -> None:
     oc = MagicMock()
 
-    sut.SecretInUseDeletionGate().check_before_delete(
+    sut.SecretUsageAdvisory().check_before_delete(
         oc=oc,
         cluster="cluster",
         namespace="namespace",
@@ -581,7 +439,7 @@ def test_secret_in_use_gate_ignores_non_secret_deletions() -> None:
         resource_name="unrelated",
     )
 
-    oc.get_pods_bounded.assert_not_called()
+    oc.get_items.assert_not_called()
 
 
 @pytest.mark.parametrize("dry_run", [True, False])
@@ -591,11 +449,11 @@ def test_regular_delete_runs_advisory_immediately_before_delete(
     events: list[str] = []
     oc = MagicMock()
 
-    def get_pods_bounded(*_args: Any, **_kwargs: Any) -> BoundedResourceItems:
+    def get_items(*_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
         events.append("inventory")
-        return BoundedResourceItems(items=[], truncated=False)
+        return []
 
-    oc.get_pods_bounded.side_effect = get_pods_bounded
+    oc.get_items.side_effect = get_items
     oc.delete.side_effect = lambda *_args, **_kwargs: events.append("delete")
     oc_map = MagicMock()
     oc_map.get_cluster.return_value = oc
@@ -608,20 +466,21 @@ def test_regular_delete_runs_advisory_immediately_before_delete(
         resource_type="Secret",
         name=SECRET_NAME,
         enable_deletion=True,
-        deletion_gate=sut.SecretInUseDeletionGate(),
+        deletion_gate=sut.SecretUsageAdvisory(),
     )
 
     assert events == (["inventory"] if dry_run else ["inventory", "delete"])
+    oc.get_items.assert_called_once_with("Pod", namespace="namespace")
 
 
 def test_regular_delete_continues_without_exposing_inventory_error(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     oc = MagicMock()
-    oc.get_pods_bounded.side_effect = RuntimeError("sensitive provider detail")
+    oc.get_items.side_effect = RuntimeError("sensitive provider detail")
     oc_map = MagicMock()
     oc_map.get_cluster.return_value = oc
-    gate = sut.SecretInUseDeletionGate()
+    gate = sut.SecretUsageAdvisory()
 
     for secret_name in (SECRET_NAME, "another-secret"):
         ob.delete(
@@ -635,14 +494,18 @@ def test_regular_delete_continues_without_exposing_inventory_error(
             deletion_gate=gate,
         )
 
-    assert oc.get_pods_bounded.call_count == 1
+    assert oc.get_items.call_count == 2
+    oc.get_items.assert_has_calls([
+        call("Pod", namespace="namespace"),
+        call("Pod", namespace="namespace"),
+    ])
     assert oc.delete.call_count == 2
-    assert "SecretReferenceInventoryUnavailableError" in caplog.text
+    assert "RuntimeError" in caplog.text
     assert "sensitive provider detail" not in caplog.text
     assert "deletion will continue" in caplog.text
 
 
-def test_regular_delete_warns_with_safe_path_for_malformed_reference(
+def test_regular_delete_isolates_malformed_pod_and_warns_for_valid_consumer(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     oc = MagicMock()
@@ -652,7 +515,8 @@ def test_regular_delete_warns_with_safe_path_for_malformed_reference(
             {
                 "metadata": {"name": "malformed-consumer"},
                 "spec": {"containers": [], "volumes": [{"secret": {}}]},
-            }
+            },
+            _pod("valid-consumer", SECRET_NAME),
         ],
     )
     oc_map = MagicMock()
@@ -666,12 +530,13 @@ def test_regular_delete_warns_with_safe_path_for_malformed_reference(
         resource_type="Secret",
         name=SECRET_NAME,
         enable_deletion=True,
-        deletion_gate=sut.SecretInUseDeletionGate(),
+        deletion_gate=sut.SecretUsageAdvisory(),
     )
 
     oc.delete.assert_called_once_with("namespace", "Secret", SECRET_NAME)
-    assert "pod_index=0" in caplog.text
-    assert "field=spec.volumes[0].secret.secretName" in caplog.text
+    oc.get_items.assert_called_once_with("Pod", namespace="namespace")
+    assert "field=pods[0].spec.volumes[0].secret.secretName" in caplog.text
+    assert "Pod/valid-consumer" in caplog.text
     assert "deletion will continue" in caplog.text
 
 
@@ -685,12 +550,12 @@ def test_immutable_secret_replacement_runs_advisory_before_delete() -> None:
         if events == ["apply"]:
             raise FieldIsImmutableError
 
-    def get_pods_bounded(*_args: Any, **_kwargs: Any) -> BoundedResourceItems:
+    def get_items(*_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
         events.append("inventory")
-        return BoundedResourceItems(items=[], truncated=False)
+        return []
 
     oc.apply.side_effect = apply
-    oc.get_pods_bounded.side_effect = get_pods_bounded
+    oc.get_items.side_effect = get_items
     oc.delete.side_effect = lambda *_args, **_kwargs: events.append("delete")
     oc_map = MagicMock()
     oc_map.get_cluster.return_value = oc
@@ -704,10 +569,16 @@ def test_immutable_secret_replacement_runs_advisory_before_delete() -> None:
         resource=_managed_secret(SECRET_NAME),
         wait_for_namespace=False,
         recycle_pods=False,
-        deletion_gate=sut.SecretInUseDeletionGate(),
+        deletion_gate=sut.SecretUsageAdvisory(),
     )
 
     assert events == ["apply", "inventory", "delete", "apply"]
+    oc.get_items.assert_called_once_with("Pod", namespace="namespace")
+    annotated = oc.apply.call_args_list[0].args[1]
+    assert oc.apply.call_args_list == [
+        call("namespace", annotated),
+        call(namespace="namespace", resource=annotated),
+    ]
 
 
 def test_immutable_secret_replacement_warns_and_continues_for_live_consumer(
@@ -729,7 +600,7 @@ def test_immutable_secret_replacement_warns_and_continues_for_live_consumer(
         resource=_managed_secret(SECRET_NAME),
         wait_for_namespace=False,
         recycle_pods=False,
-        deletion_gate=sut.SecretInUseDeletionGate(),
+        deletion_gate=sut.SecretUsageAdvisory(),
     )
 
     oc.delete.assert_called_once_with(
@@ -737,7 +608,12 @@ def test_immutable_secret_replacement_warns_and_continues_for_live_consumer(
         kind="Secret",
         name=SECRET_NAME,
     )
-    assert oc.apply.call_count == 2
+    oc.get_items.assert_called_once_with("Pod", namespace="namespace")
+    annotated = oc.apply.call_args_list[0].args[1]
+    assert oc.apply.call_args_list == [
+        call("namespace", annotated),
+        call(namespace="namespace", resource=annotated),
+    ]
     assert "deletion will continue" in caplog.text
 
 
@@ -764,12 +640,16 @@ def test_advisory_does_not_change_reconciliation_outcome(
         oc_map=oc_map,
         ri=ri,
         thread_pool_size=1,
-        deletion_gate=sut.SecretInUseDeletionGate(),
+        deletion_gate=sut.SecretUsageAdvisory(),
     )
 
     assert sorted(action["name"] for action in actions) == ["referenced", "safe"]
     assert not ri.has_error_registered()
-    assert oc.get_pods_bounded.call_count == 1
+    assert oc.get_items.call_count == 2
+    oc.get_items.assert_has_calls([
+        call("Pod", namespace="namespace"),
+        call("Pod", namespace="namespace"),
+    ])
     assert "Secret referenced is referenced" in caplog.text
 
 
@@ -831,7 +711,7 @@ def test_mr_215615_base_to_head_replay_emits_advisory_without_blocking(
         resource_type="Secret",
         options=_apply_options(
             dry_run=dry_run,
-            deletion_gate=sut.SecretInUseDeletionGate(),
+            deletion_gate=sut.SecretUsageAdvisory(),
         ),
     )
 
@@ -870,5 +750,5 @@ def test_run_enables_gate_only_for_openshift_vault_secrets(
 
     assert isinstance(
         run.call_args.kwargs["deletion_gate"],
-        sut.SecretInUseDeletionGate,
+        sut.SecretUsageAdvisory,
     )

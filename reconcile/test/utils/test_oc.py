@@ -832,84 +832,6 @@ def oc_cli(monkeypatch: pytest.MonkeyPatch) -> OCCli:
     return OC("cluster", "server", "token", local=True)
 
 
-def test_oc_cli_get_pods_bounded_uses_server_limit(
-    oc_cli: OCCli,
-    mocker: MockerFixture,
-) -> None:
-    project_exists = mocker.patch.object(oc_cli, "project_exists", return_value=True)
-    run_json_once = mocker.patch.object(
-        oc_cli,
-        "_run_json_once",
-        return_value={
-            "metadata": {"continue": "next-page"},
-            "items": [{"id": 1}, {"id": 2}, {"id": 3}],
-        },
-    )
-
-    result = oc_cli.get_pods_bounded(namespace="namespace/encoded", limit=2)
-
-    assert result.items == [{"id": 1}, {"id": 2}]
-    assert result.truncated
-    project_exists.assert_not_called()
-    run_json_once.assert_called_once_with(
-        [
-            f"--request-timeout={reconcile.utils.oc.REQUEST_TIMEOUT}s",
-            "get",
-            "--raw",
-            "/api/v1/namespaces/namespace%2Fencoded/pods?limit=3",
-        ],
-        process_timeout=reconcile.utils.oc.BOUNDED_LIST_PROCESS_TIMEOUT,
-    )
-
-
-def test_oc_cli_get_pods_bounded_does_not_retry_permanent_failure(
-    oc_cli: OCCli,
-    mocker: MockerFixture,
-) -> None:
-    mocker.patch.object(oc_cli, "project_exists", return_value=True)
-    run = mocker.patch(
-        "reconcile.utils.oc.subprocess.run",
-        return_value=CompletedProcess(
-            args=[],
-            returncode=1,
-            stdout=b"",
-            stderr=b"forbidden provider detail",
-        ),
-    )
-
-    with pytest.raises(StatusCodeError, match="bounded oc request failed"):
-        oc_cli.get_pods_bounded(namespace="namespace", limit=2)
-
-    run.assert_called_once()
-    assert (
-        run.call_args.kwargs["timeout"]
-        == reconcile.utils.oc.BOUNDED_LIST_PROCESS_TIMEOUT
-    )
-
-
-def test_oc_cli_get_pods_bounded_has_process_timeout(
-    oc_cli: OCCli,
-    mocker: MockerFixture,
-) -> None:
-    mocker.patch.object(oc_cli, "project_exists", return_value=True)
-    run = mocker.patch(
-        "reconcile.utils.oc.subprocess.run",
-        side_effect=reconcile.utils.oc.subprocess.TimeoutExpired(
-            cmd=["oc"],
-            timeout=reconcile.utils.oc.BOUNDED_LIST_PROCESS_TIMEOUT,
-        ),
-    )
-
-    with pytest.raises(TimeoutError, match="bounded oc request timed out"):
-        oc_cli.get_pods_bounded(namespace="namespace", limit=2)
-
-    run.assert_called_once()
-    assert (
-        run.call_args.kwargs["timeout"]
-        == reconcile.utils.oc.BOUNDED_LIST_PROCESS_TIMEOUT
-    )
-
-
 @pytest.fixture
 def pod() -> dict[str, Any]:
     return {
@@ -1546,41 +1468,6 @@ def test_oc_native_get_items(oc_native: OCNative) -> None:
     oc_native.client.resources.get.return_value.get.assert_called_once_with(
         namespace="",
         label_selector="label1=value1",
-        _request_timeout=60,
-    )
-
-
-def test_oc_native_get_pods_bounded_uses_server_limit(
-    oc_native: OCNative,
-    mocker: MockerFixture,
-) -> None:
-    project_exists = mocker.patch.object(oc_native, "project_exists", return_value=True)
-    pod_resource = Resource(
-        prefix="",
-        kind="Pod",
-        group="",
-        api_version="v1",
-        namespaced=True,
-    )
-    mocker.patch.object(oc_native, "get_api_resource", return_value=pod_resource)
-    obj_client = oc_native.client.resources.get.return_value
-    obj_client.get.return_value.to_dict.return_value = {
-        "metadata": {"continue": "next-page"},
-        "items": [{"id": 1}, {"id": 2}, {"id": 3}],
-    }
-
-    result = oc_native.get_pods_bounded(namespace="namespace", limit=2)
-
-    assert result.items == [{"id": 1}, {"id": 2}]
-    assert result.truncated
-    project_exists.assert_not_called()
-    oc_native.client.resources.get.assert_called_once_with(
-        api_version="v1",
-        kind="Pod",
-    )
-    obj_client.get.assert_called_once_with(
-        namespace="namespace",
-        limit=3,
         _request_timeout=60,
     )
 

@@ -2,11 +2,8 @@ from __future__ import annotations
 
 import logging
 import re
-from collections import OrderedDict, defaultdict
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from concurrent.futures import Future
-from dataclasses import dataclass
-from threading import Lock
 from typing import TYPE_CHECKING, Any
 
 from deepdiff import DeepHash
@@ -25,11 +22,6 @@ QONTRACT_INTEGRATION = "openshift-vault-secrets"
 QONTRACT_INTEGRATION_VERSION = make_semver(1, 9, 3)
 PROVIDERS = ["vault-secret"]
 TERMINAL_POD_PHASES = frozenset({"Failed", "Succeeded"})
-MAX_CACHED_NAMESPACE_SNAPSHOTS = 64
-MAX_PODS_PER_SNAPSHOT = 5_000
-MAX_REFERENCE_ASSOCIATIONS_PER_SNAPSHOT = 20_000
-MAX_CONSUMER_SAMPLES = 10
-MAX_PARSE_WARNING_SAMPLES = 10
 MAX_LOG_IDENTIFIER_LENGTH = 253
 _UNSAFE_LOG_IDENTIFIER_CHARACTER = re.compile(r"[^A-Za-z0-9_.-]")
 
@@ -41,10 +33,6 @@ class SecretReferenceParseError(ValueError):
         self.location = location
         self.problem = problem
         super().__init__(f"{location} {problem}")
-
-
-class SecretReferenceInventoryUnavailableError(RuntimeError):
-    """The cached Pod inventory could not be obtained for an advisory check."""
 
 
 def _mapping(value: object, location: str) -> Mapping[str, Any]:
@@ -237,187 +225,20 @@ def get_secret_references_for_deletion_guard(
     return frozenset(references)
 
 
-@dataclass(frozen=True)
-class _SecretConsumerSummary:
-    count: int
-    samples: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class _NamespaceReferenceSnapshot:
-    consumers_by_secret: Mapping[str, _SecretConsumerSummary]
-    inventory_error: bool = False
-
-
 def _safe_log_identifier(value: str) -> str:
     """Return a bounded single-line representation of a Kubernetes identifier."""
     bounded = value[:MAX_LOG_IDENTIFIER_LENGTH]
     return _UNSAFE_LOG_IDENTIFIER_CHARACTER.sub("?", bounded)
 
 
-class SecretInUseDeletionGate:
-    """Warn from a bounded namespace snapshot when Secrets are Pod references."""
+def _pod_consumer_name(pod: Mapping[str, Any], location: str) -> str:
+    metadata = _mapping(pod.get("metadata"), f"{location}.metadata")
+    pod_name = _string_field(metadata, "name", f"{location}.metadata")
+    return f"Pod/{_safe_log_identifier(pod_name)}"
 
-    def __init__(self) -> None:
-        self._snapshots: OrderedDict[
-            tuple[int, str, str], _NamespaceReferenceSnapshot
-        ] = OrderedDict()
-        self._snapshots_in_flight: dict[
-            tuple[int, str, str], Future[_NamespaceReferenceSnapshot]
-        ] = {}
-        self._snapshot_lock = Lock()
 
-    def _get_snapshot(
-        self,
-        *,
-        oc: OCCli,
-        cluster: str,
-        namespace: str,
-    ) -> _NamespaceReferenceSnapshot:
-        cache_key = (id(oc), cluster, namespace)
-        with self._snapshot_lock:
-            if snapshot := self._snapshots.get(cache_key):
-                self._snapshots.move_to_end(cache_key)
-                return snapshot
-            if future := self._snapshots_in_flight.get(cache_key):
-                build_snapshot = False
-            else:
-                future = Future()
-                self._snapshots_in_flight[cache_key] = future
-                build_snapshot = True
-
-        if not build_snapshot:
-            return future.result()
-
-        try:
-            snapshot = self._build_snapshot(
-                oc=oc,
-                cluster=cluster,
-                namespace=namespace,
-            )
-        except BaseException as e:
-            with self._snapshot_lock:
-                self._snapshots_in_flight.pop(cache_key, None)
-            future.set_exception(e)
-            raise
-
-        with self._snapshot_lock:
-            self._snapshots_in_flight.pop(cache_key, None)
-            self._snapshots[cache_key] = snapshot
-            if len(self._snapshots) > MAX_CACHED_NAMESPACE_SNAPSHOTS:
-                self._snapshots.popitem(last=False)
-        future.set_result(snapshot)
-        return snapshot
-
-    @staticmethod
-    def _build_snapshot(
-        *,
-        oc: OCCli,
-        cluster: str,
-        namespace: str,
-    ) -> _NamespaceReferenceSnapshot:
-        try:
-            bounded_pods = oc.get_pods_bounded(
-                namespace=namespace,
-                limit=MAX_PODS_PER_SNAPSHOT,
-            )
-        except Exception:
-            return _NamespaceReferenceSnapshot(
-                consumers_by_secret={},
-                inventory_error=True,
-            )
-        pods = bounded_pods.items
-        consumer_counts: dict[str, int] = defaultdict(int)
-        consumer_samples: dict[str, list[str]] = defaultdict(list)
-        parse_warning_count = 0
-        reference_association_count = 0
-        reference_limit_reached = False
-
-        for pod_index, raw_pod in enumerate(pods):
-            pod_location = f"pods[{pod_index}]"
-            try:
-                pod = _mapping(raw_pod, pod_location)
-                status = _mapping(pod.get("status") or {}, f"{pod_location}.status")
-                phase = status.get("phase")
-                if phase is not None and not isinstance(phase, str):
-                    raise SecretReferenceParseError(
-                        f"{pod_location}.status.phase", "must be a string"
-                    )
-                if phase in TERMINAL_POD_PHASES:
-                    continue
-                spec = _mapping(pod.get("spec"), f"{pod_location}.spec")
-                references = get_secret_references_for_deletion_guard(spec)
-                if not references:
-                    continue
-                metadata = _mapping(pod.get("metadata"), f"{pod_location}.metadata")
-                pod_name = _safe_log_identifier(
-                    _string_field(metadata, "name", f"{pod_location}.metadata")
-                )
-            except SecretReferenceParseError as e:
-                parse_warning_count += 1
-                if parse_warning_count <= MAX_PARSE_WARNING_SAMPLES:
-                    logging.warning(
-                        "[%s/%s] Unable to inspect Secret references at "
-                        "pod_index=%s field=%s (%s); deletion will continue",
-                        cluster,
-                        namespace,
-                        pod_index,
-                        e.location,
-                        e.problem,
-                    )
-                continue
-
-            for secret_name in references:
-                if (
-                    reference_association_count
-                    >= MAX_REFERENCE_ASSOCIATIONS_PER_SNAPSHOT
-                ):
-                    reference_limit_reached = True
-                    break
-                reference_association_count += 1
-                consumer_counts[secret_name] += 1
-                samples = consumer_samples[secret_name]
-                if len(samples) < MAX_CONSUMER_SAMPLES:
-                    samples.append(f"Pod/{pod_name}")
-            else:
-                continue
-            break
-
-        if bounded_pods.truncated:
-            logging.warning(
-                "[%s/%s] Secret-reference advisory inspected at most %s Pods; "
-                "additional Pods exist and deletion will continue with the "
-                "bounded snapshot",
-                cluster,
-                namespace,
-                MAX_PODS_PER_SNAPSHOT,
-            )
-        if reference_limit_reached:
-            logging.warning(
-                "[%s/%s] Secret-reference advisory reached its %s-reference "
-                "limit; deletion will continue with the bounded snapshot",
-                cluster,
-                namespace,
-                MAX_REFERENCE_ASSOCIATIONS_PER_SNAPSHOT,
-            )
-        if parse_warning_count > MAX_PARSE_WARNING_SAMPLES:
-            logging.warning(
-                "[%s/%s] Suppressed %s additional malformed-Pod advisory "
-                "warnings; deletion will continue",
-                cluster,
-                namespace,
-                parse_warning_count - MAX_PARSE_WARNING_SAMPLES,
-            )
-
-        return _NamespaceReferenceSnapshot(
-            consumers_by_secret={
-                secret_name: _SecretConsumerSummary(
-                    count=count,
-                    samples=tuple(consumer_samples[secret_name]),
-                )
-                for secret_name, count in consumer_counts.items()
-            }
-        )
+class SecretUsageAdvisory:
+    """Warn when a Secret is referenced by a non-terminal Pod."""
 
     def check_before_delete(
         self,
@@ -431,24 +252,49 @@ class SecretInUseDeletionGate:
         if resource_type != "Secret":
             return
 
-        snapshot = self._get_snapshot(
-            oc=oc,
-            cluster=cluster,
-            namespace=namespace,
-        )
-        if snapshot.inventory_error:
-            raise SecretReferenceInventoryUnavailableError from None
-        if not (summary := snapshot.consumers_by_secret.get(resource_name)):
+        pods = oc.get_items("Pod", namespace=namespace)
+        consumers: list[str] = []
+        for pod_index, raw_pod in enumerate(pods):
+            pod_location = f"pods[{pod_index}]"
+            try:
+                pod = _mapping(raw_pod, pod_location)
+                status = _mapping(pod.get("status") or {}, f"{pod_location}.status")
+                phase = status.get("phase")
+                if phase is not None and not isinstance(phase, str):
+                    raise SecretReferenceParseError(
+                        f"{pod_location}.status.phase", "must be a string"
+                    )
+                if phase in TERMINAL_POD_PHASES:
+                    continue
+                spec = _mapping(pod.get("spec"), f"{pod_location}.spec")
+                try:
+                    references = get_secret_references_for_deletion_guard(spec)
+                except SecretReferenceParseError as e:
+                    raise SecretReferenceParseError(
+                        f"{pod_location}.{e.location}", e.problem
+                    ) from e
+                if resource_name in references:
+                    consumers.append(_pod_consumer_name(pod, pod_location))
+            except SecretReferenceParseError as e:
+                logging.warning(
+                    "[%s/%s] Unable to inspect Secret references at field=%s (%s); "
+                    "deletion will continue",
+                    cluster,
+                    namespace,
+                    e.location,
+                    e.problem,
+                )
+
+        if not consumers:
             return
 
         logging.warning(
-            "[%s/%s] Secret %s is referenced by %s non-terminal Pod(s); "
-            "sample=%s; deletion will continue because this check is advisory",
+            "[%s/%s] Secret %s is referenced by non-terminal Pods %s; "
+            "deletion will continue because this check is advisory",
             cluster,
             namespace,
             _safe_log_identifier(resource_name),
-            summary.count,
-            ", ".join(summary.samples),
+            ", ".join(consumers),
         )
 
 
@@ -470,7 +316,7 @@ def run(
         providers=PROVIDERS,
         cluster_name=cluster_name,
         namespace_name=namespace_name,
-        deletion_gate=SecretInUseDeletionGate(),
+        deletion_gate=SecretUsageAdvisory(),
     )
 
 
