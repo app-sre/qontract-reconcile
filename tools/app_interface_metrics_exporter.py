@@ -123,7 +123,7 @@ def publish_vault_secret_inventory(
 @click.option(
     "--vault-instance",
     default=None,
-    help="Optional Vault instance address to scope secret inventory metrics.",
+    help="Vault instance address to enable and scope secret inventory metrics (opt-in).",
 )
 @click.option(
     "--superuser-role-pattern",
@@ -143,18 +143,19 @@ def main(
     publish_tf_repo_inventory(repos)
     onboarding_status = get_onboarding_status(gqlapi)
     publish_onboarding_status_metrics(onboarding_status)
-    compiled_superuser = (
-        re.compile(superuser_role_pattern, re.IGNORECASE)
-        if superuser_role_pattern
-        else None
-    )
-    gql_data = query_inventory_data(gqlapi.query)
-    secret_records = build_inventory(
-        gql_data,
-        vault_instance=vault_instance,
-        superuser_role_pattern=compiled_superuser,
-    )
-    publish_vault_secret_inventory(compute_metric_buckets(secret_records))
+    if vault_instance:
+        compiled_superuser = (
+            re.compile(superuser_role_pattern, re.IGNORECASE)
+            if superuser_role_pattern
+            else None
+        )
+        gql_data = query_inventory_data(gqlapi.query)
+        secret_records = build_inventory(
+            gql_data,
+            vault_instance=vault_instance,
+            superuser_role_pattern=compiled_superuser,
+        )
+        publish_vault_secret_inventory(compute_metric_buckets(secret_records))
 
 
 if __name__ == "__main__":
