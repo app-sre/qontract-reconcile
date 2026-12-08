@@ -35,6 +35,8 @@ from kubernetes.dynamic.exceptions import (
     ResourceNotFoundError,
     ResourceNotUniqueError,
     ServerTimeoutError,
+    ServiceUnavailableError,
+    TooManyRequestsError,
 )
 from kubernetes.dynamic.resource import (
     Resource,
@@ -1291,6 +1293,13 @@ class OCCli:
 
 REQUEST_TIMEOUT = 60
 
+TRANSIENT_API_EXCEPTIONS: tuple[type[Exception], ...] = (
+    ServerTimeoutError,
+    ServiceUnavailableError,
+    TooManyRequestsError,
+    InternalServerError,
+)
+
 
 class OCNative(OCCli):
     def __init__(
@@ -1348,7 +1357,7 @@ class OCNative(OCCli):
         if hasattr(self, "client") and self.client is not None:
             self.client.client.close()
 
-    @retry(exceptions=(ServerTimeoutError, InternalServerError, ForbiddenError))
+    @retry(exceptions=(*TRANSIENT_API_EXCEPTIONS, ForbiddenError))
     def _get_client(self, server: str, token: str) -> DynamicClient:
         opts = {
             "api_key": {"authorization": f"Bearer {token}"},
@@ -1376,14 +1385,49 @@ class OCNative(OCCli):
     def __get_obj_client(self, kind: str, group_version: str) -> Resource:
         return self.client.resources.get(api_version=group_version, kind=kind)
 
-    @retry(max_attempts=5, exceptions=(ServerTimeoutError))
+    @retry(max_attempts=5, exceptions=TRANSIENT_API_EXCEPTIONS)
+    def _fetch_items(
+        self,
+        resource: OCCliApiResource,
+        namespace: str,
+        labels: str,
+        resource_names: Iterable[str] | None,
+    ) -> list[dict[str, Any]]:
+        obj_client = self._get_obj_client(
+            group_version=resource.group_version, kind=resource.kind
+        )
+
+        if resource_names:
+            resource_items = []
+            for resource_name in resource_names:
+                try:
+                    item = obj_client.get(
+                        name=resource_name,
+                        namespace=namespace,
+                        label_selector=labels,
+                        _request_timeout=REQUEST_TIMEOUT,
+                    )
+                    if item:
+                        resource_items.append(item.to_dict())
+                except NotFoundError:
+                    pass
+            items_list = {"items": resource_items}
+        else:
+            items_list = obj_client.get(
+                namespace=namespace,
+                label_selector=labels,
+                _request_timeout=REQUEST_TIMEOUT,
+            ).to_dict()
+
+        items = items_list.get("items")
+        if items is None:
+            raise Exception("Expecting items")
+        return items
+
     def get_items(self, kind: str, **kwargs: Any) -> list[dict[str, Any]]:
         start_time = time.monotonic()
         try:
             resource = self.get_api_resource(kind)
-            obj_client = self._get_obj_client(
-                group_version=resource.group_version, kind=resource.kind
-            )
 
             namespace = ""
             if "namespace" in kwargs:
@@ -1400,32 +1444,7 @@ class OCNative(OCCli):
                 labels = ",".join(labels_list)
 
             resource_names = kwargs.get("resource_names")
-            if resource_names:
-                resource_items = []
-                for resource_name in resource_names:
-                    try:
-                        item = obj_client.get(
-                            name=resource_name,
-                            namespace=namespace,
-                            label_selector=labels,
-                            _request_timeout=REQUEST_TIMEOUT,
-                        )
-                        if item:
-                            resource_items.append(item.to_dict())
-                    except NotFoundError:
-                        pass
-                items_list = {"items": resource_items}
-            else:
-                items_list = obj_client.get(
-                    namespace=namespace,
-                    label_selector=labels,
-                    _request_timeout=REQUEST_TIMEOUT,
-                ).to_dict()
-
-            items = items_list.get("items")
-            if items is None:
-                raise Exception("Expecting items")
-            return items
+            return self._fetch_items(resource, namespace, labels, resource_names)
         finally:
             duration = time.monotonic() - start_time
             oc_get_items_duration.labels(
@@ -1434,7 +1453,7 @@ class OCNative(OCCli):
                 kind=kind,
             ).observe(duration)
 
-    @retry(max_attempts=5, exceptions=(ServerTimeoutError, ForbiddenError))
+    @retry(max_attempts=5, exceptions=(*TRANSIENT_API_EXCEPTIONS, ForbiddenError))
     def get(
         self,
         namespace: str | None,
@@ -1458,6 +1477,7 @@ class OCNative(OCCli):
                 return {}
             raise StatusCodeError(f"[{self.server}]: {e}") from None
 
+    @retry(max_attempts=5, exceptions=TRANSIENT_API_EXCEPTIONS)
     def get_all(self, kind: str, all_namespaces: bool = False) -> dict[str, Any]:
         resource = self.get_api_resource(kind)
         obj_client = self._get_obj_client(

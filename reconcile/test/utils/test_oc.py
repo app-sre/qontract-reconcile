@@ -8,8 +8,16 @@ from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
 import pytest
+from kubernetes.client.exceptions import ApiException
 from kubernetes.dynamic import Resource
-from kubernetes.dynamic.exceptions import ResourceNotFoundError
+from kubernetes.dynamic.exceptions import (
+    BadRequestError,
+    InternalServerError,
+    ResourceNotFoundError,
+    ServerTimeoutError,
+    ServiceUnavailableError,
+    TooManyRequestsError,
+)
 
 import reconcile.utils.oc
 from reconcile.utils.oc import (
@@ -1497,6 +1505,174 @@ def test_oc_native_get_all(oc_native: OCNative) -> None:
     oc_native.client.resources.get.return_value.get.assert_called_once_with(
         _request_timeout=60,
     )
+
+
+def _make_dynamic_error(
+    exc_cls: type[Exception], status: int, reason: str
+) -> Exception:
+    return exc_cls(ApiException(status=status, reason=reason))
+
+
+@pytest.mark.parametrize(
+    ("exc_cls", "status", "reason"),
+    [
+        (ServiceUnavailableError, 503, "Service Unavailable"),
+        (TooManyRequestsError, 429, "Too Many Requests"),
+        (InternalServerError, 500, "Internal Server Error"),
+        (ServerTimeoutError, 504, "Gateway Timeout"),
+    ],
+)
+def test_oc_native_get_retries_transient_errors(
+    patch_sleep: MagicMock,
+    oc_native: OCNative,
+    exc_cls: type[Exception],
+    status: int,
+    reason: str,
+) -> None:
+    result_obj = MagicMock()
+    result_obj.to_dict.return_value = {"kind": "kind1", "metadata": {"name": "name"}}
+    oc_native.client.resources.get.return_value.get.side_effect = [
+        _make_dynamic_error(exc_cls, status, reason),
+        result_obj,
+    ]
+
+    result = oc_native.get("namespace", "kind1", "name")
+
+    assert result == {"kind": "kind1", "metadata": {"name": "name"}}
+    assert oc_native.client.resources.get.return_value.get.call_count == 2
+    patch_sleep.assert_called_once_with(1)
+
+
+def test_oc_native_get_does_not_retry_bad_request(
+    patch_sleep: MagicMock,
+    oc_native: OCNative,
+) -> None:
+    oc_native.client.resources.get.return_value.get.side_effect = _make_dynamic_error(
+        BadRequestError, 400, "Bad Request"
+    )
+
+    with pytest.raises(BadRequestError):
+        oc_native.get("namespace", "kind1", "name")
+
+    assert oc_native.client.resources.get.return_value.get.call_count == 1
+    patch_sleep.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("exc_cls", "status", "reason"),
+    [
+        (ServiceUnavailableError, 503, "Service Unavailable"),
+        (TooManyRequestsError, 429, "Too Many Requests"),
+        (InternalServerError, 500, "Internal Server Error"),
+        (ServerTimeoutError, 504, "Gateway Timeout"),
+    ],
+)
+def test_oc_native_get_items_retries_transient_errors(
+    patch_sleep: MagicMock,
+    oc_native: OCNative,
+    exc_cls: type[Exception],
+    status: int,
+    reason: str,
+) -> None:
+    result_obj = MagicMock()
+    result_obj.to_dict.return_value = {"items": [{"metadata": {"name": "item1"}}]}
+    oc_native.client.resources.get.return_value.get.side_effect = [
+        _make_dynamic_error(exc_cls, status, reason),
+        result_obj,
+    ]
+
+    items = oc_native.get_items("kind1", labels={"label1": "value1"})
+
+    assert items == [{"metadata": {"name": "item1"}}]
+    assert oc_native.client.resources.get.return_value.get.call_count == 2
+    patch_sleep.assert_called_once_with(1)
+
+
+def test_oc_native_get_items_no_nested_retry_amplification(
+    patch_sleep: MagicMock,
+    mocker: MockerFixture,
+    oc_native: OCNative,
+) -> None:
+    mocker.patch.object(oc_native, "is_kind_supported", return_value=False)
+    mocker.patch.object(
+        oc_native,
+        "get_api_resource",
+        return_value=reconcile.utils.oc.OCCliApiResource(
+            kind="Namespace",
+            group="",
+            api_version="v1",
+            namespaced=False,
+        ),
+    )
+    oc_native.client.resources.get.return_value.get.side_effect = _make_dynamic_error(
+        ServiceUnavailableError, 503, "Service Unavailable"
+    )
+
+    with pytest.raises(ServiceUnavailableError):
+        oc_native.get_items("kind1", namespace="ns1")
+
+    # project_exists() -> self.get() retries 5 times total (not 5 x 5 = 25)
+    assert oc_native.client.resources.get.return_value.get.call_count == 5
+
+
+@pytest.mark.parametrize(
+    ("exc_cls", "status", "reason"),
+    [
+        (ServiceUnavailableError, 503, "Service Unavailable"),
+        (TooManyRequestsError, 429, "Too Many Requests"),
+    ],
+)
+def test_oc_native_get_all_retries_transient_errors(
+    patch_sleep: MagicMock,
+    oc_native: OCNative,
+    exc_cls: type[Exception],
+    status: int,
+    reason: str,
+) -> None:
+    result_obj = MagicMock()
+    result_obj.to_dict.return_value = {"items": [{"metadata": {"name": "item1"}}]}
+    oc_native.client.resources.get.return_value.get.side_effect = [
+        _make_dynamic_error(exc_cls, status, reason),
+        result_obj,
+    ]
+
+    result = oc_native.get_all("kind1")
+
+    assert result == {"items": [{"metadata": {"name": "item1"}}]}
+    assert oc_native.client.resources.get.return_value.get.call_count == 2
+    patch_sleep.assert_called_once_with(1)
+
+
+@pytest.mark.parametrize(
+    ("exc_cls", "status", "reason"),
+    [
+        (ServiceUnavailableError, 503, "Service Unavailable"),
+        (TooManyRequestsError, 429, "Too Many Requests"),
+    ],
+)
+def test_oc_native_get_client_retries_transient_errors(
+    patch_sleep: MagicMock,
+    mocker: MockerFixture,
+    exc_cls: type[Exception],
+    status: int,
+    reason: str,
+) -> None:
+    fake_client = MagicMock()
+    mock_dynamic_client = mocker.patch(
+        "reconcile.utils.oc.DynamicClient",
+        side_effect=[
+            _make_dynamic_error(exc_cls, status, reason),
+            fake_client,
+        ],
+    )
+    mocker.patch("reconcile.utils.oc.ApiClient")
+    oc_instance = object.__new__(OCNative)
+
+    client = oc_instance._get_client("https://example.cluster", "token")
+
+    assert client is fake_client
+    assert mock_dynamic_client.call_count == 2
+    patch_sleep.assert_called_once_with(1)
 
 
 @pytest.mark.parametrize(
