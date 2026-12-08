@@ -611,6 +611,28 @@ class GitLabApi:
     ) -> None:
         merge_request.notes.create({"body": body})
 
+    def upsert_merge_request_comment(
+        self, merge_request: ProjectMergeRequest, header: str, body: str
+    ) -> None:
+        """Edit the oldest matching note authored by the authenticated user."""
+        existing = min(
+            (
+                comment
+                for comment in self.get_merge_request_comments(merge_request)
+                if comment.note is not None
+                and comment.username == self.user.username
+                and comment.body.partition("\n")[0] == header
+            ),
+            key=attrgetter("created_at", "id"),
+            default=None,
+        )
+        body = body.rstrip()
+        if existing is None:
+            self.add_comment_to_merge_request(merge_request, body)
+        elif existing.body != body and existing.note is not None:
+            existing.note.body = body
+            existing.note.save()
+
     def create_label(self, label_text: str, label_color: str) -> None:
         self.project.labels.create({"name": label_text, "color": label_color})
 

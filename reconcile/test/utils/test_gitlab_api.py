@@ -357,6 +357,41 @@ def test_add_comment_to_merge_request() -> None:
     })
 
 
+def test_upsert_merge_request_comment_preserves_note(
+    mocked_gitlab_api: GitLabApi,
+) -> None:
+    mocked_gitlab_api.user.username = "bot"
+    mr = create_autospec(ProjectMergeRequest)
+    mr.notes = create_autospec(ProjectMergeRequestNoteManager)
+
+    def make_note(note_id: int, username: str) -> Mock:
+        note = create_autospec(ProjectMergeRequestNote)
+        note.id = note_id
+        note.author = {"username": username}
+        note.system = False
+        note.body = "Coverage\n\nOriginal"
+        note.created_at = f"2026-01-0{note_id}T00:00:00Z"
+        return note
+
+    other_author = make_note(1, "reviewer")
+    original_note = make_note(2, "bot")
+    newer_note = make_note(3, "bot")
+    mr.notes.list.return_value = [newer_note, original_note, other_author]
+
+    mocked_gitlab_api.upsert_merge_request_comment(
+        mr, "Coverage", "Coverage\n\nUpdated"
+    )
+    mocked_gitlab_api.upsert_merge_request_comment(
+        mr, "Coverage", "Coverage\n\nUpdated\n"
+    )
+
+    assert original_note.body == "Coverage\n\nUpdated"
+    original_note.save.assert_called_once_with()
+    other_author.save.assert_not_called()
+    newer_note.save.assert_not_called()
+    mr.notes.create.assert_not_called()
+
+
 def test_get_merge_request_comments() -> None:
     mr = create_autospec(ProjectMergeRequest)
     mr.author = {"username": "author_a"}

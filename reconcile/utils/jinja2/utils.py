@@ -298,7 +298,7 @@ def list_s3_objects(
 def _vault_read_all(
     secret_reader: SecretReaderBase,
     path: str,
-    version: str | None,
+    version: int,
 ) -> dict[str, str]:
     return secret_reader.read_all({"path": path, "field": "", "version": version})
 
@@ -306,7 +306,7 @@ def _vault_read_all(
 def lookup_secret(
     path: str,
     key: str,
-    version: str | None = None,
+    version: int | str | None = None,
     tvars: dict[str, Any] | None = None,
     allow_not_found: bool = False,
     settings: Mapping[str, Any] | None = None,
@@ -339,17 +339,17 @@ def lookup_secret(
             )
     if not secret_reader:
         secret_reader = SecretReader(settings)
-    # Normalize "LATEST" to None — both mean "current version" in Vault KV v2,
-    # sharing a single cache entry avoids a redundant Vault read.
-    if version is not None and str(version).upper() == "LATEST":
-        version = None
-    cache_key = (path, str(version) if version is not None else None)
+    try:
+        version_number = int(version or 0)
+    except ValueError as e:
+        raise FetchSecretError(e) from e
+    cache_key = (path, version_number)
 
     sr = secret_reader
 
     def _fetch() -> dict[str, str] | None:
         try:
-            return _vault_read_all(sr, path, version)
+            return _vault_read_all(sr, path, version_number)
         except SecretNotFoundError:
             return None
         except Exception as e:
