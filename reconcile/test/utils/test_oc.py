@@ -1507,6 +1507,14 @@ def test_oc_native_get_all(oc_native: OCNative) -> None:
     )
 
 
+TRANSIENT_ERROR_CASES = [
+    (ServiceUnavailableError, 503, "Service Unavailable"),
+    (TooManyRequestsError, 429, "Too Many Requests"),
+    (InternalServerError, 500, "Internal Server Error"),
+    (ServerTimeoutError, 504, "Gateway Timeout"),
+]
+
+
 def _make_dynamic_error(
     exc_cls: type[Exception], status: int, reason: str
 ) -> Exception:
@@ -1515,12 +1523,7 @@ def _make_dynamic_error(
 
 @pytest.mark.parametrize(
     ("exc_cls", "status", "reason"),
-    [
-        (ServiceUnavailableError, 503, "Service Unavailable"),
-        (TooManyRequestsError, 429, "Too Many Requests"),
-        (InternalServerError, 500, "Internal Server Error"),
-        (ServerTimeoutError, 504, "Gateway Timeout"),
-    ],
+    TRANSIENT_ERROR_CASES,
 )
 def test_oc_native_get_retries_transient_errors(
     patch_sleep: MagicMock,
@@ -1560,12 +1563,7 @@ def test_oc_native_get_does_not_retry_bad_request(
 
 @pytest.mark.parametrize(
     ("exc_cls", "status", "reason"),
-    [
-        (ServiceUnavailableError, 503, "Service Unavailable"),
-        (TooManyRequestsError, 429, "Too Many Requests"),
-        (InternalServerError, 500, "Internal Server Error"),
-        (ServerTimeoutError, 504, "Gateway Timeout"),
-    ],
+    TRANSIENT_ERROR_CASES,
 )
 def test_oc_native_get_items_retries_transient_errors(
     patch_sleep: MagicMock,
@@ -1617,10 +1615,7 @@ def test_oc_native_get_items_no_nested_retry_amplification(
 
 @pytest.mark.parametrize(
     ("exc_cls", "status", "reason"),
-    [
-        (ServiceUnavailableError, 503, "Service Unavailable"),
-        (TooManyRequestsError, 429, "Too Many Requests"),
-    ],
+    TRANSIENT_ERROR_CASES,
 )
 def test_oc_native_get_all_retries_transient_errors(
     patch_sleep: MagicMock,
@@ -1645,10 +1640,7 @@ def test_oc_native_get_all_retries_transient_errors(
 
 @pytest.mark.parametrize(
     ("exc_cls", "status", "reason"),
-    [
-        (ServiceUnavailableError, 503, "Service Unavailable"),
-        (TooManyRequestsError, 429, "Too Many Requests"),
-    ],
+    TRANSIENT_ERROR_CASES,
 )
 def test_oc_native_get_client_retries_transient_errors(
     patch_sleep: MagicMock,
