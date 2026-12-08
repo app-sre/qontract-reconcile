@@ -31,16 +31,16 @@ Reviewers proposed moving durable state to qontract-api with a **generic** patte
 
 Adopt a **server-owned integration state** model for qontract-api integrations that need durable state between runs:
 
-1. **Client contract:** Reconcile `-api` integrations send **`state_ref`**, **desired state**, and **`dry_run`** only; persisted integration state lives on the server (no client state I/O).
+1. **Client contract:** Reconcile `-api` integrations send **`state_ref`**, **desired state**, monotonic **`desired_state_snapshot_generation`**, and **`dry_run`**; persisted integration state lives on the server (no client state I/O). StateStore rejects POSTs when generation is older than the latest accepted for that StateRef (checklist). How the reconcile client assigns each generation value is defined in the integration migration doc and OpenAPI; the server stores the latest accepted generation per StateRef.
 2. **StateRef:** Each integration registers a fixed server-side reference mapped to a stable persistence key (typically an S3 object path). **Default for greenfield integrations:** `state/<integration>-api/...`. Map StateRef to a **legacy S3 key** only when cutover or rollback requires that object (e.g. `ldap-groups.managed_groups` → `state/ldap-groups/managed_groups` for ldap-groups). **Legacy-mapped keys:** bytes written to that object MUST remain parseable by the legacy integration on rollback (same schema/fields the legacy reader expects). If qontract-api uses a different persisted shape, the integration migration doc defines conversion back to the legacy format before rollback is allowed.
-3. **StateStore:** qontract-api provides load/save with a **per-StateRef write lock** so only one worker mutates a given state's persistence at a time on the **apply** path (Decision item 4). Locks use a bounded lease; **save** runs only while the holder still owns the lock (renewal, stale-holder recovery, and fencing are defined in StateStore implementation). External API mutations started under a lock must not commit after the worker loses the lease; StateStore defines how in-flight calls are cancelled, ignored, or generation-checked (implementation detail).
+3. **StateStore:** qontract-api provides load/save with a **per-StateRef write lock** so only one worker mutates a given state's persistence at a time on the **apply** path (Decision item 4). Each StateRef maps to one persistence key by default; if two refs share the same key, they share one write lock. Locks use a bounded lease; **save** runs only while the holder still owns the lock (renewal, stale-holder recovery, and fencing are defined in StateStore implementation). External API mutations started under a lock must not commit after the worker loses the lease; StateStore defines how in-flight calls are cancelled, ignored, or generation-checked (implementation detail).
 4. **Worker flow:** **Apply** (`dry_run` false): acquire per-StateRef **write** lock → load persisted state → reconcile with external mutations → **reduce** applied actions → save → release lock. **Dry-run** (`dry_run` true): load persisted state **without** the write lock → read-only reconcile (no external mutations, no reduce/save) → return planned actions; persisted state unchanged. Dry-runs may run concurrently with each other and with apply workers; they use a point-in-time snapshot and do not take the writer slot.
 5. **Reducer:** Each integration defines a pure function `(old_state, applied_actions) → new_state`. **Applied actions** are those that succeeded against the external API in that run when `dry_run` is false. Transitions depend on that integration's action model and state schema (a sorted managed-key set is a common shape; see **Implementation Guidelines**).
 6. **Crash safety:** Use two-phase state updates when a crash mid-task could confuse the next run. **Creates:** update persisted state **before** the external create (next run re-checks before creating again). **Deletes:** update persisted state **after** the external delete succeeds. **Updates:** no special ordering unless the integration doc says otherwise. Integration docs define pending-state or idempotent lookup for create recovery and state cleanup when delete succeeded but save failed. Document crash recovery in the integration doc (see **Implementation Guidelines**).
 
 ### Registration and ownership
 
-**Registration:** Each state is registered by `(integration, state_name)` with schema/type, reducer, backend, persistence key template, lock TTL/lease policy, optional partition fields, and permitted reconcile endpoints.
+**Registration:** Each state is registered by `(integration, state_name)` with schema/type, reducer, backend, persistence key template, lock TTL/lease policy, optional partition fields, and permitted reconcile endpoints. Registrations must not point unrelated StateRefs at the same persistence key unless the integration doc says they share state on purpose.
 
 **Router resolution:** On each reconcile POST, the router looks up that registration from `state_ref` (integration + state name, and partition field names only — not partition values). **State settings** (or equivalent registry) returns the backend, persistence key template, reducer binding, lock TTL, and permitted partition fields. The router derives the concrete StateRef from registration plus desired-state payload, returns **4xx** when the ref is unknown or not bound to this HTTP endpoint, then authorizes and enqueues a task. OPA (ADR-021) authorizes integration access; it does not substitute for registration binding.
 
@@ -61,7 +61,7 @@ sequenceDiagram
     participant B as S3 state backend
     participant E as External API
     C->>R: POST reconcile
-    Note right of C: state_ref, desired_state, dry_run
+    Note right of C: state_ref, desired_state, desired_state_snapshot_generation, dry_run
     R->>A: authorize
     A-->>R: allow
     R->>S: resolve state definition
@@ -87,7 +87,7 @@ sequenceDiagram
 
 **Boundaries** (read against the sequence):
 
-- **Client:** `state_ref`, desired state, and `dry_run` only; not backend credentials or server-resolved persistence keys.
+- **Client:** `state_ref`, desired state, `desired_state_snapshot_generation`, and `dry_run`.
 - **qontract-api (router):** **Router resolution** above (sequence: authorize → State settings → derive StateRef → enqueue); does not take the per-StateRef write lock.
 - **Worker (apply):** per-StateRef **write** lock spans load → reconcile → reduce → save.
 - **Worker (dry-run):** load persisted state without the write lock; read-only reconcile; no save. Snapshot may lag an in-flight apply; dry-run does not take the writer slot.
@@ -129,7 +129,7 @@ Reconcile derives current managed resources from the external API on every run w
 
 ### Alternative 3: Server-owned StateStore and reducer (Selected)
 
-qontract-api owns integration state: StateRef registration, StateStore load/save, per-StateRef locking, and an integration reducer over **applied** actions. Reconcile `-api` clients send `state_ref`, desired state, and `dry_run` only.
+qontract-api owns integration state: StateRef registration, StateStore load/save, per-StateRef locking, and an integration reducer over **applied** actions. Reconcile `-api` clients send `state_ref`, desired state, `desired_state_snapshot_generation`, and `dry_run`.
 
 **Pros:**
 
@@ -148,7 +148,7 @@ qontract-api owns integration state: StateRef registration, StateStore load/save
 
 ### Positive
 
-- **Simpler clients:** Reconcile `-api` jobs send `state_ref`, desired state, and `dry_run` only.
+- **Simpler clients:** Reconcile `-api` jobs send `state_ref`, desired state, `desired_state_snapshot_generation`, and `dry_run`.
 - **One platform pattern:** Later stateful migrations reuse StateStore.
 - **One place to look:** Persisted state lives in qontract-api; cutover docs name the StateRef and S3 key.
 - **Crash rules with the worker:** State update ordering runs in the Celery task that calls the external API.
@@ -200,7 +200,7 @@ Other integrations use different state shapes; Decision item 5 and the integrati
 - [ ] Add or change routes/models, then regenerate OpenAPI and `qontract_api_client` (do not hand-edit generated files).
 - [ ] Add OPA policies for new `operation_id`s (ADR-021).
 - [ ] Tests cover reducer logic and dry-run.
-- [ ] **reconcile `-api` client (ADR-008):** `reconcile/<integration>_api.py`, GraphQL desired state (ADR-002), POST `state_ref`, desired payload, and `dry_run`, poll task status (ADR-003).
+- [ ] **reconcile `-api` client (ADR-008):** `reconcile/<integration>_api.py`, GraphQL desired state (ADR-002), POST `state_ref`, desired payload, monotonic `desired_state_snapshot_generation`, and `dry_run`, poll task status (ADR-003).
 - [ ] **Integration doc:** StateRef → key, rollback, cutover (legacy job off and in-flight task drain before shared key), crash recovery and two-phase rules (Decision item 6).
 - [ ] **StateStore implementation:** lock lease, stale-holder rejection on save, bounds on external mutations after lease expiry, reject POSTs whose snapshot generation is older than the latest accepted generation per StateRef, tests for concurrent workers, expired lock holders, and out-of-order snapshot submission.
 
