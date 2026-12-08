@@ -292,6 +292,66 @@ def test_parse_hcl_kv2_deny_and_metadata_exclusion() -> None:
     assert policy_grants_write(rules, "other/foo/bar") is False
 
 
+def test_policy_path_priority_exact_read_overrides_wildcard_write() -> None:
+    hcl = """
+    path "osd-sre/data/ims/*" {
+      capabilities = ["create", "read", "update"]
+    }
+    path "osd-sre/data/ims/readonly-key" {
+      capabilities = ["read"]
+    }
+    """
+    rules = parse_vault_policy_hcl("pol", hcl)
+    assert policy_grants_write(rules, "osd-sre/ims/readonly-key") is False
+    assert policy_grants_write(rules, "osd-sre/ims/writable-key") is True
+
+
+def test_cross_policy_deny_overrides_write_per_role() -> None:
+    data = _sample_gql_data()
+    data["vault_policies"].append({
+        "name": "deny-ims-prod",
+        "instance": {
+            "address": "https://vault.devshift.net",
+            "namespace": None,
+        },
+        "rules": """
+        path "osd-sre/data/ims/ims-prod" {
+          capabilities = ["deny"]
+        }
+        """,
+    })
+    # Add a role with both osd-sre-ims-rw (write) and deny-ims-prod (deny)
+    data["roles"].append({
+        "name": "sre-restricted",
+        "description": "Has write policy plus explicit deny policy on ims-prod",
+        "expirationDate": None,
+        "oidc_permissions": [
+            {
+                "name": "sre-restricted-vault",
+                "service": "vault",
+                "instance": {
+                    "address": "https://vault.devshift.net",
+                    "namespace": None,
+                },
+                "vault_policies": [
+                    {"name": "osd-sre-ims-rw"},
+                    {"name": "deny-ims-prod"},
+                ],
+            }
+        ],
+        "users": [{"org_username": "dave"}],
+    })
+
+    records = {
+        r.vault_path: r
+        for r in build_inventory(data, vault_instance="https://vault.devshift.net")
+    }
+    ims = records["osd-sre/ims/ims-prod"]
+    # sre holds only osd-sre-ims-rw -> still an owner; sre-restricted is denied
+    assert ims.owners == ("sre",)
+    assert "sre-restricted" not in ims.write_rbac_roles
+
+
 def test_build_inventory_scopes_vault_instance_and_separates_owners() -> None:
     records = {
         r.vault_path: r

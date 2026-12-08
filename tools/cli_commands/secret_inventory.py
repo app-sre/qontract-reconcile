@@ -323,8 +323,22 @@ def vault_glob_matches(pattern: str, secret_path: str) -> bool:
     return fnmatch.fnmatchcase(target, pat.replace("+", "*"))
 
 
+def _policy_path_priority(pattern: str) -> tuple[int, int, int, int, int]:
+    """Rank Vault policy path specificity per Vault ACL path-priority rules."""
+    pat = pattern.strip("/")
+    has_wildcard = "*" in pat or "+" in pat
+    if not has_wildcard:
+        return (1, len(pat), 1, 0, len(pat))
+    first_wild = min(
+        (i for i, ch in enumerate(pat) if ch in {"*", "+"}), default=len(pat)
+    )
+    no_trailing_star = 0 if pat.endswith("*") else 1
+    neg_wild_weight = -(pat.count("*") * 2 + pat.count("+"))
+    return (0, first_wild, no_trailing_star, neg_wild_weight, len(pat))
+
+
 def policy_grants_write(rules: list[PolicyRule], secret_path: str) -> bool:
-    """Evaluate write access while honoring deny overrides and excluding metadata-only paths."""
+    """Evaluate write access using Vault path-priority rules and deny overrides."""
     matching = [
         r
         for r in rules
@@ -333,9 +347,13 @@ def policy_grants_write(rules: list[PolicyRule], secret_path: str) -> bool:
     ]
     if not matching:
         return False
-    if any(r.is_deny for r in matching):
+    best_priority = max(_policy_path_priority(r.logical_pattern) for r in matching)
+    winning = [
+        r for r in matching if _policy_path_priority(r.logical_pattern) == best_priority
+    ]
+    if any(r.is_deny for r in winning):
         return False
-    return any(r.is_write for r in matching)
+    return any(r.is_write for r in winning)
 
 
 def _parse_json_field(value: Any) -> dict[str, Any]:
@@ -483,8 +501,8 @@ def build_inventory(
             parse_vault_policy_hcl(pname, pol.get("rules") or "", inst_key)
         )
 
-    # 3. Map (instance_key, policy_name) -> human Role_v1 names
-    policy_to_human_roles: dict[tuple[str, str], set[str]] = defaultdict(set)
+    # 3. Map (instance_key, human Role_v1 name) -> attached policy names
+    human_role_policies: dict[tuple[str, str], set[str]] = defaultdict(set)
     for role in gql_data.get("roles") or []:
         rname = role.get("name")
         if not rname:
@@ -497,10 +515,10 @@ def build_inventory(
             inst_key = normalize_instance_key(perm.get("instance"))
             for vp in perm.get("vault_policies") or []:
                 if vp and vp.get("name"):
-                    policy_to_human_roles[inst_key, vp["name"]].add(rname)
+                    human_role_policies[inst_key, rname].add(vp["name"])
 
-    # 4. Map (instance_key, policy_name) -> machine VaultRole_v1 names
-    policy_to_machine_roles: dict[tuple[str, str], set[str]] = defaultdict(set)
+    # 4. Map (instance_key, machine VaultRole_v1 name) -> attached policy names
+    machine_role_policies: dict[tuple[str, str], set[str]] = defaultdict(set)
     for vrole in gql_data.get("vault_roles") or []:
         if not _matches_instance(vrole.get("instance")):
             continue
@@ -513,7 +531,30 @@ def build_inventory(
         )
         for vp in attached:
             if vp and vp.get("name"):
-                policy_to_machine_roles[inst_key, vp["name"]].add(f"{vrtype}:{vrname}")
+                machine_role_policies[inst_key, f"{vrtype}:{vrname}"].add(vp["name"])
+
+    # Pre-merge rules per unique (instance_key, policy_set) so effective cross-policy
+    # capabilities (including deny overrides) are evaluated once per distinct policy set.
+    policy_set_rules: dict[tuple[str, frozenset[str]], list[PolicyRule]] = {}
+    human_role_policy_sets: list[tuple[str, tuple[str, frozenset[str]]]] = []
+    for (inst_key, rname), pnames in human_role_policies.items():
+        pset_key = (inst_key, frozenset(pnames))
+        if pset_key not in policy_set_rules:
+            merged: list[PolicyRule] = []
+            for pname in sorted(pnames):
+                merged.extend(policy_rules.get((inst_key, pname), ()))
+            policy_set_rules[pset_key] = merged
+        human_role_policy_sets.append((rname, pset_key))
+
+    machine_role_policy_sets: list[tuple[str, tuple[str, frozenset[str]]]] = []
+    for (inst_key, vrname), pnames in machine_role_policies.items():
+        pset_key = (inst_key, frozenset(pnames))
+        if pset_key not in policy_set_rules:
+            merged = []
+            for pname in sorted(pnames):
+                merged.extend(policy_rules.get((inst_key, pname), ()))
+            policy_set_rules[pset_key] = merged
+        machine_role_policy_sets.append((vrname, pset_key))
 
     # 5. Index ERv1/ERv2 output paths and collect all vault-secret consumers
     er_vault_prefixes = [
@@ -617,17 +658,22 @@ def build_inventory(
         superuser_writers: set[str] = set()
         admin_writers: set[str] = set()
         machine_writers: set[str] = set()
-        for pkey, rules in policy_rules.items():
-            if not policy_grants_write(rules, vpath):
+        pset_write_cache: dict[tuple[str, frozenset[str]], bool] = {
+            pset_key: policy_grants_write(rules, vpath)
+            for pset_key, rules in policy_set_rules.items()
+        }
+        for rname, pset_key in human_role_policy_sets:
+            if not pset_write_cache[pset_key]:
                 continue
-            for rname in policy_to_human_roles.get(pkey, ()):
-                if admin_role_pattern.search(rname):
-                    admin_writers.add(rname)
-                elif superuser_role_pattern and superuser_role_pattern.search(rname):
-                    superuser_writers.add(rname)
-                else:
-                    human_writers.add(rname)
-            machine_writers.update(policy_to_machine_roles.get(pkey, ()))
+            if admin_role_pattern.search(rname):
+                admin_writers.add(rname)
+            elif superuser_role_pattern and superuser_role_pattern.search(rname):
+                superuser_writers.add(rname)
+            else:
+                human_writers.add(rname)
+        for vrname, pset_key in machine_role_policy_sets:
+            if pset_write_cache[pset_key]:
+                machine_writers.add(vrname)
 
         owner_app_code: str | None = None
         consumer_apps = sorted({c.app for c in consumers})
