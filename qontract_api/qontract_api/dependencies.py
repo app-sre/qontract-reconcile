@@ -49,13 +49,18 @@ async def _authorize(request: Request, user: User) -> None:
         return
 
     params: dict[str, str | list[str]] = {}
-    params.update({k: str(v) for k, v in request.path_params.items()})
-    params.update({k: str(v) for k, v in request.query_params.items()})
+    for key in request.query_params:
+        values = request.query_params.getlist(key)
+        params[key] = values[0] if len(values) == 1 else values
 
     with contextlib.suppress(ValueError, UnicodeDecodeError):
         body = await request.json()
         if isinstance(body, dict):
             params.update(flatten_params(body))
+
+    # Path params are applied last so query or body keys cannot shadow the
+    # values the route actually executes with.
+    params.update({k: str(v) for k, v in request.path_params.items()})
 
     route = request.scope.get("route")
     operation_id = getattr(route, "operation_id", None) or request.url.path
