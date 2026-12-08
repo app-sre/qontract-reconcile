@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from tools.cli_commands.secret_inventory import (
+    DEFAULT_ADMIN_ROLE_RE,
     SecretInventoryMetricBucket,
     build_inventory,
     compute_metric_buckets,
@@ -394,6 +395,49 @@ def test_kv1_preserves_literal_data_and_metadata_segments() -> None:
 def test_plus_wildcard_does_not_cross_slash() -> None:
     assert vault_glob_matches("osd-sre/+/key", "osd-sre/a/key") is True
     assert vault_glob_matches("osd-sre/+/key", "osd-sre/a/b/key") is False
+
+
+def test_kv2_raw_api_path_matching_handles_plus_and_rejects_missing_data_prefix() -> (
+    None
+):
+    hcl = """
+    path "osd-sre/+/key" {
+      capabilities = ["update"]
+    }
+    path "osd-sre/foo/*" {
+      capabilities = ["create", "update"]
+    }
+    """
+    rules = parse_vault_policy_hcl("pol", hcl)
+    # '+' matches the 'data' API segment in osd-sre/data/key
+    assert policy_grants_write(rules, "osd-sre/key", kv_version="kv-v2") is True
+    # Missing 'data/' prefix does not match KV v2 API path osd-sre/data/foo/secret
+    assert policy_grants_write(rules, "osd-sre/foo/secret", kv_version="kv-v2") is False
+    # Same rule does match KV v1 logical path osd-sre/foo/secret
+    assert policy_grants_write(rules, "osd-sre/foo/secret", kv_version="kv-v1") is True
+
+
+def test_default_admin_role_regex_is_anchored() -> None:
+    for admin_role in (
+        "app-sre",
+        "app-sre-emeritus",
+        "app-sre-vault",
+        "app-sre-admin",
+        "app-sre-vault-admin",
+        "vault-admin",
+        "root",
+        "qontract-reconcile",
+        "vault-manager",
+    ):
+        assert DEFAULT_ADMIN_ROLE_RE.search(admin_role) is not None, admin_role
+
+    for non_admin_role in (
+        "grassroots-team",
+        "my-root-role",
+        "app-sre-tenant",
+        "team-vault-admin-ro",
+    ):
+        assert DEFAULT_ADMIN_ROLE_RE.search(non_admin_role) is None, non_admin_role
 
 
 def test_derive_pickup_mode_exact_recycle_and_no_reloader_prefix_heuristic() -> None:

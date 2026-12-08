@@ -102,11 +102,10 @@ def test_reporter_cli_dry_run_does_not_submit_mr(mocker: MockerFixture) -> None:
         "tools.vault_secret_inventory_reporter.query_inventory_data",
         return_value={"namespaces": []},
     )
-    mock_mr_cls = mocker.patch(
-        "tools.vault_secret_inventory_reporter.UpdateVaultSecretInventoryReport"
-    )
+    mock_submit = mocker.patch.object(UpdateVaultSecretInventoryReport, "submit")
     mock_mr_cli = mocker.MagicMock(spec=GitLabApi)
     mock_mr_cli.main_branch = "master"
+    mock_mr_cli.mr_exists.return_value = False
     mock_mr_cli.get_file.return_value = None
     mock_gateway = mocker.patch(
         "tools.vault_secret_inventory_reporter.mr_client_gateway.init"
@@ -129,10 +128,54 @@ def test_reporter_cli_dry_run_does_not_submit_mr(mocker: MockerFixture) -> None:
     )
 
     assert result.exit_code == 0
+    mock_mr_cli.mr_exists.assert_called_once_with(
+        title="[vault_secret_inventory_report_mr] update reports/vault-secret-inventory.md"
+    )
     mock_mr_cli.get_file.assert_called_once_with(
         path="reports/vault-secret-inventory.md", ref="master"
     )
-    mock_mr_cls.assert_not_called()
+    mock_submit.assert_not_called()
+
+
+def test_reporter_cli_dry_run_skips_when_mr_already_exists(
+    mocker: MockerFixture,
+) -> None:
+    mocker.patch("tools.vault_secret_inventory_reporter.init_env")
+    mocker.patch("tools.vault_secret_inventory_reporter.gql")
+    mocker.patch(
+        "tools.vault_secret_inventory_reporter.query_inventory_data",
+        return_value={"namespaces": []},
+    )
+    mock_submit = mocker.patch.object(UpdateVaultSecretInventoryReport, "submit")
+    mock_mr_cli = mocker.MagicMock(spec=GitLabApi)
+    mock_mr_cli.main_branch = "master"
+    mock_mr_cli.mr_exists.return_value = True
+    mock_gateway = mocker.patch(
+        "tools.vault_secret_inventory_reporter.mr_client_gateway.init"
+    )
+    mock_gateway.return_value.__enter__.return_value = mock_mr_cli
+
+    result = CliRunner().invoke(
+        main,
+        [
+            "--config",
+            "config.toml",
+            "--gitlab-project-id",
+            "1234",
+            "--vault-instance",
+            "https://vault.devshift.net",
+            "--report-path",
+            "reports/vault-secret-inventory.md",
+            "--dry-run",
+        ],
+    )
+
+    assert result.exit_code == 0
+    mock_mr_cli.mr_exists.assert_called_once_with(
+        title="[vault_secret_inventory_report_mr] update reports/vault-secret-inventory.md"
+    )
+    mock_mr_cli.get_file.assert_not_called()
+    mock_submit.assert_not_called()
 
 
 def test_reporter_cli_submits_mr_when_not_dry_run(mocker: MockerFixture) -> None:

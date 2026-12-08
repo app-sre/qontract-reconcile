@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 WRITE_CAPABILITIES = frozenset({"create", "update", "patch", "delete"})
 DEFAULT_ADMIN_ROLE_RE = re.compile(
-    r"(^app[-_]?sre$|^app[-_]?sre[-_]?(emeritus|vault|admin)$|vault[-_]?admin|app[-_]?sre[-_]?vault[-_]?admin|root|qontract[-_]?reconcile|vault[-_]?manager)",
+    r"^(?:app[-_]?sre|app[-_]?sre[-_]?(?:emeritus|vault|admin)|(?:app[-_]?sre[-_]?)?vault[-_]?admin|root|qontract[-_]?reconcile|vault[-_]?manager)$",
     re.IGNORECASE,
 )
 
@@ -191,7 +191,6 @@ class PolicyRule:
     policy_name: str
     instance_key: str
     raw_path: str
-    logical_pattern: str
     capabilities: frozenset[str]
 
     @property
@@ -259,36 +258,19 @@ def normalize_instance_key(instance: Mapping[str, Any] | None) -> str:
     return f"{addr}/{ns}" if ns else addr
 
 
-def normalize_kv_policy_path(raw_path: str, *, kv_version: str = "kv-v2") -> str:
-    """Normalize Vault KV v2 API prefixes (data/, metadata/) to logical paths.
+def _vault_api_path(secret_path: str, kv_version: str) -> str:
+    """Convert a logical secret path to the Vault HTTP API path evaluated by ACL policies.
 
-    For KV v1 mounts, literal `data` and `metadata` segments are preserved.
+    For KV v2 mounts, secret data writes target `<mount>/data/<subpath>`.
+    For KV v1 mounts, secret data writes target `<mount>/<subpath>` directly.
     """
-    cleaned = raw_path.strip().lstrip("/")
+    cleaned = secret_path.strip("/")
     if kv_version == "kv-v1":
         return cleaned
-    parts = cleaned.split("/")
-    if len(parts) >= 2 and parts[1] in {"data", "metadata"}:
-        return "/".join([parts[0], *parts[2:]])
-    return cleaned
-
-
-def _effective_policy_pattern(rule: PolicyRule, kv_version: str) -> str | None:
-    """Return the logical matching pattern for a rule given the target mount's KV version.
-
-    For KV v2 mounts, `<mount>/metadata/*` rules do not grant secret data writes
-    and return None; `<mount>/data/*` rules normalize to `<mount>/*`.
-    For KV v1 mounts, all path segments (including literal `data`/`metadata`) are preserved.
-    """
-    cleaned = rule.raw_path.strip().lstrip("/")
-    if kv_version == "kv-v1":
+    mount, sep, subpath = cleaned.partition("/")
+    if not sep or not subpath:
         return cleaned
-    parts = cleaned.split("/")
-    if len(parts) >= 2 and parts[1] == "metadata":
-        return None
-    if len(parts) >= 2 and parts[1] == "data":
-        return "/".join([parts[0], *parts[2:]])
-    return cleaned
+    return f"{mount}/data/{subpath}"
 
 
 def parse_vault_policy_hcl(
@@ -313,7 +295,6 @@ def parse_vault_policy_hcl(
                 policy_name=policy_name,
                 instance_key=instance_key,
                 raw_path=raw_path,
-                logical_pattern=normalize_kv_policy_path(raw_path),
                 capabilities=caps,
             )
         )
@@ -361,11 +342,12 @@ def policy_grants_write(
     rules: list[PolicyRule], secret_path: str, *, kv_version: str = "kv-v2"
 ) -> bool:
     """Evaluate write access using Vault path-priority rules and deny overrides."""
+    target_api_path = _vault_api_path(secret_path, kv_version)
     matching: list[tuple[PolicyRule, str]] = []
     for r in rules:
-        eff_pat = _effective_policy_pattern(r, kv_version)
-        if eff_pat is not None and vault_glob_matches(eff_pat, secret_path):
-            matching.append((r, eff_pat))
+        raw_pat = r.raw_path.strip("/")
+        if raw_pat and vault_glob_matches(raw_pat, target_api_path):
+            matching.append((r, raw_pat))
     if not matching:
         return False
     best_priority = max(_policy_path_priority(pat) for _, pat in matching)
