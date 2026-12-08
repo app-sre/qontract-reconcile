@@ -3193,7 +3193,13 @@ def secret_inventory(
         superuser_role_pattern=compiled_superuser,
     )
     filtered = filter_inventory(records, app=app, mount=mount, only_gaps=only_gaps)
-    print_output(ctx.obj["options"], to_cli_rows(filtered), CLI_COLUMNS)
+    output_fmt = ctx.obj["options"].get("output")
+    max_consumers = None if output_fmt in {"json", "yaml"} else 3
+    print_output(
+        ctx.obj["options"],
+        to_cli_rows(filtered, max_consumers=max_consumers),
+        CLI_COLUMNS,
+    )
 
 
 @get.command(short_help="get integration logs")

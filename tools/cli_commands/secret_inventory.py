@@ -751,7 +751,16 @@ def compute_metric_buckets(
     return counts
 
 
-def to_cli_rows(records: Iterable[SecretRecord]) -> list[dict[str, str]]:
+def _summarize_list(items: list[str], max_items: int | None) -> str:
+    if max_items is None or len(items) <= max_items:
+        return ", ".join(items)
+    shown = ", ".join(items[:max_items])
+    return f"{shown} (+{len(items) - max_items} more)"
+
+
+def to_cli_rows(
+    records: Iterable[SecretRecord], *, max_consumers: int | None = 3
+) -> list[dict[str, str]]:
     """Format inventory records as flat dicts for qontract-cli print_output."""
     rows: list[dict[str, str]] = []
     for r in records:
@@ -760,12 +769,12 @@ def to_cli_rows(records: Iterable[SecretRecord]) -> list[dict[str, str]]:
         rows.append({
             "vault_path": r.vault_path,
             "kv_version": r.kv_version,
-            "owners": ", ".join(r.owners),
+            "owners": _summarize_list(list(r.owners), max_consumers),
             "owner_source": r.owner_source,
             "producer": r.producer,
             "credential_type": r.credential_type,
             "consumer_app_count": str(len(consumer_apps)),
-            "consumer_apps": ", ".join(consumer_apps),
+            "consumer_apps": _summarize_list(consumer_apps, max_consumers),
             "pickup_modes": ", ".join(pickup_modes),
             "gaps": ", ".join(r.gaps) if r.gaps else "none",
         })
