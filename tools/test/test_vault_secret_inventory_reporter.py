@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 import pytest
 from click.testing import CliRunner
 
+from reconcile.utils.gitlab_api import GitLabApi
 from reconcile.utils.mr.base import CancelMergeRequestError
 from reconcile.utils.mr.vault_secret_inventory_report import (
     UpdateVaultSecretInventoryReport,
@@ -58,6 +59,25 @@ def test_mr_updates_file_when_changed(mocker: MockerFixture) -> None:
     gitlab_cli.create_file.assert_not_called()
 
 
+def test_mr_dry_run_skips_writes_when_missing_or_changed(
+    mocker: MockerFixture,
+) -> None:
+    for existing in (None, b"# Old Report\n"):
+        gitlab_cli = mocker.MagicMock()
+        gitlab_cli.get_file.return_value = existing
+
+        mr = UpdateVaultSecretInventoryReport(
+            report_content="# New Report\n",
+            report_path=Path("vault-secret-inventory.md"),
+            dry_run=True,
+        )
+        mr.process(gitlab_cli)
+
+        assert not mr.cancelled
+        gitlab_cli.create_file.assert_not_called()
+        gitlab_cli.update_file.assert_not_called()
+
+
 def test_mr_cancels_when_unchanged(mocker: MockerFixture) -> None:
     gitlab_cli = mocker.MagicMock()
     gitlab_cli.get_file.return_value = b"# Same Report\n"
@@ -75,7 +95,47 @@ def test_mr_cancels_when_unchanged(mocker: MockerFixture) -> None:
     gitlab_cli.update_file.assert_not_called()
 
 
-def test_reporter_cli_submits_mr(mocker: MockerFixture) -> None:
+def test_reporter_cli_dry_run_does_not_submit_mr(mocker: MockerFixture) -> None:
+    mocker.patch("tools.vault_secret_inventory_reporter.init_env")
+    mocker.patch("tools.vault_secret_inventory_reporter.gql")
+    mocker.patch(
+        "tools.vault_secret_inventory_reporter.query_inventory_data",
+        return_value={"namespaces": []},
+    )
+    mock_mr_cls = mocker.patch(
+        "tools.vault_secret_inventory_reporter.UpdateVaultSecretInventoryReport"
+    )
+    mock_mr_cli = mocker.MagicMock(spec=GitLabApi)
+    mock_mr_cli.main_branch = "master"
+    mock_mr_cli.get_file.return_value = None
+    mock_gateway = mocker.patch(
+        "tools.vault_secret_inventory_reporter.mr_client_gateway.init"
+    )
+    mock_gateway.return_value.__enter__.return_value = mock_mr_cli
+
+    result = CliRunner().invoke(
+        main,
+        [
+            "--config",
+            "config.toml",
+            "--gitlab-project-id",
+            "1234",
+            "--vault-instance",
+            "https://vault.devshift.net",
+            "--report-path",
+            "reports/vault-secret-inventory.md",
+            "--dry-run",
+        ],
+    )
+
+    assert result.exit_code == 0
+    mock_mr_cli.get_file.assert_called_once_with(
+        path="reports/vault-secret-inventory.md", ref="master"
+    )
+    mock_mr_cls.assert_not_called()
+
+
+def test_reporter_cli_submits_mr_when_not_dry_run(mocker: MockerFixture) -> None:
     mocker.patch("tools.vault_secret_inventory_reporter.init_env")
     mocker.patch("tools.vault_secret_inventory_reporter.gql")
     mocker.patch(
@@ -101,7 +161,7 @@ def test_reporter_cli_submits_mr(mocker: MockerFixture) -> None:
             "https://vault.devshift.net",
             "--report-path",
             "reports/vault-secret-inventory.md",
-            "--dry-run",
+            "--no-dry-run",
         ],
     )
 
@@ -109,6 +169,6 @@ def test_reporter_cli_submits_mr(mocker: MockerFixture) -> None:
     mock_mr_cls.assert_called_once()
     kwargs = mock_mr_cls.call_args.kwargs
     assert kwargs["report_path"] == Path("reports/vault-secret-inventory.md")
-    assert kwargs["dry_run"] is True
+    assert kwargs["dry_run"] is False
     assert "# Vault Secret Inventory Report" in kwargs["report_content"]
     mock_mr_cls.return_value.submit.assert_called_once_with(cli=mock_mr_cli)

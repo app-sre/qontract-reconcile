@@ -4,16 +4,20 @@ import json
 import re
 from typing import Any
 
+import pytest
+
 from tools.cli_commands.secret_inventory import (
     SecretInventoryMetricBucket,
     build_inventory,
     compute_metric_buckets,
+    derive_pickup_mode,
     filter_inventory,
     parse_vault_policy_hcl,
     policy_grants_write,
     query_inventory_data,
     render_markdown_report,
     to_cli_rows,
+    vault_glob_matches,
 )
 
 
@@ -350,6 +354,69 @@ def test_cross_policy_deny_overrides_write_per_role() -> None:
     # sre holds only osd-sre-ims-rw -> still an owner; sre-restricted is denied
     assert ims.owners == ("sre",)
     assert "sre-restricted" not in ims.write_rbac_roles
+
+
+def test_sudo_alone_is_not_write_capability() -> None:
+    hcl = """
+    path "osd-sre/data/ims/readonly" {
+      capabilities = ["read", "sudo"]
+    }
+    path "osd-sre/data/ims/writable" {
+      capabilities = ["update", "sudo"]
+    }
+    """
+    rules = parse_vault_policy_hcl("pol", hcl)
+    assert policy_grants_write(rules, "osd-sre/ims/readonly") is False
+    assert policy_grants_write(rules, "osd-sre/ims/writable") is True
+
+
+def test_kv1_preserves_literal_data_and_metadata_segments() -> None:
+    hcl = """
+    path "legacy/data/key" {
+      capabilities = ["update"]
+    }
+    path "legacy/metadata/secret" {
+      capabilities = ["create", "update"]
+    }
+    """
+    rules = parse_vault_policy_hcl("pol", hcl)
+    # KV v1 preserves literal data/ and metadata/ path segments
+    assert policy_grants_write(rules, "legacy/data/key", kv_version="kv-v1") is True
+    assert policy_grants_write(rules, "legacy/key", kv_version="kv-v1") is False
+    assert (
+        policy_grants_write(rules, "legacy/metadata/secret", kv_version="kv-v1") is True
+    )
+    # KV v2 strips data/ and excludes metadata/
+    assert policy_grants_write(rules, "legacy/key", kv_version="kv-v2") is True
+    assert policy_grants_write(rules, "legacy/secret", kv_version="kv-v2") is False
+
+
+def test_plus_wildcard_does_not_cross_slash() -> None:
+    assert vault_glob_matches("osd-sre/+/key", "osd-sre/a/key") is True
+    assert vault_glob_matches("osd-sre/+/key", "osd-sre/a/b/key") is False
+
+
+def test_derive_pickup_mode_exact_recycle_and_no_reloader_prefix_heuristic() -> None:
+    assert derive_pickup_mode({"qontract.recycle": "true"}, {}) == (
+        "qontract-recycle",
+        "annotation:qontract.recycle",
+    )
+    assert derive_pickup_mode({"qontract.recycle": "True"}, {}) == (
+        "unknown",
+        "unclassified",
+    )
+    assert derive_pickup_mode({"reloader.stakater.com/ignore": "true"}, {}) == (
+        "unknown",
+        "unclassified",
+    )
+    assert derive_pickup_mode(
+        {"reloader.stakater.com/match": "true"}, {"pickupMode": "reloader"}
+    ) == ("reloader", "declared-metadata")
+
+
+def test_unscoped_multi_instance_data_raises_value_error() -> None:
+    with pytest.raises(ValueError, match="Multiple Vault instances found"):
+        build_inventory(_sample_gql_data(), vault_instance=None)
 
 
 def test_build_inventory_scopes_vault_instance_and_separates_owners() -> None:

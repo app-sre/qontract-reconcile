@@ -14,6 +14,7 @@ from reconcile.cli import (
     log_level,
 )
 from reconcile.utils import gql
+from reconcile.utils.gitlab_api import GitLabApi
 from reconcile.utils.mr.vault_secret_inventory_report import (
     UpdateVaultSecretInventoryReport,
 )
@@ -75,14 +76,30 @@ def main(
     )
     report_md = render_markdown_report(records, vault_instance=vault_instance)
 
-    mr = UpdateVaultSecretInventoryReport(
-        report_content=report_md,
-        report_path=Path(report_path),
-        dry_run=dry_run,
-    )
     with mr_client_gateway.init(
         gitlab_project_id=gitlab_project_id, sqs_or_gitlab="gitlab"
     ) as mr_cli:
+        if dry_run:
+            existing_content: str | None = None
+            if isinstance(mr_cli, GitLabApi):
+                existing_raw = mr_cli.get_file(path=report_path, ref=mr_cli.main_branch)
+                if existing_raw is not None:
+                    existing_content = existing_raw.decode("utf-8")
+            if existing_content == report_md:
+                logging.info(
+                    "dry-run: %s is already up to date; no MR would be submitted",
+                    report_path,
+                )
+            else:
+                action = "create" if existing_content is None else "update"
+                logging.info("dry-run: would %s %s", action, report_path)
+            return
+
+        mr = UpdateVaultSecretInventoryReport(
+            report_content=report_md,
+            report_path=Path(report_path),
+            dry_run=False,
+        )
         result = mr.submit(cli=mr_cli)
         if result:
             logging.info(["created_mr", result.web_url])

@@ -8,7 +8,6 @@ without ever reading Vault secret values (/data/*).
 from __future__ import annotations
 
 import dataclasses
-import fnmatch
 import functools
 import json
 import re
@@ -18,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
 
-WRITE_CAPABILITIES = frozenset({"create", "update", "patch", "delete", "sudo"})
+WRITE_CAPABILITIES = frozenset({"create", "update", "patch", "delete"})
 DEFAULT_ADMIN_ROLE_RE = re.compile(
     r"(^app[-_]?sre$|^app[-_]?sre[-_]?(emeritus|vault|admin)$|vault[-_]?admin|app[-_]?sre[-_]?vault[-_]?admin|root|qontract[-_]?reconcile|vault[-_]?manager)",
     re.IGNORECASE,
@@ -260,11 +259,34 @@ def normalize_instance_key(instance: Mapping[str, Any] | None) -> str:
     return f"{addr}/{ns}" if ns else addr
 
 
-def normalize_kv_policy_path(raw_path: str) -> str:
-    """Normalize Vault KV v2 API prefixes (data/, metadata/) to logical paths."""
+def normalize_kv_policy_path(raw_path: str, *, kv_version: str = "kv-v2") -> str:
+    """Normalize Vault KV v2 API prefixes (data/, metadata/) to logical paths.
+
+    For KV v1 mounts, literal `data` and `metadata` segments are preserved.
+    """
     cleaned = raw_path.strip().lstrip("/")
+    if kv_version == "kv-v1":
+        return cleaned
     parts = cleaned.split("/")
     if len(parts) >= 2 and parts[1] in {"data", "metadata"}:
+        return "/".join([parts[0], *parts[2:]])
+    return cleaned
+
+
+def _effective_policy_pattern(rule: PolicyRule, kv_version: str) -> str | None:
+    """Return the logical matching pattern for a rule given the target mount's KV version.
+
+    For KV v2 mounts, `<mount>/metadata/*` rules do not grant secret data writes
+    and return None; `<mount>/data/*` rules normalize to `<mount>/*`.
+    For KV v1 mounts, all path segments (including literal `data`/`metadata`) are preserved.
+    """
+    cleaned = rule.raw_path.strip().lstrip("/")
+    if kv_version == "kv-v1":
+        return cleaned
+    parts = cleaned.split("/")
+    if len(parts) >= 2 and parts[1] == "metadata":
+        return None
+    if len(parts) >= 2 and parts[1] == "data":
         return "/".join([parts[0], *parts[2:]])
     return cleaned
 
@@ -318,9 +340,7 @@ def vault_glob_matches(pattern: str, secret_path: str) -> bool:
     target = secret_path.strip("/")
     if pat in {target, "*"}:
         return True
-    if _compile_vault_glob(pat).match(target):
-        return True
-    return fnmatch.fnmatchcase(target, pat.replace("+", "*"))
+    return _compile_vault_glob(pat).match(target) is not None
 
 
 def _policy_path_priority(pattern: str) -> tuple[int, int, int, int, int]:
@@ -337,20 +357,19 @@ def _policy_path_priority(pattern: str) -> tuple[int, int, int, int, int]:
     return (0, first_wild, no_trailing_star, neg_wild_weight, len(pat))
 
 
-def policy_grants_write(rules: list[PolicyRule], secret_path: str) -> bool:
+def policy_grants_write(
+    rules: list[PolicyRule], secret_path: str, *, kv_version: str = "kv-v2"
+) -> bool:
     """Evaluate write access using Vault path-priority rules and deny overrides."""
-    matching = [
-        r
-        for r in rules
-        if vault_glob_matches(r.logical_pattern, secret_path)
-        and r.raw_path.lstrip("/").split("/")[1:2] != ["metadata"]
-    ]
+    matching: list[tuple[PolicyRule, str]] = []
+    for r in rules:
+        eff_pat = _effective_policy_pattern(r, kv_version)
+        if eff_pat is not None and vault_glob_matches(eff_pat, secret_path):
+            matching.append((r, eff_pat))
     if not matching:
         return False
-    best_priority = max(_policy_path_priority(r.logical_pattern) for r in matching)
-    winning = [
-        r for r in matching if _policy_path_priority(r.logical_pattern) == best_priority
-    ]
+    best_priority = max(_policy_path_priority(pat) for _, pat in matching)
+    winning = [r for r, pat in matching if _policy_path_priority(pat) == best_priority]
     if any(r.is_deny for r in winning):
         return False
     return any(r.is_write for r in winning)
@@ -371,11 +390,9 @@ def _parse_json_field(value: Any) -> dict[str, Any]:
 def derive_pickup_mode(
     annotations: Mapping[str, Any], declared_metadata: Mapping[str, Any]
 ) -> tuple[str, str]:
-    """Derive consumer pickup mode from annotations first, then declared metadata."""
-    if str(annotations.get("qontract.recycle", "")).lower() == "true":
+    """Derive consumer pickup mode from exact runtime annotations or declared metadata."""
+    if annotations.get("qontract.recycle") == "true":
         return "qontract-recycle", "annotation:qontract.recycle"
-    if any(str(k).startswith("reloader.stakater.com/") for k in annotations):
-        return "reloader", "annotation:reloader"
     declared = declared_metadata.get("pickupMode")
     if declared:
         return str(declared), "declared-metadata"
@@ -468,6 +485,28 @@ def build_inventory(
 ) -> list[SecretRecord]:
     """Join GraphQL Vault RBAC, ER specs, and namespace consumers into SecretRecords."""
     target_inst = vault_instance.rstrip("/") if vault_instance else None
+
+    if target_inst is None:
+        discovered_instances: set[str] = set()
+        for item in (
+            *(gql_data.get("vault_secret_engines") or []),
+            *(gql_data.get("vault_policies") or []),
+            *(gql_data.get("vault_roles") or []),
+        ):
+            if item.get("instance"):
+                discovered_instances.add(normalize_instance_key(item.get("instance")))
+        for role in gql_data.get("roles") or []:
+            for perm in role.get("oidc_permissions") or []:
+                if perm.get("service") == "vault" and perm.get("instance"):
+                    discovered_instances.add(
+                        normalize_instance_key(perm.get("instance"))
+                    )
+        if len(discovered_instances) > 1:
+            joined = ", ".join(sorted(discovered_instances))
+            raise ValueError(
+                f"Multiple Vault instances found ({joined}); specify vault_instance "
+                "explicitly to avoid cross-instance RBAC and mount-version attribution."
+            )
 
     def _matches_instance(inst: Mapping[str, Any] | None) -> bool:
         if not target_inst:
@@ -659,7 +698,7 @@ def build_inventory(
         admin_writers: set[str] = set()
         machine_writers: set[str] = set()
         pset_write_cache: dict[tuple[str, frozenset[str]], bool] = {
-            pset_key: policy_grants_write(rules, vpath)
+            pset_key: policy_grants_write(rules, vpath, kv_version=kv_version)
             for pset_key, rules in policy_set_rules.items()
         }
         for rname, pset_key in human_role_policy_sets:
