@@ -576,7 +576,12 @@ Phases have dependencies. Document these in the migration plan so phases can be 
   integration's diff code and the new stack's dry-run reconcile over the same real
   clusters and require identical action identities (type, cluster, pool id) —
   and identical error DECISIONS (which guard fired, on which cluster and pool,
-  counted), not just equal error counts. Note the limit: identity equality does
+  counted), not just equal error counts. Caveat: an error's pool identity is
+  only as granular as its message — cluster-level guards (e.g. the delete-all
+  guard, whose message names only the cluster) do not identify the pool, so
+  equal error counts can match across different pools. Future parity
+  harnesses should record pool identity for cluster-level errors through a
+  source other than the error message (e.g. the plan's action set). Note the limit: identity equality does
   not establish payload parity (two updates with the same identity but different
   replica counts or labels compare equal) — compare payloads separately where
   those differences matter. Note the
