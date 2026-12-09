@@ -448,6 +448,35 @@ def _without_skip_ci_bot_pipelines(
     return kept
 
 
+def _sha_success_is_skip_ci_artifact(
+    gl: GitLabApi,
+    mr: ProjectMergeRequest,
+    sha: str,
+) -> bool:
+    """True when this SHA's SUCCESS rows are skip-ci rebase artifacts.
+
+    A skipped Jenkins build reports SUCCESS to GitLab (APPSRE-15873), so a
+    SUCCESS on a bot commit written during any omm-pending stretch is not
+    proof a check passed and must not authorize a merge (APPSRE-15874).
+    Classification is best effort: a SHA that cannot be classified is
+    treated as a real CI result, never as an artifact.
+    """
+    emails = _bot_commit_emails(gl)
+    if not emails:
+        return False
+    project_id = getattr(mr, "source_project_id", None)
+    if project_id is None:
+        return False
+    commit = _sha_commit(gl, project_id, sha, {})
+    if commit is None:
+        return False
+    email, committed_at = commit
+    if email not in emails:
+        return False
+    intervals = _omm_pending_on_intervals(gl, mr)
+    return bool(intervals and _committed_during_label(committed_at, intervals))
+
+
 def _status_requires_wait(status: Any, *, require_success: bool) -> bool:
     """True when this pipeline status must not proceed on leftover SUCCESS."""
     if status == PipelineStatus.SUCCESS:
@@ -473,7 +502,15 @@ def _prior_revision_requires_wait(
     ordered, so wait unless every one of them is SUCCESS. The same SHA twice
     is not a tie. Unreadable remaining commits wait: that is not proof the
     prior SHA is green.
+
+    A SUCCESS on a skip-ci bot commit is an artifact of the skip path
+    (APPSRE-15874), not a passed check: those rows are skipped here so the
+    judgment falls to the newest real CI result. Production callers pass
+    pre-filtered lists where such rows are already dropped; this guard keeps
+    the contract true for unfiltered lists too.
     """
+    emails = _bot_commit_emails(gl)
+    intervals = _omm_pending_on_intervals(gl, mr)
     cache: dict[tuple[int | str, str], tuple[str, datetime] | None] = {}
     best_at: datetime | None = None
     best_shas: set[str] = set()
@@ -493,7 +530,18 @@ def _prior_revision_requires_wait(
         commit = _sha_commit(gl, project_id, sha, cache)
         if commit is None:
             return True
-        _email, committed_at = commit
+        email, committed_at = commit
+        if (
+            getattr(pipeline, "status", None) == PipelineStatus.SUCCESS
+            and emails
+            and intervals
+            and email in emails
+            and _committed_during_label(committed_at, intervals)
+        ):
+            # Skip-ci artifact: no signal, not green. Judge the newest
+            # real revision instead. Unreadable classification (no emails,
+            # no intervals) keeps the row: that is today's behavior.
+            continue
         if best_at is None or committed_at > best_at:
             best_at = committed_at
             best_shas = {sha}
@@ -535,6 +583,11 @@ def _bot_head_awaiting_pipeline(
     unless every one of them is SUCCESS. Leftover SUCCESS on an older SHA must
     not authorize merge while the pre-rebase CI is running or failed.
 
+    A SUCCESS on the head itself does not authorize when the head is a
+    skip-ci bot commit: the skip path reports skipped builds as SUCCESS
+    (APPSRE-15874), so such a head falls through to the prior-revision
+    judgment instead. An unclassifiable head keeps its SUCCESS verdict.
+
     If the tip has no usable pipeline and the commit cannot be classified,
     wait. Lookup failure is not proof it is safe to join on older SUCCESS.
     """
@@ -543,7 +596,13 @@ def _bot_head_awaiting_pipeline(
         return True
     head_status = usable_sha_status(pipelines, sha)
     if head_status is not None:
-        return _status_requires_wait(head_status, require_success=require_success)
+        if (
+            head_status != PipelineStatus.SUCCESS
+            or not _sha_success_is_skip_ci_artifact(gl, mr, sha)
+        ):
+            return _status_requires_wait(head_status, require_success=require_success)
+        # A skip-ci SUCCESS artifact is no-signal: fall through and judge the
+        # pre-rebase revision instead of authorizing on it.
     emails = _bot_commit_emails(gl)
     if not emails:
         logging.warning([

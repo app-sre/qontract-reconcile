@@ -58,8 +58,10 @@ from reconcile.gitlab_housekeeping.labels import (
     is_good_to_merge,
 )
 from reconcile.gitlab_housekeeping.omm import (
+    _bot_head_awaiting_pipeline,
     _committed_during_label,
     _MemberResult,
+    _prior_revision_requires_wait,
     _without_skip_ci_bot_pipelines,
     apply_omm_pending,
     form_omm_group,
@@ -5926,9 +5928,10 @@ def test_skip_ci_filter_keeps_terminal_failures_on_in_window_bot_commits(
     kept = _without_skip_ci_bot_pipelines(gl, mr, pipelines)
 
     assert kept == pipelines
-    assert _counter_value(
-        _SKIP_CI_BOT_IGNORED_METRIC, project_id="3", status="failed"
-    ) == before
+    assert (
+        _counter_value(_SKIP_CI_BOT_IGNORED_METRIC, project_id="3", status="failed")
+        == before
+    )
 
 
 def test_skip_ci_filter_drops_success_artifact_in_window() -> None:
@@ -5959,9 +5962,11 @@ def test_skip_ci_filter_drops_success_artifact_in_window() -> None:
     kept = _without_skip_ci_bot_pipelines(gl, mr, pipelines)
 
     assert [p.sha for p in kept] == ["human-sha"]
-    assert _counter_value(
-        _SKIP_CI_BOT_IGNORED_METRIC, project_id="3", status="success"
-    ) - before == 1
+    assert (
+        _counter_value(_SKIP_CI_BOT_IGNORED_METRIC, project_id="3", status="success")
+        - before
+        == 1
+    )
 
 
 def test_skip_ci_filter_drops_push_shell_in_window() -> None:
@@ -5988,6 +5993,110 @@ def test_skip_ci_filter_drops_push_shell_in_window() -> None:
     kept = _without_skip_ci_bot_pipelines(gl, mr, pipelines)
 
     assert [p.sha for p in kept] == ["human-sha"]
+
+
+# --- skip-ci SUCCESS artifacts never authorize (APPSRE-15874) ---
+# Production callers pass pre-filtered lists where in-window artifact rows
+# are already dropped by _without_skip_ci_bot_pipelines; these direct calls
+# pin the judgment functions' own contract for unfiltered lists (defense in
+# depth) and for heads whose classification lookup fails.
+
+
+def test_bot_head_artifact_success_falls_through_to_prior_revision() -> None:
+    """A SUCCESS on a skip-ci bot head is no-signal: the prior revision decides.
+
+    The 2026-12-07 incident's authorizing chain (APPSRE-15872): a skip
+    artifact SUCCESS must not merge the head past a real failure recorded on
+    an older revision.
+    """
+    mr = _make_merge_mr(11, ["approved", "omm-pending"], sha="artifact-head")
+    gl = _make_omm_gl()
+    _arm_skip_ci_lookups(
+        gl,
+        {
+            "artifact-head": _commit(_BOT_EMAIL, _DURING_LABEL),
+            "real-sha": _commit(_HUMAN_EMAIL, _BEFORE_LABEL),
+        },
+        _one_group_events(),
+    )
+    pipelines = [
+        _pipeline(PipelineStatus.SUCCESS, "artifact-head"),
+        _pipeline(PipelineStatus.FAILED, "real-sha"),
+    ]
+
+    assert _bot_head_awaiting_pipeline(gl, mr, pipelines, require_success=True)
+
+
+def test_bot_head_real_bot_success_proceeds() -> None:
+    """A SUCCESS on a normal bot rebase head (outside every window) proceeds."""
+    mr = _make_merge_mr(11, ["approved", "omm-pending"], sha="bot-head")
+    gl = _make_omm_gl()
+    _arm_skip_ci_lookups(
+        gl,
+        {
+            "bot-head": _commit(_BOT_EMAIL, _BEFORE_LABEL),
+        },
+        _one_group_events(),
+    )
+    pipelines = [_pipeline(PipelineStatus.SUCCESS, "bot-head")]
+
+    assert not _bot_head_awaiting_pipeline(gl, mr, pipelines, require_success=True)
+
+
+def test_bot_head_artifact_classification_failure_proceeds() -> None:
+    """An unclassifiable head SUCCESS keeps its verdict: fail-open for authorization.
+
+    Blocking unclassifiable SUCCESS heads would wedge serial merges on
+    GitLab API flakes; the underlying lie is fixed by Jenkins reporting
+    SKIPPED (APPSRE-15873).
+    """
+    mr = _make_merge_mr(11, ["approved", "omm-pending"], sha="head")
+    gl = _make_omm_gl()
+    _arm_skip_ci_lookups(
+        gl,
+        {"head": _commit(_BOT_EMAIL, _DURING_LABEL)},
+        _one_group_events(),
+    )
+    gl.get_commit.side_effect = GitlabGetError(response_code=403)
+    pipelines = [_pipeline(PipelineStatus.SUCCESS, "head")]
+
+    assert not _bot_head_awaiting_pipeline(gl, mr, pipelines, require_success=True)
+
+
+def test_prior_revision_skips_artifact_success_rows() -> None:
+    """Artifact SUCCESS rows are skipped: the newest real revision decides."""
+    mr = _make_merge_mr(11, ["approved", "omm-pending"], sha="artifact-head")
+    gl = _make_omm_gl()
+    _arm_skip_ci_lookups(
+        gl,
+        {
+            "artifact-head": _commit(_BOT_EMAIL, _DURING_LABEL),
+            "real-sha": _commit(_HUMAN_EMAIL, _BEFORE_LABEL),
+        },
+        _one_group_events(),
+    )
+    pipelines = [
+        _pipeline(PipelineStatus.SUCCESS, "artifact-head"),
+        _pipeline(PipelineStatus.FAILED, "real-sha"),
+    ]
+
+    assert _prior_revision_requires_wait(gl, mr, pipelines, require_success=True)
+
+
+def test_prior_revision_real_bot_success_judged() -> None:
+    """A SUCCESS on a normal bot rebase (outside every window) is judged as real."""
+    mr = _make_merge_mr(11, ["approved", "omm-pending"], sha="artifact-head")
+    gl = _make_omm_gl()
+    _arm_skip_ci_lookups(
+        gl,
+        {
+            "bot-rebase": _commit(_BOT_EMAIL, _BEFORE_LABEL),
+        },
+        _one_group_events(),
+    )
+    pipelines = [_pipeline(PipelineStatus.SUCCESS, "bot-rebase")]
+
+    assert not _prior_revision_requires_wait(gl, mr, pipelines, require_success=True)
 
 
 def _form_gl() -> Mock:
