@@ -12,6 +12,7 @@ from reconcile.cli import (
     dry_run,
     gitlab_project_id,
     log_level,
+    vault_output_path,
 )
 from reconcile.utils import gql
 from reconcile.utils.gitlab_api import GitLabApi
@@ -21,6 +22,7 @@ from reconcile.utils.mr.vault_secret_inventory_report import (
 from reconcile.utils.runtime.environment import init_env
 from tools.cli_commands.secret_inventory import (
     build_inventory,
+    get_configured_vault_server,
     query_inventory_data,
     render_markdown_report,
 )
@@ -31,6 +33,7 @@ from tools.cli_commands.secret_inventory import (
 @dry_run
 @log_level
 @gitlab_project_id
+@vault_output_path
 @click.option(
     "--vault-instance",
     default=None,
@@ -52,6 +55,7 @@ def main(
     dry_run: bool,
     log_level: str,
     gitlab_project_id: str,
+    vault_output_path: str,
     vault_instance: str | None,
     superuser_role_pattern: str | None,
     report_path: str,
@@ -72,6 +76,8 @@ def main(
     records = build_inventory(
         gql_data,
         vault_instance=vault_instance,
+        consumer_vault_instance=get_configured_vault_server(),
+        erv1_vault_output_path=vault_output_path or None,
         superuser_role_pattern=compiled_superuser,
     )
     report_md = render_markdown_report(records, vault_instance=vault_instance)

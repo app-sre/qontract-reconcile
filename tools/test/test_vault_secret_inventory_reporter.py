@@ -27,6 +27,7 @@ def _empty_query_data() -> VaultSecretInventoryQueryData:
         vault_roles=[],
         roles=[],
         external_resources_settings=[],
+        external_resources_modules=[],
         namespaces=[],
     )
 

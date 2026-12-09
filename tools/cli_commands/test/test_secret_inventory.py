@@ -187,6 +187,18 @@ def _sample_raw_gql_data() -> dict[str, Any]:
         "external_resources_settings": [
             {"vault_secrets_path": "app-sre/integrations-output/external-resources"}
         ],
+        "external_resources_modules": [
+            {
+                "provision_provider": "aws",
+                "provider": "rds",
+                "outputs_secret_sync": True,
+            },
+            {
+                "provision_provider": "cloudflare",
+                "provider": "cloudflare_zone",
+                "outputs_secret_sync": True,
+            },
+        ],
         "namespaces": [
             {
                 "name": "backplane-prod",
@@ -258,6 +270,8 @@ def _sample_raw_gql_data() -> dict[str, Any]:
                                 "provider": "rds",
                                 "identifier": "backplane-db",
                                 "output_resource_name": "backplane-db-rds",
+                                "managed_by_erv2": True,
+                                "delete": False,
                             }
                         ],
                     }
@@ -532,6 +546,8 @@ def test_er_spec_respects_managed_flag_and_supports_cloudflare_and_default_name(
             {
                 "provider": "cloudflare_zone",
                 "identifier": "my-zone",
+                "managed_by_erv2": True,
+                "delete": False,
             }
         ],
     })
@@ -579,6 +595,8 @@ def test_er_spec_respects_managed_flag_and_supports_cloudflare_and_default_name(
                         "provider": "rds",
                         "identifier": "ignored-db",
                         "output_resource_name": None,
+                        "managed_by_erv2": True,
+                        "delete": False,
                     }
                 ],
             }
@@ -744,3 +762,146 @@ def test_query_inventory_data_returns_typed_qenerate_model() -> None:
     result = query_inventory_data(fake_query)
     assert isinstance(result, VaultSecretInventoryQueryData)
     assert len(result.namespaces or []) == 1
+
+
+def test_erv1_requires_exact_configured_prefix_without_suffix_fallback() -> None:
+    raw = _sample_raw_gql_data()
+    raw["namespaces"][0]["externalResources"][0]["resources"].append({
+        "provider": "rds",
+        "identifier": "legacy-db",
+        "output_resource_name": "legacy-db-rds",
+        "managed_by_erv2": False,
+        "delete": False,
+    })
+    raw["namespaces"][0]["openshiftResources"].extend([
+        {
+            "provider": "vault-secret",
+            "path": "app-sre/integrations-output/terraform-resources/backplanep05ue1/backplane-prod/legacy-db-rds",
+            "version": 1,
+            "name": "legacy-db-rds",
+            "type": "Opaque",
+            "annotations": None,
+            "labels": None,
+        },
+        {
+            "provider": "vault-secret",
+            "path": "other/terraform-resources/backplanep05ue1/backplane-prod/legacy-db-rds",
+            "version": 1,
+            "name": "unrelated-db-rds",
+            "type": "Opaque",
+            "annotations": None,
+            "labels": None,
+        },
+    ])
+
+    records = {
+        r.vault_path: r
+        for r in build_inventory(
+            _sample_gql_data(raw),
+            vault_instance="https://vault.devshift.net",
+            erv1_vault_output_path="app-sre/integrations-output",
+        )
+    }
+    exact = records[
+        "app-sre/integrations-output/terraform-resources/backplanep05ue1/backplane-prod/legacy-db-rds"
+    ]
+    assert exact.owners == ("backplane",)
+    assert exact.owner_source == "graphql-er-spec"
+    assert exact.producer == "terraform-resources"
+
+    # Different prefix sharing only the terraform-resources/... suffix must not match ERv1
+    unrelated = records[
+        "other/terraform-resources/backplanep05ue1/backplane-prod/legacy-db-rds"
+    ]
+    assert unrelated.owner_source != "graphql-er-spec"
+
+    # Without erv1_vault_output_path configured, ERv1 outputs are not guessed by suffix
+    no_prefix_records = {
+        r.vault_path: r
+        for r in build_inventory(
+            _sample_gql_data(raw),
+            vault_instance="https://vault.devshift.net",
+        )
+    }
+    assert (
+        no_prefix_records[
+            "app-sre/integrations-output/terraform-resources/backplanep05ue1/backplane-prod/legacy-db-rds"
+        ].owner_source
+        != "graphql-er-spec"
+    )
+
+
+def test_erv2_checks_managed_by_erv2_delete_and_outputs_secret_sync() -> None:
+    raw = _sample_raw_gql_data()
+    raw["external_resources_modules"].append({
+        "provision_provider": "aws",
+        "provider": "kms",
+        "outputs_secret_sync": False,
+    })
+    raw["namespaces"][0]["externalResources"][0]["resources"].extend([
+        {
+            "provider": "rds",
+            "identifier": "not-erv2-db",
+            "output_resource_name": "not-erv2-db-rds",
+            "managed_by_erv2": False,
+            "delete": False,
+        },
+        {
+            "provider": "rds",
+            "identifier": "deleted-db",
+            "output_resource_name": "deleted-db-rds",
+            "managed_by_erv2": True,
+            "delete": True,
+        },
+        {
+            "provider": "kms",
+            "identifier": "nosync-key",
+            "output_resource_name": "nosync-key-kms",
+            "managed_by_erv2": True,
+            "delete": False,
+        },
+    ])
+    base = (
+        "app-sre/integrations-output/external-resources/backplanep05ue1/backplane-prod"
+    )
+    for secret_name in ("not-erv2-db-rds", "deleted-db-rds", "nosync-key-kms"):
+        raw["namespaces"][0]["openshiftResources"].append({
+            "provider": "vault-secret",
+            "path": f"{base}/{secret_name}",
+            "version": 1,
+            "name": secret_name,
+            "type": "Opaque",
+            "annotations": None,
+            "labels": None,
+        })
+
+    records = {
+        r.vault_path: r
+        for r in build_inventory(
+            _sample_gql_data(raw), vault_instance="https://vault.devshift.net"
+        )
+    }
+    assert records[f"{base}/backplane-db-rds"].owner_source == "graphql-er-spec"
+    assert records[f"{base}/not-erv2-db-rds"].owner_source != "graphql-er-spec"
+    assert records[f"{base}/deleted-db-rds"].owner_source != "graphql-er-spec"
+    assert records[f"{base}/nosync-key-kms"].owner_source != "graphql-er-spec"
+
+
+def test_mismatched_consumer_vault_instance_omits_consumers() -> None:
+    data = _sample_gql_data()
+
+    # Scoping to stage Vault when OpenShift consumers read from prod Vault omits consumers
+    stage_records = build_inventory(
+        data,
+        vault_instance="https://vault.stage.devshift.net",
+        consumer_vault_instance="https://vault.devshift.net",
+    )
+    assert stage_records == []
+
+    # Matching server (even with trailing slash) preserves normal RBAC attribution
+    prod_records = build_inventory(
+        data,
+        vault_instance="https://vault.devshift.net",
+        consumer_vault_instance="https://vault.devshift.net/",
+    )
+    assert len(prod_records) == 4

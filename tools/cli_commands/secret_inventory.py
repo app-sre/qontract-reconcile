@@ -39,6 +39,7 @@ from reconcile.gql_definitions.vault_secret_inventory.vault_secret_inventory imp
 from reconcile.gql_definitions.vault_secret_inventory.vault_secret_inventory import (
     query as vault_secret_inventory_query,
 )
+from reconcile.utils import config
 from reconcile.utils.external_resources import get_external_resource_specs
 
 if TYPE_CHECKING:
@@ -404,18 +405,34 @@ def _extract_vault_role_policy_names(
     return []
 
 
+def get_configured_vault_server() -> str | None:
+    """Return the Vault server URL configured for reconcile's secret reader, if any."""
+    vault_cfg = config.get_config().get("vault")
+    if isinstance(vault_cfg, Mapping):
+        server = vault_cfg.get("server")
+        if isinstance(server, str) and server.strip():
+            return server.strip().rstrip("/")
+    return None
+
+
 def build_inventory(
     gql_data: VaultSecretInventoryQueryData,
     *,
     vault_instance: str | None = None,
+    consumer_vault_instance: str | None = None,
+    erv1_vault_output_path: str | None = None,
     admin_role_pattern: re.Pattern[str] = DEFAULT_ADMIN_ROLE_RE,
     superuser_role_pattern: re.Pattern[str] | None = None,
 ) -> list[SecretRecord]:
     """Join GraphQL Vault RBAC, ER specs, and namespace consumers into SecretRecords."""
     target_inst = vault_instance.rstrip("/") if vault_instance else None
+    consumer_inst = (
+        consumer_vault_instance.rstrip("/") if consumer_vault_instance else None
+    )
+    erv1_prefix = (erv1_vault_output_path or "").strip("/")
 
+    discovered_instances: set[str] = set()
     if target_inst is None:
-        discovered_instances: set[str] = set()
         discovered_instances.update(
             normalize_instance_key(engine.instance)
             for engine in gql_data.vault_secret_engines or ()
@@ -438,6 +455,22 @@ def build_inventory(
                 f"Multiple Vault instances found ({joined}); specify vault_instance "
                 "explicitly to avoid cross-instance RBAC and mount-version attribution."
             )
+
+    effective_inst = target_inst
+    if effective_inst is None and len(discovered_instances) == 1:
+        effective_inst = next(iter(discovered_instances))
+    if (
+        effective_inst is not None
+        and consumer_inst is not None
+        and effective_inst != consumer_inst
+    ):
+        logging.warning(
+            "Scoped Vault instance %s does not match configured consumer Vault server %s; "
+            "skipping OpenShift vault-secret consumers to avoid cross-instance RBAC attribution.",
+            effective_inst,
+            consumer_inst,
+        )
+        return []
 
     def _matches_instance(inst: _VaultInstanceLike | None) -> bool:
         if not target_inst:
@@ -529,6 +562,11 @@ def build_inventory(
         for s in (gql_data.external_resources_settings or ())
         if s.vault_secrets_path
     ]
+    erv2_sync_enabled: set[tuple[str, str]] = {
+        (m.provision_provider, m.provider)
+        for m in (gql_data.external_resources_modules or ())
+        if m.outputs_secret_sync
+    }
     er_path_index: dict[str, dict[str, Any]] = {}
     consumers_by_path: dict[str, list[ConsumerRef]] = defaultdict(list)
 
@@ -544,19 +582,26 @@ def build_inventory(
         if ns.managed_external_resources and ns.external_resources:
             ns_dict = ns.model_dump(by_alias=True)
             for spec in get_external_resource_specs(ns_dict):
-                if "identifier" not in spec.resource:
+                if "identifier" not in spec.resource or spec.resource.get("delete"):
                     continue
                 er_info = {
                     "app": app_name,
                     "app_code": app_code,
                     "er_provider": spec.provider,
-                    "producer": "terraform-resources",
                 }
-                er_path_index[_er_vault_path("terraform-resources", spec)] = er_info
-                for prefix in er_vault_prefixes:
-                    er_path_index[_er_vault_path(prefix, spec)] = {
+                if spec.resource.get("managed_by_erv2"):
+                    if (spec.provision_provider, spec.provider) in erv2_sync_enabled:
+                        for prefix in er_vault_prefixes:
+                            er_path_index[_er_vault_path(prefix, spec)] = {
+                                **er_info,
+                                "producer": "erv2",
+                            }
+                elif erv1_prefix and spec.provision_provider == "aws":
+                    er_path_index[
+                        _er_vault_path(f"{erv1_prefix}/terraform-resources", spec)
+                    ] = {
                         **er_info,
-                        "producer": "erv2",
+                        "producer": "terraform-resources",
                     }
 
         def _append_consumer(
@@ -617,10 +662,6 @@ def build_inventory(
         kv_version = mount_kv_version.get(mount, "unknown")
 
         er_match = er_path_index.get(vpath)
-        if er_match is None:
-            idx = vpath.find("terraform-resources/")
-            if idx != -1:
-                er_match = er_path_index.get(vpath[idx:])
 
         human_writers: set[str] = set()
         superuser_writers: set[str] = set()

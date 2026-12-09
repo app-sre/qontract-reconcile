@@ -3159,6 +3159,11 @@ def systems_and_tools(ctx: click.Context) -> None:
     help="Filter to secrets under the specified Vault mount.",
 )
 @click.option(
+    "--vault-output-path",
+    default="",
+    help="Vault output prefix used by ERv1 terraform-resources (e.g. app-sre/integrations-output).",
+)
+@click.option(
     "--only-gaps",
     is_flag=True,
     default=False,
@@ -3171,12 +3176,14 @@ def secret_inventory(
     superuser_role_pattern: str | None,
     app: str | None,
     mount: str | None,
+    vault_output_path: str,
     only_gaps: bool,
 ) -> None:
     from tools.cli_commands.secret_inventory import (
         CLI_COLUMNS,
         build_inventory,
         filter_inventory,
+        get_configured_vault_server,
         query_inventory_data,
         to_cli_rows,
     )
@@ -3190,6 +3197,8 @@ def secret_inventory(
     records = build_inventory(
         gql_data,
         vault_instance=vault_instance,
+        consumer_vault_instance=get_configured_vault_server(),
+        erv1_vault_output_path=vault_output_path or None,
         superuser_role_pattern=compiled_superuser,
     )
     filtered = filter_inventory(records, app=app, mount=mount, only_gaps=only_gaps)

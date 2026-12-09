@@ -11,6 +11,7 @@ from reconcile.cli import (
     config_file,
     dry_run,
     log_level,
+    vault_output_path,
 )
 from reconcile.typed_queries.app_interface_metrics_exporter.onboarding_status import (
     get_onboarding_status,
@@ -28,6 +29,7 @@ from tools.cli_commands.secret_inventory import (
     SecretInventoryMetricBucket,
     build_inventory,
     compute_metric_buckets,
+    get_configured_vault_server,
     query_inventory_data,
 )
 
@@ -120,6 +122,7 @@ def publish_vault_secret_inventory(
 @config_file
 @dry_run
 @log_level
+@vault_output_path
 @click.option(
     "--vault-instance",
     default=None,
@@ -134,6 +137,7 @@ def main(
     configfile: str,
     dry_run: bool,
     log_level: str,
+    vault_output_path: str = "",
     vault_instance: str | None = None,
     superuser_role_pattern: str | None = None,
 ) -> None:
@@ -153,6 +157,8 @@ def main(
         secret_records = build_inventory(
             gql_data,
             vault_instance=vault_instance,
+            consumer_vault_instance=get_configured_vault_server(),
+            erv1_vault_output_path=vault_output_path or None,
             superuser_role_pattern=compiled_superuser,
         )
         publish_vault_secret_inventory(compute_metric_buckets(secret_records))

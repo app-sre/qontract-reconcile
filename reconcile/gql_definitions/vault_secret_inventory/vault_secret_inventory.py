@@ -94,6 +94,11 @@ query VaultSecretInventory {
   external_resources_settings: external_resources_settings_v1 {
     vault_secrets_path
   }
+  external_resources_modules: external_resources_modules_v1 {
+    provision_provider
+    provider
+    outputs_secret_sync
+  }
   namespaces: namespaces_v1 {
     name
     path
@@ -152,6 +157,48 @@ query VaultSecretInventory {
           provider
           identifier
           output_resource_name
+          ... on NamespaceTerraformResourceRDS_v1 {
+            managed_by_erv2
+            delete
+          }
+          ... on NamespaceTerraformResourceRDSProxy_v1 {
+            managed_by_erv2
+            delete
+          }
+          ... on NamespaceTerraformResourceElastiCache_v1 {
+            managed_by_erv2
+            delete
+          }
+          ... on NamespaceTerraformResourceMsk_v1 {
+            managed_by_erv2
+            delete
+          }
+          ... on NamespaceTerraformResourceMskConnect_v1 {
+            managed_by_erv2
+            delete
+          }
+          ... on NamespaceTerraformResourceKMS_v1 {
+            managed_by_erv2
+            delete
+          }
+          ... on NamespaceTerraformResourceCloudWatch_v1 {
+            managed_by_erv2
+            delete
+          }
+          ... on NamespaceTerraformResourceVpcEndpoint_v1 {
+            managed_by_erv2
+            delete
+          }
+          ... on NamespaceTerraformResourceVpcEndpointService_v1 {
+            managed_by_erv2
+            delete
+          }
+          ... on NamespaceTerraformResourceRole_v1 {
+            managed_by_erv2
+          }
+          ... on NamespaceTerraformResourceS3_v1 {
+            managed_by_erv2
+          }
         }
       }
       ... on NamespaceTerraformProviderResourceCloudflare_v1 {
@@ -162,9 +209,13 @@ query VaultSecretInventory {
           provider
           ... on NamespaceTerraformResourceCloudflareAccount_v1 {
             identifier
+            managed_by_erv2
+            delete
           }
           ... on NamespaceTerraformResourceCloudflareZone_v1 {
             identifier
+            managed_by_erv2
+            delete
           }
         }
       }
@@ -290,6 +341,12 @@ class ExternalResourcesSettingsV1(ConfiguredBaseModel):
     vault_secrets_path: str = Field(..., alias="vault_secrets_path")
 
 
+class ExternalResourcesModuleV1(ConfiguredBaseModel):
+    provision_provider: str = Field(..., alias="provision_provider")
+    provider: str = Field(..., alias="provider")
+    outputs_secret_sync: bool = Field(..., alias="outputs_secret_sync")
+
+
 class ClusterV1(ConfiguredBaseModel):
     name: str = Field(..., alias="name")
 
@@ -360,9 +417,62 @@ class NamespaceTerraformResourceAWSV1(ConfiguredBaseModel):
     output_resource_name: Optional[str] = Field(..., alias="output_resource_name")
 
 
+class NamespaceTerraformResourceRDSV1(NamespaceTerraformResourceAWSV1):
+    managed_by_erv2: Optional[bool] = Field(..., alias="managed_by_erv2")
+    delete: Optional[bool] = Field(..., alias="delete")
+
+
+class NamespaceTerraformResourceRDSProxyV1(NamespaceTerraformResourceAWSV1):
+    managed_by_erv2: Optional[bool] = Field(..., alias="managed_by_erv2")
+    delete: Optional[bool] = Field(..., alias="delete")
+
+
+class NamespaceTerraformResourceElastiCacheV1(NamespaceTerraformResourceAWSV1):
+    managed_by_erv2: Optional[bool] = Field(..., alias="managed_by_erv2")
+    delete: Optional[bool] = Field(..., alias="delete")
+
+
+class NamespaceTerraformResourceMskV1(NamespaceTerraformResourceAWSV1):
+    managed_by_erv2: Optional[bool] = Field(..., alias="managed_by_erv2")
+    delete: Optional[bool] = Field(..., alias="delete")
+
+
+class NamespaceTerraformResourceMskConnectV1(NamespaceTerraformResourceAWSV1):
+    managed_by_erv2: Optional[bool] = Field(..., alias="managed_by_erv2")
+    delete: Optional[bool] = Field(..., alias="delete")
+
+
+class NamespaceTerraformResourceKMSV1(NamespaceTerraformResourceAWSV1):
+    managed_by_erv2: Optional[bool] = Field(..., alias="managed_by_erv2")
+    delete: Optional[bool] = Field(..., alias="delete")
+
+
+class NamespaceTerraformResourceCloudWatchV1(NamespaceTerraformResourceAWSV1):
+    managed_by_erv2: Optional[bool] = Field(..., alias="managed_by_erv2")
+    delete: Optional[bool] = Field(..., alias="delete")
+
+
+class NamespaceTerraformResourceVpcEndpointV1(NamespaceTerraformResourceAWSV1):
+    managed_by_erv2: Optional[bool] = Field(..., alias="managed_by_erv2")
+    delete: Optional[bool] = Field(..., alias="delete")
+
+
+class NamespaceTerraformResourceVpcEndpointServiceV1(NamespaceTerraformResourceAWSV1):
+    managed_by_erv2: Optional[bool] = Field(..., alias="managed_by_erv2")
+    delete: Optional[bool] = Field(..., alias="delete")
+
+
+class NamespaceTerraformResourceRoleV1(NamespaceTerraformResourceAWSV1):
+    managed_by_erv2: Optional[bool] = Field(..., alias="managed_by_erv2")
+
+
+class NamespaceTerraformResourceS3V1(NamespaceTerraformResourceAWSV1):
+    managed_by_erv2: Optional[bool] = Field(..., alias="managed_by_erv2")
+
+
 class NamespaceTerraformProviderResourceAWSV1(NamespaceExternalResourceV1):
     provisioner: AWSAccountV1 = Field(..., alias="provisioner")
-    resources: list[NamespaceTerraformResourceAWSV1] = Field(..., alias="resources")
+    resources: list[Union[NamespaceTerraformResourceRDSV1, NamespaceTerraformResourceRDSProxyV1, NamespaceTerraformResourceElastiCacheV1, NamespaceTerraformResourceMskV1, NamespaceTerraformResourceMskConnectV1, NamespaceTerraformResourceKMSV1, NamespaceTerraformResourceCloudWatchV1, NamespaceTerraformResourceVpcEndpointV1, NamespaceTerraformResourceVpcEndpointServiceV1, NamespaceTerraformResourceRoleV1, NamespaceTerraformResourceS3V1, NamespaceTerraformResourceAWSV1]] = Field(..., alias="resources")
 
 
 class CloudflareAccountV1(ConfiguredBaseModel):
@@ -375,10 +485,14 @@ class NamespaceTerraformResourceCloudflareV1(ConfiguredBaseModel):
 
 class NamespaceTerraformResourceCloudflareAccountV1(NamespaceTerraformResourceCloudflareV1):
     identifier: str = Field(..., alias="identifier")
+    managed_by_erv2: Optional[bool] = Field(..., alias="managed_by_erv2")
+    delete: Optional[bool] = Field(..., alias="delete")
 
 
 class NamespaceTerraformResourceCloudflareZoneV1(NamespaceTerraformResourceCloudflareV1):
     identifier: str = Field(..., alias="identifier")
+    managed_by_erv2: Optional[bool] = Field(..., alias="managed_by_erv2")
+    delete: Optional[bool] = Field(..., alias="delete")
 
 
 class NamespaceTerraformProviderResourceCloudflareV1(NamespaceExternalResourceV1):
@@ -405,6 +519,7 @@ class VaultSecretInventoryQueryData(ConfiguredBaseModel):
     vault_roles: Optional[list[VaultRoleV1]] = Field(..., alias="vault_roles")
     roles: Optional[list[RoleV1]] = Field(..., alias="roles")
     external_resources_settings: Optional[list[ExternalResourcesSettingsV1]] = Field(..., alias="external_resources_settings")
+    external_resources_modules: Optional[list[ExternalResourcesModuleV1]] = Field(..., alias="external_resources_modules")
     namespaces: Optional[list[NamespaceV1]] = Field(..., alias="namespaces")
 
 
