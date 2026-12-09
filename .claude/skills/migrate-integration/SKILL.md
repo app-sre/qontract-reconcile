@@ -594,7 +594,12 @@ Phases have dependencies. Document these in the migration plan so phases can be 
   over the same real clusters — is the transferable part (all environment specifics are CLI arguments; throwaway pool
   ids are invocation-unique; the initial live gate checks the exact expected
   (cluster, pool id, action) triples, while later gates check pool-id
-  ownership only; every live call is preceded by a pre-flight dry run).
+  ownership only; every gated reconcile call is preceded by a pre-flight
+  dry run — the gate covers reconciliation mutations only, not the
+  harness's own direct-OCM cleanup paths: the optional leftovers sweep
+  and the fallback cleanup of throwaway pools delete directly, without
+  a pre-flight dry run, and the sweep can delete pools created by
+  another invocation).
 - **`mode="before"` validators receive raw request values** (strings, mixed types)
   and already-constructed model instances on union re-validation. Prefer
   `mode="after"` validators on coerced values. For `mode="before"` **model**
