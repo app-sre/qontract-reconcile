@@ -6,6 +6,9 @@ from typing import TYPE_CHECKING
 import pytest
 from click.testing import CliRunner
 
+from reconcile.gql_definitions.vault_secret_inventory.vault_secret_inventory import (
+    VaultSecretInventoryQueryData,
+)
 from reconcile.utils.gitlab_api import GitLabApi
 from reconcile.utils.mr.base import CancelMergeRequestError
 from reconcile.utils.mr.vault_secret_inventory_report import (
@@ -17,6 +20,17 @@ if TYPE_CHECKING:
     from pytest_mock import MockerFixture
 
 
+def _empty_query_data() -> VaultSecretInventoryQueryData:
+    return VaultSecretInventoryQueryData(
+        vault_secret_engines=[],
+        vault_policies=[],
+        vault_roles=[],
+        roles=[],
+        external_resources_settings=[],
+        namespaces=[],
+    )
+
+
 def test_mr_creates_file_when_missing(mocker: MockerFixture) -> None:
     gitlab_cli = mocker.MagicMock()
     gitlab_cli.get_file.return_value = None
@@ -24,7 +38,6 @@ def test_mr_creates_file_when_missing(mocker: MockerFixture) -> None:
     mr = UpdateVaultSecretInventoryReport(
         report_content="# Report\n",
         report_path=Path("vault-secret-inventory.md"),
-        dry_run=False,
     )
     mr.process(gitlab_cli)
 
@@ -45,7 +58,6 @@ def test_mr_updates_file_when_changed(mocker: MockerFixture) -> None:
     mr = UpdateVaultSecretInventoryReport(
         report_content="# New Report\n",
         report_path=Path("vault-secret-inventory.md"),
-        dry_run=False,
     )
     mr.process(gitlab_cli)
 
@@ -59,23 +71,43 @@ def test_mr_updates_file_when_changed(mocker: MockerFixture) -> None:
     gitlab_cli.create_file.assert_not_called()
 
 
-def test_mr_dry_run_skips_writes_when_missing_or_changed(
+def test_mr_preview_checks_duplicate_unchanged_create_and_update(
     mocker: MockerFixture,
 ) -> None:
-    for existing in (None, b"# Old Report\n"):
-        gitlab_cli = mocker.MagicMock()
-        gitlab_cli.get_file.return_value = existing
+    mr = UpdateVaultSecretInventoryReport(
+        report_content="# New Report\n",
+        report_path=Path("vault-secret-inventory.md"),
+    )
 
-        mr = UpdateVaultSecretInventoryReport(
-            report_content="# New Report\n",
-            report_path=Path("vault-secret-inventory.md"),
-            dry_run=True,
-        )
-        mr.process(gitlab_cli)
+    # Existing open MR short-circuits before reading the file
+    gitlab_cli = mocker.MagicMock()
+    gitlab_cli.main_branch = "master"
+    gitlab_cli.mr_exists.return_value = True
+    assert mr.preview(gitlab_cli) is None
+    gitlab_cli.get_file.assert_not_called()
 
-        assert not mr.cancelled
-        gitlab_cli.create_file.assert_not_called()
-        gitlab_cli.update_file.assert_not_called()
+    # Unchanged file returns None
+    gitlab_cli = mocker.MagicMock()
+    gitlab_cli.main_branch = "master"
+    gitlab_cli.mr_exists.return_value = False
+    gitlab_cli.get_file.return_value = b"# New Report\n"
+    assert mr.preview(gitlab_cli) is None
+
+    # Missing file previews create without writing
+    gitlab_cli = mocker.MagicMock()
+    gitlab_cli.main_branch = "master"
+    gitlab_cli.mr_exists.return_value = False
+    gitlab_cli.get_file.return_value = None
+    assert mr.preview(gitlab_cli) == "create"
+    gitlab_cli.create_file.assert_not_called()
+
+    # Changed file previews update without writing
+    gitlab_cli = mocker.MagicMock()
+    gitlab_cli.main_branch = "master"
+    gitlab_cli.mr_exists.return_value = False
+    gitlab_cli.get_file.return_value = b"# Old Report\n"
+    assert mr.preview(gitlab_cli) == "update"
+    gitlab_cli.update_file.assert_not_called()
 
 
 def test_mr_cancels_when_unchanged(mocker: MockerFixture) -> None:
@@ -85,7 +117,6 @@ def test_mr_cancels_when_unchanged(mocker: MockerFixture) -> None:
     mr = UpdateVaultSecretInventoryReport(
         report_content="# Same Report\n",
         report_path=Path("vault-secret-inventory.md"),
-        dry_run=False,
     )
     with pytest.raises(CancelMergeRequestError):
         mr.process(gitlab_cli)
@@ -95,12 +126,14 @@ def test_mr_cancels_when_unchanged(mocker: MockerFixture) -> None:
     gitlab_cli.update_file.assert_not_called()
 
 
-def test_reporter_cli_dry_run_does_not_submit_mr(mocker: MockerFixture) -> None:
+def test_reporter_cli_dry_run_delegates_to_preview_without_submit(
+    mocker: MockerFixture,
+) -> None:
     mocker.patch("tools.vault_secret_inventory_reporter.init_env")
     mocker.patch("tools.vault_secret_inventory_reporter.gql")
     mocker.patch(
         "tools.vault_secret_inventory_reporter.query_inventory_data",
-        return_value={"namespaces": []},
+        return_value=_empty_query_data(),
     )
     mock_submit = mocker.patch.object(UpdateVaultSecretInventoryReport, "submit")
     mock_mr_cli = mocker.MagicMock(spec=GitLabApi)
@@ -144,7 +177,7 @@ def test_reporter_cli_dry_run_skips_when_mr_already_exists(
     mocker.patch("tools.vault_secret_inventory_reporter.gql")
     mocker.patch(
         "tools.vault_secret_inventory_reporter.query_inventory_data",
-        return_value={"namespaces": []},
+        return_value=_empty_query_data(),
     )
     mock_submit = mocker.patch.object(UpdateVaultSecretInventoryReport, "submit")
     mock_mr_cli = mocker.MagicMock(spec=GitLabApi)
@@ -183,7 +216,7 @@ def test_reporter_cli_submits_mr_when_not_dry_run(mocker: MockerFixture) -> None
     mocker.patch("tools.vault_secret_inventory_reporter.gql")
     mocker.patch(
         "tools.vault_secret_inventory_reporter.query_inventory_data",
-        return_value={"namespaces": []},
+        return_value=_empty_query_data(),
     )
     mock_mr_cls = mocker.patch(
         "tools.vault_secret_inventory_reporter.UpdateVaultSecretInventoryReport"
@@ -212,6 +245,5 @@ def test_reporter_cli_submits_mr_when_not_dry_run(mocker: MockerFixture) -> None
     mock_mr_cls.assert_called_once()
     kwargs = mock_mr_cls.call_args.kwargs
     assert kwargs["report_path"] == Path("reports/vault-secret-inventory.md")
-    assert kwargs["dry_run"] is False
     assert "# Vault Secret Inventory Report" in kwargs["report_content"]
     mock_mr_cls.return_value.submit.assert_called_once_with(cli=mock_mr_cli)

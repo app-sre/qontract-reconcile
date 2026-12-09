@@ -6,6 +6,9 @@ from typing import Any
 
 import pytest
 
+from reconcile.gql_definitions.vault_secret_inventory.vault_secret_inventory import (
+    VaultSecretInventoryQueryData,
+)
 from tools.cli_commands.secret_inventory import (
     DEFAULT_ADMIN_ROLE_RE,
     SecretInventoryMetricBucket,
@@ -22,7 +25,7 @@ from tools.cli_commands.secret_inventory import (
 )
 
 
-def _sample_gql_data() -> dict[str, Any]:
+def _sample_raw_gql_data() -> dict[str, Any]:
     return {
         "vault_secret_engines": [
             {
@@ -31,9 +34,8 @@ def _sample_gql_data() -> dict[str, Any]:
                 "description": "Legacy AppSRE KV v1",
                 "instance": {
                     "address": "https://vault.devshift.net",
-                    "namespace": None,
                 },
-                "options": {"version": "1"},
+                "options": {"_type": "kv", "version": "1"},
             },
             {
                 "_path": "osd-sre/",
@@ -41,9 +43,8 @@ def _sample_gql_data() -> dict[str, Any]:
                 "description": "OSD SRE KV v2",
                 "instance": {
                     "address": "https://vault.devshift.net",
-                    "namespace": None,
                 },
-                "options": {"version": "2"},
+                "options": {"_type": "kv", "version": "2"},
             },
             {
                 "_path": "osd-sre/",
@@ -51,9 +52,8 @@ def _sample_gql_data() -> dict[str, Any]:
                 "description": "Staging mount should not bleed into prod",
                 "instance": {
                     "address": "https://vault.stage.devshift.net",
-                    "namespace": None,
                 },
-                "options": {"version": "1"},
+                "options": {"_type": "kv", "version": "1"},
             },
         ],
         "vault_policies": [
@@ -61,7 +61,6 @@ def _sample_gql_data() -> dict[str, Any]:
                 "name": "app-sre-policy",
                 "instance": {
                     "address": "https://vault.devshift.net",
-                    "namespace": None,
                 },
                 "rules": """
                 path "app-sre/*" {
@@ -76,7 +75,6 @@ def _sample_gql_data() -> dict[str, Any]:
                 "name": "osd-sre-ims-rw",
                 "instance": {
                     "address": "https://vault.devshift.net",
-                    "namespace": None,
                 },
                 "rules": """
                 path "osd-sre/data/ims/*" {
@@ -91,7 +89,6 @@ def _sample_gql_data() -> dict[str, Any]:
                 "name": "backplane-ro",
                 "instance": {
                     "address": "https://vault.devshift.net",
-                    "namespace": None,
                 },
                 "rules": """
                 path "osd-sre/data/ims/*" {
@@ -106,7 +103,6 @@ def _sample_gql_data() -> dict[str, Any]:
                 "name": "stage-only-rw",
                 "instance": {
                     "address": "https://vault.stage.devshift.net",
-                    "namespace": None,
                 },
                 "rules": """
                 path "osd-sre/data/ims/*" {
@@ -121,9 +117,9 @@ def _sample_gql_data() -> dict[str, Any]:
                 "type": "kubernetes",
                 "instance": {
                     "address": "https://vault.devshift.net",
-                    "namespace": None,
                 },
                 "options": {
+                    "_type": "kubernetes",
                     "bound_service_account_names": ["qontract-reconcile"],
                     "bound_service_account_namespaces": ["app-interface"],
                     "token_policies": [{"name": "app-sre-policy"}],
@@ -141,7 +137,6 @@ def _sample_gql_data() -> dict[str, Any]:
                         "service": "vault",
                         "instance": {
                             "address": "https://vault.devshift.net",
-                            "namespace": None,
                         },
                         "vault_policies": [{"name": "app-sre-policy"}],
                     }
@@ -158,7 +153,6 @@ def _sample_gql_data() -> dict[str, Any]:
                         "service": "vault",
                         "instance": {
                             "address": "https://vault.devshift.net",
-                            "namespace": None,
                         },
                         "vault_policies": [{"name": "osd-sre-ims-rw"}],
                     }
@@ -175,7 +169,6 @@ def _sample_gql_data() -> dict[str, Any]:
                         "service": "vault",
                         "instance": {
                             "address": "https://vault.devshift.net",
-                            "namespace": None,
                         },
                         "vault_policies": [{"name": "backplane-ro"}],
                     },
@@ -184,7 +177,6 @@ def _sample_gql_data() -> dict[str, Any]:
                         "service": "vault",
                         "instance": {
                             "address": "https://vault.stage.devshift.net",
-                            "namespace": None,
                         },
                         "vault_policies": [{"name": "stage-only-rw"}],
                     },
@@ -200,6 +192,7 @@ def _sample_gql_data() -> dict[str, Any]:
                 "name": "backplane-prod",
                 "path": "/services/backplane/namespaces/backplane-prod.yml",
                 "delete": False,
+                "managedExternalResources": True,
                 "cluster": {"name": "backplanep05ue1"},
                 "environment": {"name": "production"},
                 "app": {
@@ -219,7 +212,6 @@ def _sample_gql_data() -> dict[str, Any]:
                         "type": None,
                         "annotations": json.dumps({"qontract.recycle": "true"}),
                         "labels": None,
-                        "metadata": None,
                     },
                     {
                         "provider": "vault-secret",
@@ -229,7 +221,6 @@ def _sample_gql_data() -> dict[str, Any]:
                         "type": "Opaque",
                         "annotations": None,
                         "labels": None,
-                        "metadata": None,
                     },
                 ],
                 "sharedResources": [
@@ -245,7 +236,6 @@ def _sample_gql_data() -> dict[str, Any]:
                                 "type": None,
                                 "annotations": None,
                                 "labels": None,
-                                "metadata": None,
                             },
                             {
                                 "provider": "vault-secret",
@@ -255,7 +245,6 @@ def _sample_gql_data() -> dict[str, Any]:
                                 "type": "kubernetes.io/dockerconfigjson",
                                 "annotations": None,
                                 "labels": None,
-                                "metadata": None,
                             },
                         ],
                     }
@@ -278,6 +267,12 @@ def _sample_gql_data() -> dict[str, Any]:
     }
 
 
+def _sample_gql_data(
+    raw: dict[str, Any] | None = None,
+) -> VaultSecretInventoryQueryData:
+    return VaultSecretInventoryQueryData(**(raw or _sample_raw_gql_data()))
+
+
 def test_parse_hcl_kv2_deny_and_metadata_exclusion() -> None:
     hcl = """
     # comment
@@ -297,6 +292,39 @@ def test_parse_hcl_kv2_deny_and_metadata_exclusion() -> None:
     assert policy_grants_write(rules, "other/foo/bar") is False
 
 
+def test_parse_hcl2_nested_blocks_quoted_hashes_and_json_policies() -> None:
+    hcl_with_nested = """
+    path "osd-sre/data/nested/*" {
+      allowed_parameters = {
+        "ttl" = ["1h", "2h"]
+      }
+      capabilities = ["create", "update"]
+    }
+    path "osd-sre/data/has#hash" {
+      capabilities = ["update"]
+    }
+    path "osd-sre/data/legacy-write" {
+      policy = "write"
+    }
+    """
+    rules = parse_vault_policy_hcl("pol", hcl_with_nested)
+    assert policy_grants_write(rules, "osd-sre/nested/secret") is True
+    assert policy_grants_write(rules, "osd-sre/has#hash") is True
+    assert policy_grants_write(rules, "osd-sre/legacy-write") is True
+
+    json_policy = json.dumps({
+        "path": {
+            "osd-sre/data/json/*": {"capabilities": ["create", "update"]},
+            "osd-sre/data/json/blocked": {"capabilities": ["deny"]},
+        }
+    })
+    json_rules = parse_vault_policy_hcl("json-pol", json_policy)
+    assert policy_grants_write(json_rules, "osd-sre/json/ok") is True
+    assert policy_grants_write(json_rules, "osd-sre/json/blocked") is False
+
+    assert parse_vault_policy_hcl("broken", 'path "unterminated {') == []
+
+
 def test_policy_path_priority_exact_read_overrides_wildcard_write() -> None:
     hcl = """
     path "osd-sre/data/ims/*" {
@@ -312,12 +340,11 @@ def test_policy_path_priority_exact_read_overrides_wildcard_write() -> None:
 
 
 def test_cross_policy_deny_overrides_write_per_role() -> None:
-    data = _sample_gql_data()
-    data["vault_policies"].append({
+    raw = _sample_raw_gql_data()
+    raw["vault_policies"].append({
         "name": "deny-ims-prod",
         "instance": {
             "address": "https://vault.devshift.net",
-            "namespace": None,
         },
         "rules": """
         path "osd-sre/data/ims/ims-prod" {
@@ -325,8 +352,7 @@ def test_cross_policy_deny_overrides_write_per_role() -> None:
         }
         """,
     })
-    # Add a role with both osd-sre-ims-rw (write) and deny-ims-prod (deny)
-    data["roles"].append({
+    raw["roles"].append({
         "name": "sre-restricted",
         "description": "Has write policy plus explicit deny policy on ims-prod",
         "expirationDate": None,
@@ -336,7 +362,6 @@ def test_cross_policy_deny_overrides_write_per_role() -> None:
                 "service": "vault",
                 "instance": {
                     "address": "https://vault.devshift.net",
-                    "namespace": None,
                 },
                 "vault_policies": [
                     {"name": "osd-sre-ims-rw"},
@@ -349,10 +374,11 @@ def test_cross_policy_deny_overrides_write_per_role() -> None:
 
     records = {
         r.vault_path: r
-        for r in build_inventory(data, vault_instance="https://vault.devshift.net")
+        for r in build_inventory(
+            _sample_gql_data(raw), vault_instance="https://vault.devshift.net"
+        )
     }
     ims = records["osd-sre/ims/ims-prod"]
-    # sre holds only osd-sre-ims-rw -> still an owner; sre-restricted is denied
     assert ims.owners == ("sre",)
     assert "sre-restricted" not in ims.write_rbac_roles
 
@@ -381,13 +407,11 @@ def test_kv1_preserves_literal_data_and_metadata_segments() -> None:
     }
     """
     rules = parse_vault_policy_hcl("pol", hcl)
-    # KV v1 preserves literal data/ and metadata/ path segments
     assert policy_grants_write(rules, "legacy/data/key", kv_version="kv-v1") is True
     assert policy_grants_write(rules, "legacy/key", kv_version="kv-v1") is False
     assert (
         policy_grants_write(rules, "legacy/metadata/secret", kv_version="kv-v1") is True
     )
-    # KV v2 strips data/ and excludes metadata/
     assert policy_grants_write(rules, "legacy/key", kv_version="kv-v2") is True
     assert policy_grants_write(rules, "legacy/secret", kv_version="kv-v2") is False
 
@@ -409,11 +433,8 @@ def test_kv2_raw_api_path_matching_handles_plus_and_rejects_missing_data_prefix(
     }
     """
     rules = parse_vault_policy_hcl("pol", hcl)
-    # '+' matches the 'data' API segment in osd-sre/data/key
     assert policy_grants_write(rules, "osd-sre/key", kv_version="kv-v2") is True
-    # Missing 'data/' prefix does not match KV v2 API path osd-sre/data/foo/secret
     assert policy_grants_write(rules, "osd-sre/foo/secret", kv_version="kv-v2") is False
-    # Same rule does match KV v1 logical path osd-sre/foo/secret
     assert policy_grants_write(rules, "osd-sre/foo/secret", kv_version="kv-v1") is True
 
 
@@ -473,7 +494,6 @@ def test_build_inventory_scopes_vault_instance_and_separates_owners() -> None:
 
     ims = records["osd-sre/ims/ims-prod"]
     assert ims.kv_version == "kv-v2"
-    # stage-only-rw on vault.stage.devshift.net must not leak into prod owners
     assert ims.owners == ("sre",)
     assert ims.owner_source == "vault-rbac-write"
     assert ims.admin_write_rbac_roles == ("app-sre",)
@@ -499,6 +519,89 @@ def test_build_inventory_scopes_vault_instance_and_separates_owners() -> None:
     assert rds.producer == "erv2"
     assert rds.credential_type == "rds-password"
     assert rds.is_opaque_unclassified is False
+
+
+def test_er_spec_respects_managed_flag_and_supports_cloudflare_and_default_name() -> (
+    None
+):
+    raw = _sample_raw_gql_data()
+    raw["namespaces"][0]["externalResources"].append({
+        "provider": "cloudflare",
+        "provisioner": {"name": "cf-acct"},
+        "resources": [
+            {
+                "provider": "cloudflare_zone",
+                "identifier": "my-zone",
+            }
+        ],
+    })
+    raw["namespaces"][0]["openshiftResources"].append({
+        "provider": "vault-secret",
+        "path": "app-sre/integrations-output/external-resources/backplanep05ue1/backplane-prod/my-zone-cloudflare-zone",
+        "version": 1,
+        "name": "my-zone-cf",
+        "type": "Opaque",
+        "annotations": None,
+        "labels": None,
+    })
+    # Unmanaged namespace ER specs must be ignored
+    raw["namespaces"].append({
+        "name": "unmanaged-er-ns",
+        "path": "/services/other/namespaces/unmanaged.yml",
+        "delete": False,
+        "managedExternalResources": False,
+        "cluster": {"name": "backplanep05ue1"},
+        "environment": {"name": "production"},
+        "app": {
+            "name": "other",
+            "appCode": "APP-OT01",
+            "serviceOwners": [],
+            "escalationPolicy": {"name": "other-esc"},
+        },
+        "openshiftResources": [
+            {
+                "provider": "vault-secret",
+                "path": "app-sre/integrations-output/external-resources/backplanep05ue1/unmanaged-er-ns/ignored-db-rds",
+                "version": 1,
+                "name": "ignored-db-rds",
+                "type": "Opaque",
+                "annotations": None,
+                "labels": None,
+            }
+        ],
+        "sharedResources": [],
+        "externalResources": [
+            {
+                "provider": "aws",
+                "provisioner": {"name": "other-aws"},
+                "resources": [
+                    {
+                        "provider": "rds",
+                        "identifier": "ignored-db",
+                        "output_resource_name": None,
+                    }
+                ],
+            }
+        ],
+    })
+
+    records = {
+        r.vault_path: r
+        for r in build_inventory(
+            _sample_gql_data(raw), vault_instance="https://vault.devshift.net"
+        )
+    }
+    cf = records[
+        "app-sre/integrations-output/external-resources/backplanep05ue1/backplane-prod/my-zone-cloudflare-zone"
+    ]
+    assert cf.owners == ("backplane",)
+    assert cf.owner_source == "graphql-er-spec"
+    assert cf.producer == "erv2"
+
+    ignored = records[
+        "app-sre/integrations-output/external-resources/backplanep05ue1/unmanaged-er-ns/ignored-db-rds"
+    ]
+    assert ignored.owner_source != "graphql-er-spec"
 
 
 def test_filter_metrics_rows_and_markdown() -> None:
@@ -557,9 +660,8 @@ def test_filter_metrics_rows_and_markdown() -> None:
 
 
 def test_superuser_role_pattern_and_shared_blast_radius_section() -> None:
-    data = _sample_gql_data()
-    # Add a tenant superuser role on osd-sre and a second consuming app on app-sre/creds/sast
-    data["roles"].append({
+    raw = _sample_raw_gql_data()
+    raw["roles"].append({
         "name": "tenant-superuser",
         "description": "Tenant-wide superuser",
         "expirationDate": None,
@@ -569,17 +671,17 @@ def test_superuser_role_pattern_and_shared_blast_radius_section() -> None:
                 "service": "vault",
                 "instance": {
                     "address": "https://vault.devshift.net",
-                    "namespace": None,
                 },
                 "vault_policies": [{"name": "osd-sre-ims-rw"}],
             }
         ],
         "users": [{"org_username": "carol"}],
     })
-    data["namespaces"].append({
+    raw["namespaces"].append({
         "name": "other-app-prod",
         "path": "/services/other-app/namespaces/prod.yml",
         "delete": False,
+        "managedExternalResources": False,
         "cluster": {"name": "appsrep09ue1"},
         "environment": {"name": "production"},
         "app": {
@@ -597,7 +699,6 @@ def test_superuser_role_pattern_and_shared_blast_radius_section() -> None:
                 "type": None,
                 "annotations": None,
                 "labels": None,
-                "metadata": None,
             }
         ],
         "sharedResources": [],
@@ -605,7 +706,7 @@ def test_superuser_role_pattern_and_shared_blast_radius_section() -> None:
     })
 
     records = build_inventory(
-        data,
+        _sample_gql_data(raw),
         vault_instance="https://vault.devshift.net",
         superuser_role_pattern=re.compile(r"^tenant-superuser$"),
     )
@@ -617,20 +718,29 @@ def test_superuser_role_pattern_and_shared_blast_radius_section() -> None:
 
     md = render_markdown_report(records, vault_instance="https://vault.devshift.net")
     assert "## Top Shared Secrets (Blast Radius)" in md
-    assert "| `app-sre/creds/sast` | kv-v1 | app-sre | 2 | 2 | `unknown` |" in md
+    assert re.search(
+        r"\|\s*`app-sre/creds/sast`\s*\|\s*kv-v1\s*\|\s*app-sre\s*\|\s*2\s*\|\s*2\s*\|\s*`unknown`\s*\|",
+        md,
+    )
 
 
-def test_query_inventory_data_falls_back_on_missing_newer_fields() -> None:
-    calls: list[str] = []
+def test_markdown_escapes_pipe_characters() -> None:
+    raw = _sample_raw_gql_data()
+    raw["roles"][1]["name"] = "sre|ops"
+    records = build_inventory(
+        _sample_gql_data(raw), vault_instance="https://vault.devshift.net"
+    )
+    md = render_markdown_report(records, vault_instance="https://vault.devshift.net")
+    assert "sre&#124;ops" in md
+
+
+def test_query_inventory_data_returns_typed_qenerate_model() -> None:
+    raw = _sample_raw_gql_data()
 
     def fake_query(q: str) -> dict[str, Any]:
-        calls.append(q)
-        if len(calls) == 1:
-            raise RuntimeError('Cannot query field "metadata" on type')
-        return {"namespaces": []}
+        assert "query VaultSecretInventory" in q
+        return raw
 
     result = query_inventory_data(fake_query)
-    assert result == {"namespaces": []}
-    assert len(calls) == 2
-    assert "metadata {" in calls[0]
-    assert "metadata {" not in calls[1]
+    assert isinstance(result, VaultSecretInventoryQueryData)
+    assert len(result.namespaces or []) == 1

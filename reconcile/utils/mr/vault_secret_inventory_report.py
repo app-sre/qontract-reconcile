@@ -21,13 +21,11 @@ class UpdateVaultSecretInventoryReport(MergeRequestBase):
         self,
         report_content: str,
         report_path: Path,
-        dry_run: bool = True,
     ) -> None:
         super().__init__()
         self.labels = [AUTO_MERGE]
         self._report_content = report_content
         self._report_file_name = str(report_path)
-        self._dry_run = dry_run
 
     @property
     def title(self) -> str:
@@ -40,27 +38,41 @@ class UpdateVaultSecretInventoryReport(MergeRequestBase):
             f"`{self._report_file_name}` (read-only GraphQL + Vault RBAC join)."
         )
 
-    def process(self, gitlab_cli: GitLabApi) -> None:
+    def _read_existing(self, gitlab_cli: GitLabApi, *, ref: str) -> str | None:
         existing_raw = gitlab_cli.get_file(
             path=self._report_file_name,
-            ref=self.branch,
+            ref=ref,
         )
-        existing_content = (
-            existing_raw.decode("utf-8") if existing_raw is not None else None
-        )
+        return existing_raw.decode("utf-8") if existing_raw is not None else None
+
+    def preview(self, gitlab_cli: GitLabApi) -> str | None:
+        """Run a read-only dry-run check against main_branch without creating a branch."""
+        if gitlab_cli.mr_exists(title=self.title):
+            logging.info(
+                "dry-run: MR with title %r already exists; no MR would be submitted",
+                self.title,
+            )
+            return None
+
+        existing_content = self._read_existing(gitlab_cli, ref=gitlab_cli.main_branch)
+        if existing_content == self._report_content:
+            logging.info(
+                "dry-run: %s is already up to date; no MR would be submitted",
+                self._report_file_name,
+            )
+            return None
+
+        action = "create" if existing_content is None else "update"
+        logging.info("dry-run: would %s %s", action, self._report_file_name)
+        return action
+
+    def process(self, gitlab_cli: GitLabApi) -> None:
+        existing_content = self._read_existing(gitlab_cli, ref=self.branch)
 
         if existing_content == self._report_content:
             self.cancel(
                 f"Vault secret inventory report {self._report_file_name} is already up to date."
             )
-
-        if self._dry_run:
-            logging.info(
-                "dry-run: would %s %s",
-                "create" if existing_content is None else "update",
-                self._report_file_name,
-            )
-            return
 
         if existing_content is None:
             logging.info(
