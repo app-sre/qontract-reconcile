@@ -683,7 +683,11 @@ def build_inventory(
                                 **er_info,
                                 "producer": "erv2",
                             }
-                elif erv1_prefix and spec.provision_provider == "aws":
+                elif (
+                    erv1_prefix
+                    and spec.provision_provider == "aws"
+                    and not spec.resource.get("managed_by_erv2")
+                ):
                     er_path_index[
                         _er_vault_path(f"{erv1_prefix}/terraform-resources", spec)
                     ] = {

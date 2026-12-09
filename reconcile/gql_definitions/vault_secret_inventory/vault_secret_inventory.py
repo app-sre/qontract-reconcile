@@ -172,6 +172,9 @@ query VaultSecretInventory {
             managed_by_erv2
             delete
           }
+          ... on NamespaceTerraformResourceRole_v1 {
+            managed_by_erv2
+          }
           ... on NamespaceTerraformResourceMsk_v1 {
             managed_by_erv2
             delete
@@ -434,6 +437,10 @@ class NamespaceTerraformResourceElastiCacheV1(NamespaceTerraformResourceAWSV1):
     delete: Optional[bool] = Field(..., alias="delete")
 
 
+class NamespaceTerraformResourceRoleV1(NamespaceTerraformResourceAWSV1):
+    managed_by_erv2: Optional[bool] = Field(..., alias="managed_by_erv2")
+
+
 class NamespaceTerraformResourceMskV1(NamespaceTerraformResourceAWSV1):
     managed_by_erv2: Optional[bool] = Field(..., alias="managed_by_erv2")
     delete: Optional[bool] = Field(..., alias="delete")
@@ -466,7 +473,7 @@ class NamespaceTerraformResourceVpcEndpointServiceV1(NamespaceTerraformResourceA
 
 class NamespaceTerraformProviderResourceAWSV1(NamespaceExternalResourceV1):
     provisioner: AWSAccountV1 = Field(..., alias="provisioner")
-    resources: list[Union[NamespaceTerraformResourceRDSV1, NamespaceTerraformResourceRDSProxyV1, NamespaceTerraformResourceElastiCacheV1, NamespaceTerraformResourceMskV1, NamespaceTerraformResourceMskConnectV1, NamespaceTerraformResourceKMSV1, NamespaceTerraformResourceCloudWatchV1, NamespaceTerraformResourceVpcEndpointV1, NamespaceTerraformResourceVpcEndpointServiceV1, NamespaceTerraformResourceAWSV1]] = Field(..., alias="resources")
+    resources: list[Union[NamespaceTerraformResourceRDSV1, NamespaceTerraformResourceRDSProxyV1, NamespaceTerraformResourceElastiCacheV1, NamespaceTerraformResourceMskV1, NamespaceTerraformResourceMskConnectV1, NamespaceTerraformResourceKMSV1, NamespaceTerraformResourceCloudWatchV1, NamespaceTerraformResourceVpcEndpointV1, NamespaceTerraformResourceVpcEndpointServiceV1, NamespaceTerraformResourceRoleV1, NamespaceTerraformResourceAWSV1]] = Field(..., alias="resources")
 
 
 class CloudflareAccountV1(ConfiguredBaseModel):

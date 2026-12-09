@@ -994,6 +994,74 @@ def test_erv1_ignores_delete_and_preserves_s3_even_with_managed_by_erv2() -> Non
     assert records[f"{base_v1}/my-bucket-s3"].producer == "terraform-resources"
 
 
+def test_erv1_excludes_aws_iam_role_managed_by_erv2() -> None:
+    raw = _sample_raw_gql_data()
+    base_v1 = (
+        "app-sre/integrations-output/terraform-resources/backplanep05ue1/backplane-prod"
+    )
+    raw["vault_policies"].append({
+        "name": "sre-role-rw",
+        "instance": {"address": "https://vault.devshift.net"},
+        "rules": f'path "{base_v1}/flagged-role-iam" {{ capabilities = ["update"] }}',
+    })
+    raw["roles"][1]["oidc_permissions"][0]["vault_policies"].append({
+        "name": "sre-role-rw",
+    })
+    raw["namespaces"][0]["externalResources"][0]["resources"].extend([
+        {
+            "provider": "aws-iam-role",
+            "identifier": "flagged-role",
+            "output_resource_name": "flagged-role-iam",
+            "managed_by_erv2": True,
+        },
+        {
+            "provider": "aws-iam-role",
+            "identifier": "unflagged-role",
+            "output_resource_name": "unflagged-role-iam",
+            "managed_by_erv2": False,
+        },
+    ])
+    raw["namespaces"][0]["openshiftResources"].extend([
+        {
+            "provider": "vault-secret",
+            "path": f"{base_v1}/flagged-role-iam",
+            "version": 1,
+            "name": "flagged-role-iam",
+            "type": "Opaque",
+            "annotations": None,
+            "labels": None,
+        },
+        {
+            "provider": "vault-secret",
+            "path": f"{base_v1}/unflagged-role-iam",
+            "version": 1,
+            "name": "unflagged-role-iam",
+            "type": "Opaque",
+            "annotations": None,
+            "labels": None,
+        },
+    ])
+
+    records = {
+        r.vault_path: r
+        for r in build_inventory(
+            _sample_gql_data(raw),
+            vault_instance="https://vault.devshift.net",
+            erv1_vault_output_path="app-sre/integrations-output",
+        )
+    }
+    # Flagged aws-iam-role is excluded by ERv1 and unsupported by ERv2, so RBAC owner is preserved
+    flagged = records[f"{base_v1}/flagged-role-iam"]
+    assert flagged.owner_source == "vault-rbac-write"
+    assert flagged.owners == ("sre",)
+
+    # Unflagged aws-iam-role remains attributed to ERv1 terraform-resources
+    unflagged = records[f"{base_v1}/unflagged-role-iam"]
+    assert unflagged.owner_source == "graphql-er-spec"
+    assert unflagged.producer == "terraform-resources"
+    assert unflagged.owners == ("backplane",)
+
+
 def test_machine_roles_preserve_mount_and_approle_token_policies_precedence() -> None:
     raw = _sample_raw_gql_data()
     raw["vault_policies"].append({
