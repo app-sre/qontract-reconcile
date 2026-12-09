@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from http import HTTPStatus
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 from click.testing import CliRunner
+from gitlab.exceptions import GitlabGetError
 
 from reconcile.gql_definitions.vault_secret_inventory.vault_secret_inventory import (
     VaultSecretInventoryQueryData,
@@ -32,9 +34,15 @@ def _empty_query_data() -> VaultSecretInventoryQueryData:
     )
 
 
+def _not_found_error() -> GitlabGetError:
+    return GitlabGetError(
+        error_message="404 File Not Found", response_code=HTTPStatus.NOT_FOUND
+    )
+
+
 def test_mr_creates_file_when_missing(mocker: MockerFixture) -> None:
     gitlab_cli = mocker.MagicMock()
-    gitlab_cli.get_file.return_value = None
+    gitlab_cli.get_raw_file.side_effect = _not_found_error()
 
     mr = UpdateVaultSecretInventoryReport(
         report_content="# Report\n",
@@ -52,27 +60,28 @@ def test_mr_creates_file_when_missing(mocker: MockerFixture) -> None:
     gitlab_cli.update_file.assert_not_called()
 
 
-def test_mr_updates_file_when_changed(mocker: MockerFixture) -> None:
-    gitlab_cli = mocker.MagicMock()
-    gitlab_cli.get_file.return_value = b"# Old Report\n"
+def test_mr_updates_file_when_changed_or_non_utf8(mocker: MockerFixture) -> None:
+    for existing in (b"# Old Report\n", b"\xff\xfe#\x00 \x00R\x00"):
+        gitlab_cli = mocker.MagicMock()
+        gitlab_cli.get_raw_file.return_value = existing
 
-    mr = UpdateVaultSecretInventoryReport(
-        report_content="# New Report\n",
-        report_path=Path("vault-secret-inventory.md"),
-    )
-    mr.process(gitlab_cli)
+        mr = UpdateVaultSecretInventoryReport(
+            report_content="# New Report\n",
+            report_path=Path("vault-secret-inventory.md"),
+        )
+        mr.process(gitlab_cli)
 
-    assert not mr.cancelled
-    gitlab_cli.update_file.assert_called_once_with(
-        branch_name=mr.branch,
-        file_path="vault-secret-inventory.md",
-        commit_message="update vault-secret-inventory.md",
-        content="# New Report\n",
-    )
-    gitlab_cli.create_file.assert_not_called()
+        assert not mr.cancelled
+        gitlab_cli.update_file.assert_called_once_with(
+            branch_name=mr.branch,
+            file_path="vault-secret-inventory.md",
+            commit_message="update vault-secret-inventory.md",
+            content="# New Report\n",
+        )
+        gitlab_cli.create_file.assert_not_called()
 
 
-def test_mr_preview_checks_duplicate_unchanged_create_and_update(
+def test_mr_preview_checks_duplicate_unchanged_create_update_and_errors(
     mocker: MockerFixture,
 ) -> None:
     mr = UpdateVaultSecretInventoryReport(
@@ -85,35 +94,46 @@ def test_mr_preview_checks_duplicate_unchanged_create_and_update(
     gitlab_cli.main_branch = "master"
     gitlab_cli.mr_exists.return_value = True
     assert mr.preview(gitlab_cli) is None
-    gitlab_cli.get_file.assert_not_called()
+    gitlab_cli.get_raw_file.assert_not_called()
 
     # Unchanged file returns None
     gitlab_cli = mocker.MagicMock()
     gitlab_cli.main_branch = "master"
     gitlab_cli.mr_exists.return_value = False
-    gitlab_cli.get_file.return_value = b"# New Report\n"
+    gitlab_cli.get_raw_file.return_value = b"# New Report\n"
     assert mr.preview(gitlab_cli) is None
 
-    # Missing file previews create without writing
+    # 404 missing file previews create without writing
     gitlab_cli = mocker.MagicMock()
     gitlab_cli.main_branch = "master"
     gitlab_cli.mr_exists.return_value = False
-    gitlab_cli.get_file.return_value = None
+    gitlab_cli.get_raw_file.side_effect = _not_found_error()
     assert mr.preview(gitlab_cli) == "create"
     gitlab_cli.create_file.assert_not_called()
 
-    # Changed file previews update without writing
+    # Changed (or non-UTF-8) file previews update without writing
+    for existing in (b"# Old Report\n", b"\xff\xfe\x00"):
+        gitlab_cli = mocker.MagicMock()
+        gitlab_cli.main_branch = "master"
+        gitlab_cli.mr_exists.return_value = False
+        gitlab_cli.get_raw_file.return_value = existing
+        assert mr.preview(gitlab_cli) == "update"
+        gitlab_cli.update_file.assert_not_called()
+
+    # Non-404 read errors (e.g. 403 Forbidden) surface rather than reporting "create"
     gitlab_cli = mocker.MagicMock()
     gitlab_cli.main_branch = "master"
     gitlab_cli.mr_exists.return_value = False
-    gitlab_cli.get_file.return_value = b"# Old Report\n"
-    assert mr.preview(gitlab_cli) == "update"
-    gitlab_cli.update_file.assert_not_called()
+    gitlab_cli.get_raw_file.side_effect = GitlabGetError(
+        error_message="403 Forbidden", response_code=HTTPStatus.FORBIDDEN
+    )
+    with pytest.raises(GitlabGetError):
+        mr.preview(gitlab_cli)
 
 
 def test_mr_cancels_when_unchanged(mocker: MockerFixture) -> None:
     gitlab_cli = mocker.MagicMock()
-    gitlab_cli.get_file.return_value = b"# Same Report\n"
+    gitlab_cli.get_raw_file.return_value = b"# Same Report\n"
 
     mr = UpdateVaultSecretInventoryReport(
         report_content="# Same Report\n",
@@ -127,20 +147,71 @@ def test_mr_cancels_when_unchanged(mocker: MockerFixture) -> None:
     gitlab_cli.update_file.assert_not_called()
 
 
+def test_reporter_cli_requires_gitlab_project_id(mocker: MockerFixture) -> None:
+    mock_query = mocker.patch(
+        "tools.vault_secret_inventory_reporter.query_inventory_data"
+    )
+    result = CliRunner().invoke(
+        main,
+        [
+            "--config",
+            "config.toml",
+            "--dry-run",
+        ],
+    )
+    assert result.exit_code != 0
+    assert "--gitlab-project-id" in result.output
+    mock_query.assert_not_called()
+
+
+def test_reporter_cli_fails_when_scoped_vault_server_unknown_or_mismatched(
+    mocker: MockerFixture,
+) -> None:
+    mocker.patch("tools.vault_secret_inventory_reporter.init_env")
+    mock_query = mocker.patch(
+        "tools.vault_secret_inventory_reporter.query_inventory_data"
+    )
+
+    for configured_server in (None, "https://vault.stage.devshift.net"):
+        mocker.patch(
+            "tools.vault_secret_inventory_reporter.get_configured_vault_server",
+            return_value=configured_server,
+        )
+        result = CliRunner().invoke(
+            main,
+            [
+                "--config",
+                "config.toml",
+                "--gitlab-project-id",
+                "1234",
+                "--vault-instance",
+                "https://vault.devshift.net",
+                "--no-dry-run",
+            ],
+        )
+        assert result.exit_code != 0
+        mock_query.assert_not_called()
+
+
 def test_reporter_cli_dry_run_delegates_to_preview_without_submit(
     mocker: MockerFixture,
 ) -> None:
     mocker.patch("tools.vault_secret_inventory_reporter.init_env")
     mocker.patch("tools.vault_secret_inventory_reporter.gql")
     mocker.patch(
+        "tools.vault_secret_inventory_reporter.get_configured_vault_server",
+        return_value="https://vault.devshift.net",
+    )
+    mocker.patch(
         "tools.vault_secret_inventory_reporter.query_inventory_data",
         return_value=_empty_query_data(),
     )
     mock_submit = mocker.patch.object(UpdateVaultSecretInventoryReport, "submit")
     mock_mr_cli = mocker.MagicMock(spec=GitLabApi)
+    mock_mr_cli.project = mocker.MagicMock()
     mock_mr_cli.main_branch = "master"
     mock_mr_cli.mr_exists.return_value = False
-    mock_mr_cli.get_file.return_value = None
+    mock_mr_cli.get_raw_file.side_effect = _not_found_error()
     mock_gateway = mocker.patch(
         "tools.vault_secret_inventory_reporter.mr_client_gateway.init"
     )
@@ -154,7 +225,7 @@ def test_reporter_cli_dry_run_delegates_to_preview_without_submit(
             "--gitlab-project-id",
             "1234",
             "--vault-instance",
-            "https://vault.devshift.net",
+            "https://vault.devshift.net:443",
             "--report-path",
             "reports/vault-secret-inventory.md",
             "--dry-run",
@@ -165,8 +236,10 @@ def test_reporter_cli_dry_run_delegates_to_preview_without_submit(
     mock_mr_cli.mr_exists.assert_called_once_with(
         title="[vault_secret_inventory_report_mr] update reports/vault-secret-inventory.md"
     )
-    mock_mr_cli.get_file.assert_called_once_with(
-        path="reports/vault-secret-inventory.md", ref="master"
+    mock_mr_cli.get_raw_file.assert_called_once_with(
+        project=mock_mr_cli.project,
+        path="reports/vault-secret-inventory.md",
+        ref="master",
     )
     mock_submit.assert_not_called()
 
@@ -177,11 +250,16 @@ def test_reporter_cli_dry_run_skips_when_mr_already_exists(
     mocker.patch("tools.vault_secret_inventory_reporter.init_env")
     mocker.patch("tools.vault_secret_inventory_reporter.gql")
     mocker.patch(
+        "tools.vault_secret_inventory_reporter.get_configured_vault_server",
+        return_value="https://vault.devshift.net",
+    )
+    mocker.patch(
         "tools.vault_secret_inventory_reporter.query_inventory_data",
         return_value=_empty_query_data(),
     )
     mock_submit = mocker.patch.object(UpdateVaultSecretInventoryReport, "submit")
     mock_mr_cli = mocker.MagicMock(spec=GitLabApi)
+    mock_mr_cli.project = mocker.MagicMock()
     mock_mr_cli.main_branch = "master"
     mock_mr_cli.mr_exists.return_value = True
     mock_gateway = mocker.patch(
@@ -208,13 +286,17 @@ def test_reporter_cli_dry_run_skips_when_mr_already_exists(
     mock_mr_cli.mr_exists.assert_called_once_with(
         title="[vault_secret_inventory_report_mr] update reports/vault-secret-inventory.md"
     )
-    mock_mr_cli.get_file.assert_not_called()
+    mock_mr_cli.get_raw_file.assert_not_called()
     mock_submit.assert_not_called()
 
 
 def test_reporter_cli_submits_mr_when_not_dry_run(mocker: MockerFixture) -> None:
     mocker.patch("tools.vault_secret_inventory_reporter.init_env")
     mocker.patch("tools.vault_secret_inventory_reporter.gql")
+    mocker.patch(
+        "tools.vault_secret_inventory_reporter.get_configured_vault_server",
+        return_value="https://vault.devshift.net",
+    )
     mocker.patch(
         "tools.vault_secret_inventory_reporter.query_inventory_data",
         return_value=_empty_query_data(),

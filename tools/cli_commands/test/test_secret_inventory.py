@@ -16,11 +16,13 @@ from tools.cli_commands.secret_inventory import (
     compute_metric_buckets,
     derive_pickup_mode,
     filter_inventory,
+    normalize_vault_address,
     parse_vault_policy_hcl,
     policy_grants_write,
     query_inventory_data,
     render_markdown_report,
     to_cli_rows,
+    validate_scoped_consumer_vault,
     vault_glob_matches,
 )
 
@@ -115,6 +117,7 @@ def _sample_raw_gql_data() -> dict[str, Any]:
             {
                 "name": "qontract-reconcile",
                 "type": "kubernetes",
+                "mount": {"_path": "kubernetes-prod/"},
                 "instance": {
                     "address": "https://vault.devshift.net",
                 },
@@ -749,7 +752,13 @@ def test_markdown_escapes_pipe_characters() -> None:
         _sample_gql_data(raw), vault_instance="https://vault.devshift.net"
     )
     md = render_markdown_report(records, vault_instance="https://vault.devshift.net")
-    assert "sre&#124;ops" in md
+    assert r"sre\|ops" in md
+
+
+def test_empty_inventory_reports_zero_percent() -> None:
+    md = render_markdown_report([], vault_instance="https://vault.devshift.net")
+    assert re.search(r"\|\s*Unique Vault paths\s*\|\s*0\s*\|\s*0\.0%\s*\|", md)
+    assert "100.0%" not in md
 
 
 def test_query_inventory_data_returns_typed_qenerate_model() -> None:
@@ -898,10 +907,198 @@ def test_mismatched_consumer_vault_instance_omits_consumers() -> None:
     )
     assert stage_records == []
 
-    # Matching server (even with trailing slash) preserves normal RBAC attribution
+    # Equivalent normalized URLs (default port, uppercase, trailing slash) match
     prod_records = build_inventory(
         data,
-        vault_instance="https://vault.devshift.net",
-        consumer_vault_instance="https://vault.devshift.net/",
+        vault_instance="https://vault.devshift.net:443",
+        consumer_vault_instance="HTTPS://VAULT.DEVSHIFT.NET/",
     )
     assert len(prod_records) == 4
+
+
+def test_normalize_vault_address_and_scoped_validation() -> None:
+    assert (
+        normalize_vault_address("HTTPS://Vault.Example.COM:443/")
+        == "https://vault.example.com"
+    )
+    assert normalize_vault_address("http://vault.local:80/") == "http://vault.local"
+    assert (
+        normalize_vault_address("https://vault.example.com:8200/")
+        == "https://vault.example.com:8200"
+    )
+    assert (
+        validate_scoped_consumer_vault(
+            "https://vault.example.com:443", "https://vault.example.com"
+        )
+        == "https://vault.example.com"
+    )
+    with pytest.raises(ValueError, match=r"requires a configured vault\.server"):
+        validate_scoped_consumer_vault("https://vault.example.com", None)
+    with pytest.raises(ValueError, match="does not match configured"):
+        validate_scoped_consumer_vault(
+            "https://vault.stage.example.com", "https://vault.example.com"
+        )
+
+
+def test_erv1_ignores_delete_and_preserves_s3_even_with_managed_by_erv2() -> None:
+    raw = _sample_raw_gql_data()
+    raw["namespaces"][0]["externalResources"][0]["resources"].extend([
+        {
+            "provider": "rds",
+            "identifier": "erv1-del-db",
+            "output_resource_name": "erv1-del-db-rds",
+            "managed_by_erv2": False,
+            "delete": True,
+        },
+        {
+            "provider": "s3",
+            "identifier": "my-bucket",
+            "output_resource_name": "my-bucket-s3",
+        },
+    ])
+    base_v1 = (
+        "app-sre/integrations-output/terraform-resources/backplanep05ue1/backplane-prod"
+    )
+    raw["namespaces"][0]["openshiftResources"].extend([
+        {
+            "provider": "vault-secret",
+            "path": f"{base_v1}/erv1-del-db-rds",
+            "version": 1,
+            "name": "erv1-del-db-rds",
+            "type": "Opaque",
+            "annotations": None,
+            "labels": None,
+        },
+        {
+            "provider": "vault-secret",
+            "path": f"{base_v1}/my-bucket-s3",
+            "version": 1,
+            "name": "my-bucket-s3",
+            "type": "Opaque",
+            "annotations": None,
+            "labels": None,
+        },
+    ])
+
+    records = {
+        r.vault_path: r
+        for r in build_inventory(
+            _sample_gql_data(raw),
+            vault_instance="https://vault.devshift.net",
+            erv1_vault_output_path="app-sre/integrations-output",
+        )
+    }
+    assert records[f"{base_v1}/erv1-del-db-rds"].owner_source == "graphql-er-spec"
+    assert records[f"{base_v1}/erv1-del-db-rds"].producer == "terraform-resources"
+    assert records[f"{base_v1}/my-bucket-s3"].owner_source == "graphql-er-spec"
+    assert records[f"{base_v1}/my-bucket-s3"].producer == "terraform-resources"
+
+
+def test_machine_roles_preserve_mount_and_approle_token_policies_precedence() -> None:
+    raw = _sample_raw_gql_data()
+    raw["vault_policies"].append({
+        "name": "deny-ims-prod",
+        "instance": {"address": "https://vault.devshift.net"},
+        "rules": 'path "osd-sre/data/ims/ims-prod" { capabilities = ["deny"] }',
+    })
+    raw["vault_roles"].extend([
+        {
+            "name": "sync",
+            "type": "kubernetes",
+            "mount": {"_path": "k8s-writer/"},
+            "instance": {"address": "https://vault.devshift.net"},
+            "options": {
+                "_type": "kubernetes",
+                "bound_service_account_names": ["sync"],
+                "bound_service_account_namespaces": ["ns-a"],
+                "token_policies": [{"name": "osd-sre-ims-rw"}],
+            },
+        },
+        {
+            "name": "sync",
+            "type": "kubernetes",
+            "mount": {"_path": "k8s-denied/"},
+            "instance": {"address": "https://vault.devshift.net"},
+            "options": {
+                "_type": "kubernetes",
+                "bound_service_account_names": ["sync"],
+                "bound_service_account_namespaces": ["ns-b"],
+                "token_policies": [{"name": "deny-ims-prod"}],
+            },
+        },
+        {
+            "name": "ci-ro",
+            "type": "approle",
+            "mount": {"_path": "approle/"},
+            "instance": {"address": "https://vault.devshift.net"},
+            "options": {
+                "_type": "approle",
+                "policies": [{"name": "osd-sre-ims-rw"}],
+                "token_policies": [{"name": "backplane-ro"}],
+            },
+        },
+        {
+            "name": "legacy-rw",
+            "type": "approle",
+            "mount": {"_path": "approle/"},
+            "instance": {"address": "https://vault.devshift.net"},
+            "options": {
+                "_type": "approle",
+                "policies": [{"name": "osd-sre-ims-rw"}],
+                "token_policies": [],
+            },
+        },
+    ])
+
+    records = {
+        r.vault_path: r
+        for r in build_inventory(
+            _sample_gql_data(raw), vault_instance="https://vault.devshift.net"
+        )
+    }
+    ims = records["osd-sre/ims/ims-prod"]
+    assert "kubernetes:k8s-writer/sync" in ims.machine_write_roles
+    assert "kubernetes:k8s-denied/sync" not in ims.machine_write_roles
+    assert "approle:approle/ci-ro" not in ims.machine_write_roles
+    assert "approle:approle/legacy-rw" in ims.machine_write_roles
+
+
+def test_tied_wildcard_patterns_break_tie_lexicographically() -> None:
+    hcl = """
+    path "osd-sre/data/+/key" {
+      capabilities = ["deny"]
+    }
+    path "osd-sre/data/+/+" {
+      capabilities = ["update"]
+    }
+    """
+    # Same first_wild (13), both no_trailing_star (1), and equal priority tie-breaks
+    # deterministically to the lexicographically winning pattern rather than merging.
+    rules = parse_vault_policy_hcl("pol", hcl)
+    assert policy_grants_write(rules, "osd-sre/ims/key") is False
+
+    # Compare two matching equal-priority wildcards on osd-sre/data/a/b/c:
+    hcl_equal_tie = """
+    path "osd-sre/data/+/+/c" {
+      capabilities = ["update"]
+    }
+    path "osd-sre/data/+/b/+" {
+      capabilities = ["deny"]
+    }
+    """
+    # "osd-sre/data/+/b/+" > "osd-sre/data/+/+/c" lexicographically ('b' > '+') -> deny wins
+    tie_rules = parse_vault_policy_hcl("pol", hcl_equal_tie)
+    assert policy_grants_write(tie_rules, "osd-sre/a/b/c") is False
+
+    # Reverse capabilities: lexicographic winner ("osd-sre/data/+/b/+") grants update,
+    # so the losing pattern's deny does NOT block it.
+    hcl_equal_tie_rev = """
+    path "osd-sre/data/+/+/c" {
+      capabilities = ["deny"]
+    }
+    path "osd-sre/data/+/b/+" {
+      capabilities = ["update"]
+    }
+    """
+    rev_rules = parse_vault_policy_hcl("pol", hcl_equal_tie_rev)
+    assert policy_grants_write(rev_rules, "osd-sre/a/b/c") is True

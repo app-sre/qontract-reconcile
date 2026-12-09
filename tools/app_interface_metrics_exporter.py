@@ -31,6 +31,7 @@ from tools.cli_commands.secret_inventory import (
     compute_metric_buckets,
     get_configured_vault_server,
     query_inventory_data,
+    validate_scoped_consumer_vault,
 )
 
 if TYPE_CHECKING:
@@ -148,6 +149,13 @@ def main(
     onboarding_status = get_onboarding_status(gqlapi)
     publish_onboarding_status_metrics(onboarding_status)
     if vault_instance:
+        try:
+            consumer_vault_instance = validate_scoped_consumer_vault(
+                vault_instance,
+                get_configured_vault_server(),
+            )
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
         compiled_superuser = (
             re.compile(superuser_role_pattern, re.IGNORECASE)
             if superuser_role_pattern
@@ -157,7 +165,7 @@ def main(
         secret_records = build_inventory(
             gql_data,
             vault_instance=vault_instance,
-            consumer_vault_instance=get_configured_vault_server(),
+            consumer_vault_instance=consumer_vault_instance,
             erv1_vault_output_path=vault_output_path or None,
             superuser_role_pattern=compiled_superuser,
         )

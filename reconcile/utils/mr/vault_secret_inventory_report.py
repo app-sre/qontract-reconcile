@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import logging
+from http import HTTPStatus
 from typing import TYPE_CHECKING
+
+from gitlab.exceptions import GitlabGetError
 
 from reconcile.utils.mr.base import MergeRequestBase
 from reconcile.utils.mr.labels import AUTO_MERGE
@@ -38,12 +41,17 @@ class UpdateVaultSecretInventoryReport(MergeRequestBase):
             f"`{self._report_file_name}` (read-only GraphQL + Vault RBAC join)."
         )
 
-    def _read_existing(self, gitlab_cli: GitLabApi, *, ref: str) -> str | None:
-        existing_raw = gitlab_cli.get_file(
-            path=self._report_file_name,
-            ref=ref,
-        )
-        return existing_raw.decode("utf-8") if existing_raw is not None else None
+    def _read_existing(self, gitlab_cli: GitLabApi, *, ref: str) -> bytes | None:
+        try:
+            return gitlab_cli.get_raw_file(
+                project=gitlab_cli.project,
+                path=self._report_file_name,
+                ref=ref,
+            )
+        except GitlabGetError as exc:
+            if exc.response_code == HTTPStatus.NOT_FOUND:
+                return None
+            raise
 
     def preview(self, gitlab_cli: GitLabApi) -> str | None:
         """Run a read-only dry-run check against main_branch without creating a branch."""
@@ -55,7 +63,7 @@ class UpdateVaultSecretInventoryReport(MergeRequestBase):
             return None
 
         existing_content = self._read_existing(gitlab_cli, ref=gitlab_cli.main_branch)
-        if existing_content == self._report_content:
+        if existing_content == self._report_content.encode("utf-8"):
             logging.info(
                 "dry-run: %s is already up to date; no MR would be submitted",
                 self._report_file_name,
@@ -69,7 +77,7 @@ class UpdateVaultSecretInventoryReport(MergeRequestBase):
     def process(self, gitlab_cli: GitLabApi) -> None:
         existing_content = self._read_existing(gitlab_cli, ref=self.branch)
 
-        if existing_content == self._report_content:
+        if existing_content == self._report_content.encode("utf-8"):
             self.cancel(
                 f"Vault secret inventory report {self._report_file_name} is already up to date."
             )

@@ -102,6 +102,10 @@ def test_app_interface_metrics_exporter_with_vault_instance(
         return_value=repo_inventory,
     )
     mocker.patch(
+        "tools.app_interface_metrics_exporter.get_configured_vault_server",
+        return_value="https://vault.devshift.net",
+    )
+    mocker.patch(
         "tools.app_interface_metrics_exporter.query_inventory_data",
         return_value={},
     )

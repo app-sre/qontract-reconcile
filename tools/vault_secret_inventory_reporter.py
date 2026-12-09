@@ -10,7 +10,6 @@ from reconcile import mr_client_gateway
 from reconcile.cli import (
     config_file,
     dry_run,
-    gitlab_project_id,
     log_level,
     vault_output_path,
 )
@@ -25,6 +24,7 @@ from tools.cli_commands.secret_inventory import (
     get_configured_vault_server,
     query_inventory_data,
     render_markdown_report,
+    validate_scoped_consumer_vault,
 )
 
 
@@ -32,7 +32,11 @@ from tools.cli_commands.secret_inventory import (
 @config_file
 @dry_run
 @log_level
-@gitlab_project_id
+@click.option(
+    "--gitlab-project-id",
+    required=True,
+    help="GitLab project ID of the internal output repository for the report MR.",
+)
 @vault_output_path
 @click.option(
     "--vault-instance",
@@ -67,6 +71,14 @@ def main(
     """
     init_env(log_level=log_level, config_file=configfile)
 
+    try:
+        consumer_vault_instance = validate_scoped_consumer_vault(
+            vault_instance,
+            get_configured_vault_server(),
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+
     compiled_superuser = (
         re.compile(superuser_role_pattern, re.IGNORECASE)
         if superuser_role_pattern
@@ -76,7 +88,7 @@ def main(
     records = build_inventory(
         gql_data,
         vault_instance=vault_instance,
-        consumer_vault_instance=get_configured_vault_server(),
+        consumer_vault_instance=consumer_vault_instance,
         erv1_vault_output_path=vault_output_path or None,
         superuser_role_pattern=compiled_superuser,
     )

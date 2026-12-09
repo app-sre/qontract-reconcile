@@ -44,6 +44,9 @@ query VaultSecretInventory {
   vault_roles: vault_roles_v1 {
     name
     type
+    mount {
+      _path
+    }
     instance {
       address
     }
@@ -193,12 +196,6 @@ query VaultSecretInventory {
             managed_by_erv2
             delete
           }
-          ... on NamespaceTerraformResourceRole_v1 {
-            managed_by_erv2
-          }
-          ... on NamespaceTerraformResourceS3_v1 {
-            managed_by_erv2
-          }
         }
       }
       ... on NamespaceTerraformProviderResourceCloudflare_v1 {
@@ -261,6 +258,10 @@ class VaultPolicyV1(ConfiguredBaseModel):
     instance: VaultPolicyV1_VaultInstanceV1 = Field(..., alias="instance")
 
 
+class VaultAuthV1(ConfiguredBaseModel):
+    path: str = Field(..., alias="_path")
+
+
 class VaultRoleV1_VaultInstanceV1(ConfiguredBaseModel):
     address: str = Field(..., alias="address")
 
@@ -303,6 +304,7 @@ class VaultRoleOidcOptionsV1(VaultRoleOptionsV1):
 class VaultRoleV1(ConfiguredBaseModel):
     name: str = Field(..., alias="name")
     q_type: str = Field(..., alias="type")
+    mount: VaultAuthV1 = Field(..., alias="mount")
     instance: VaultRoleV1_VaultInstanceV1 = Field(..., alias="instance")
     options: Union[VaultRoleKubernetesOptionsV1, VaultApproleOptionsV1, VaultRoleOidcOptionsV1, VaultRoleOptionsV1] = Field(..., alias="options")
 
@@ -462,17 +464,9 @@ class NamespaceTerraformResourceVpcEndpointServiceV1(NamespaceTerraformResourceA
     delete: Optional[bool] = Field(..., alias="delete")
 
 
-class NamespaceTerraformResourceRoleV1(NamespaceTerraformResourceAWSV1):
-    managed_by_erv2: Optional[bool] = Field(..., alias="managed_by_erv2")
-
-
-class NamespaceTerraformResourceS3V1(NamespaceTerraformResourceAWSV1):
-    managed_by_erv2: Optional[bool] = Field(..., alias="managed_by_erv2")
-
-
 class NamespaceTerraformProviderResourceAWSV1(NamespaceExternalResourceV1):
     provisioner: AWSAccountV1 = Field(..., alias="provisioner")
-    resources: list[Union[NamespaceTerraformResourceRDSV1, NamespaceTerraformResourceRDSProxyV1, NamespaceTerraformResourceElastiCacheV1, NamespaceTerraformResourceMskV1, NamespaceTerraformResourceMskConnectV1, NamespaceTerraformResourceKMSV1, NamespaceTerraformResourceCloudWatchV1, NamespaceTerraformResourceVpcEndpointV1, NamespaceTerraformResourceVpcEndpointServiceV1, NamespaceTerraformResourceRoleV1, NamespaceTerraformResourceS3V1, NamespaceTerraformResourceAWSV1]] = Field(..., alias="resources")
+    resources: list[Union[NamespaceTerraformResourceRDSV1, NamespaceTerraformResourceRDSProxyV1, NamespaceTerraformResourceElastiCacheV1, NamespaceTerraformResourceMskV1, NamespaceTerraformResourceMskConnectV1, NamespaceTerraformResourceKMSV1, NamespaceTerraformResourceCloudWatchV1, NamespaceTerraformResourceVpcEndpointV1, NamespaceTerraformResourceVpcEndpointServiceV1, NamespaceTerraformResourceAWSV1]] = Field(..., alias="resources")
 
 
 class CloudflareAccountV1(ConfiguredBaseModel):

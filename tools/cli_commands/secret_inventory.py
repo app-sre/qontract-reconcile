@@ -6,8 +6,10 @@ without ever reading Vault secret values (/data/*).
 
 Phase 1 intentionally evaluates Vault policies offline from qontract-server
 GraphQL (using python-hcl2 + JSON parsing) rather than calling Vault's native
-``POST /v1/sys/capabilities`` API so the CLI, reporter, and metrics exporter
-require zero live Vault credentials or network access.
+``POST /v1/sys/capabilities`` API so the inventory join itself requires zero
+live Vault API calls or credentials. Note that the scheduled reporter's
+``mr_client_gateway`` may still authenticate to Vault to fetch GitLab
+credentials when ``vault: true`` is enabled in app-interface settings.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Protocol
+from urllib.parse import urlsplit
 
 import hcl2
 from hcl2.utils import SerializationOptions
@@ -48,6 +51,17 @@ if TYPE_CHECKING:
     from reconcile.utils.external_resource_spec import ExternalResourceSpec
 
 WRITE_CAPABILITIES = frozenset({"create", "update", "patch", "delete"})
+_ERV2_SUPPORTED_AWS_PROVIDERS = frozenset({
+    "rds",
+    "rds-proxy",
+    "elasticache",
+    "msk",
+    "msk-connect",
+    "kms",
+    "cloudwatch",
+    "vpc-endpoint",
+    "vpc-endpoint-service",
+})
 _LEGACY_POLICY_CAPABILITIES: dict[str, frozenset[str]] = {
     "deny": frozenset({"deny"}),
     "read": frozenset({"read", "list"}),
@@ -139,10 +153,32 @@ class SecretInventoryMetricBucket:
     shared: str
 
 
+def normalize_vault_address(address: str) -> str:
+    """Normalize a Vault endpoint URL (lowercase scheme/host, strip default port and trailing slash)."""
+    raw = address.strip().rstrip("/")
+    if not raw:
+        return ""
+    parsed = urlsplit(raw)
+    if not parsed.scheme or not parsed.hostname:
+        return raw
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname.lower()
+    if ":" in host:
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        return raw
+    default_port = 443 if scheme == "https" else 80 if scheme == "http" else None
+    netloc = host if port is None or port == default_port else f"{host}:{port}"
+    path = parsed.path.rstrip("/")
+    return f"{scheme}://{netloc}{path}"
+
+
 def normalize_instance_key(instance: _VaultInstanceLike | None) -> str:
     if not instance:
         return "default"
-    addr = instance.address.rstrip("/")
+    addr = normalize_vault_address(instance.address)
     ns = str(getattr(instance, "namespace", None) or "").strip("/")
     return f"{addr}/{ns}" if ns else addr
 
@@ -281,8 +317,11 @@ def policy_grants_write(
             matching.append((r, raw_pat))
     if not matching:
         return False
-    best_priority = max(_policy_path_priority(pat) for _, pat in matching)
-    winning = [r for r, pat in matching if _policy_path_priority(pat) == best_priority]
+    best_pattern = max(
+        (pat for _, pat in matching),
+        key=lambda pat: (_policy_path_priority(pat), pat),
+    )
+    winning = [r for r, pat in matching if pat == best_pattern]
     if any(r.is_deny for r in winning):
         return False
     return any(r.is_write for r in winning)
@@ -397,22 +436,54 @@ def _extract_vault_role_policy_names(
     ),
 ) -> list[str]:
     if isinstance(options, VaultApproleOptionsV1):
-        return [p.name for p in options.token_policies] + [
-            p.name for p in options.policies
-        ]
+        # Vault uses token_policies exclusively when set; legacy policies applies only as fallback.
+        if options.token_policies:
+            return [p.name for p in options.token_policies]
+        return [p.name for p in options.policies]
     if isinstance(options, (VaultRoleKubernetesOptionsV1, VaultRoleOidcOptionsV1)):
         return [p.name for p in options.token_policies]
     return []
 
 
 def get_configured_vault_server() -> str | None:
-    """Return the Vault server URL configured for reconcile's secret reader, if any."""
+    """Return the normalized Vault server URL configured for reconcile's secret reader, if any."""
     vault_cfg = config.get_config().get("vault")
     if isinstance(vault_cfg, Mapping):
         server = vault_cfg.get("server")
         if isinstance(server, str) and server.strip():
-            return server.strip().rstrip("/")
+            return normalize_vault_address(server)
     return None
+
+
+def validate_scoped_consumer_vault(
+    vault_instance: str | None,
+    consumer_vault_instance: str | None,
+) -> str | None:
+    """Validate that a scoped Vault instance matches the configured consumer Vault server.
+
+    Returns the normalized consumer Vault instance, or raises ValueError when
+    ``vault_instance`` is set and the consumer server is unknown or mismatched.
+    """
+    norm_consumer = (
+        normalize_vault_address(consumer_vault_instance)
+        if consumer_vault_instance
+        else None
+    )
+    if not vault_instance:
+        return norm_consumer
+    norm_target = normalize_vault_address(vault_instance)
+    if not norm_consumer:
+        raise ValueError(
+            f"Scoped vault_instance ({vault_instance}) requires a configured vault.server "
+            "to verify OpenShift vault-secret consumers belong to the same Vault instance."
+        )
+    if norm_target != norm_consumer:
+        raise ValueError(
+            f"Scoped vault_instance ({vault_instance}) does not match configured "
+            f"vault.server ({consumer_vault_instance}); refusing to publish an empty "
+            "or cross-instance inventory."
+        )
+    return norm_consumer
 
 
 def build_inventory(
@@ -425,9 +496,11 @@ def build_inventory(
     superuser_role_pattern: re.Pattern[str] | None = None,
 ) -> list[SecretRecord]:
     """Join GraphQL Vault RBAC, ER specs, and namespace consumers into SecretRecords."""
-    target_inst = vault_instance.rstrip("/") if vault_instance else None
+    target_inst = normalize_vault_address(vault_instance) if vault_instance else None
     consumer_inst = (
-        consumer_vault_instance.rstrip("/") if consumer_vault_instance else None
+        normalize_vault_address(consumer_vault_instance)
+        if consumer_vault_instance
+        else None
     )
     erv1_prefix = (erv1_vault_output_path or "").strip("/")
 
@@ -522,16 +595,22 @@ def build_inventory(
                 if vp.name:
                     human_role_policies[inst_key, role.name].add(vp.name)
 
-    # 4. Map (instance_key, machine VaultRole_v1 name) -> attached policy names
+    # 4. Map (instance_key, mount_path, machine role label) -> attached policy names
     machine_role_policies: dict[tuple[str, str], set[str]] = defaultdict(set)
     for vrole in gql_data.vault_roles or ():
         if not _matches_instance(vrole.instance):
             continue
         inst_key = normalize_instance_key(vrole.instance)
         vrtype = vrole.q_type or "unknown"
+        mount_path = vrole.mount.path.strip("/")
+        role_label = (
+            f"{vrtype}:{mount_path}/{vrole.name}"
+            if mount_path
+            else f"{vrtype}:{vrole.name}"
+        )
         for pname in _extract_vault_role_policy_names(vrole.options):
             if pname:
-                machine_role_policies[inst_key, f"{vrtype}:{vrole.name}"].add(pname)
+                machine_role_policies[inst_key, role_label].add(pname)
 
     # Pre-merge rules per unique (instance_key, policy_set) so effective cross-policy
     # capabilities (including deny overrides) are evaluated once per distinct policy set.
@@ -582,15 +661,23 @@ def build_inventory(
         if ns.managed_external_resources and ns.external_resources:
             ns_dict = ns.model_dump(by_alias=True)
             for spec in get_external_resource_specs(ns_dict):
-                if "identifier" not in spec.resource or spec.resource.get("delete"):
+                if "identifier" not in spec.resource:
                     continue
                 er_info = {
                     "app": app_name,
                     "app_code": app_code,
                     "er_provider": spec.provider,
                 }
-                if spec.resource.get("managed_by_erv2"):
-                    if (spec.provision_provider, spec.provider) in erv2_sync_enabled:
+                is_erv2_supported = spec.provision_provider == "cloudflare" or (
+                    spec.provision_provider == "aws"
+                    and spec.provider in _ERV2_SUPPORTED_AWS_PROVIDERS
+                )
+                if is_erv2_supported and spec.resource.get("managed_by_erv2"):
+                    if (
+                        not spec.resource.get("delete")
+                        and (spec.provision_provider, spec.provider)
+                        in erv2_sync_enabled
+                    ):
                         for prefix in er_vault_prefixes:
                             er_path_index[_er_vault_path(prefix, spec)] = {
                                 **er_info,
@@ -851,7 +938,7 @@ CLI_COLUMNS = [
 
 
 def _escape_md_cell(value: Any) -> str:
-    return str(value).replace("|", "&#124;")
+    return str(value).replace("|", r"\|")
 
 
 def _render_markdown_table(
@@ -890,7 +977,7 @@ def render_markdown_report(
     coverage_table = _render_markdown_table(
         ["Metric", "Count", "Share"],
         [
-            ["Unique Vault paths", total_paths, "100.0%"],
+            ["Unique Vault paths", total_paths, _pct(total_paths, total_paths)],
             ["Total consumer references", total_refs, "-"],
             [
                 "Shared secrets (`sharedResources` or >1 app)",
