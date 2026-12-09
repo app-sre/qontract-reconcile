@@ -162,13 +162,16 @@ def main(
             else None
         )
         gql_data = query_inventory_data(gqlapi.query)
-        secret_records = build_inventory(
-            gql_data,
-            vault_instance=vault_instance,
-            consumer_vault_instance=consumer_vault_instance,
-            erv1_vault_output_path=vault_output_path or None,
-            superuser_role_pattern=compiled_superuser,
-        )
+        try:
+            secret_records = build_inventory(
+                gql_data,
+                vault_instance=vault_instance,
+                consumer_vault_instance=consumer_vault_instance,
+                erv1_vault_output_path=vault_output_path or None,
+                superuser_role_pattern=compiled_superuser,
+            )
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
         publish_vault_secret_inventory(compute_metric_buckets(secret_records))
 
 

@@ -85,13 +85,16 @@ def main(
         else None
     )
     gql_data = query_inventory_data(gql.get_api().query)
-    records = build_inventory(
-        gql_data,
-        vault_instance=vault_instance,
-        consumer_vault_instance=consumer_vault_instance,
-        erv1_vault_output_path=vault_output_path or None,
-        superuser_role_pattern=compiled_superuser,
-    )
+    try:
+        records = build_inventory(
+            gql_data,
+            vault_instance=vault_instance,
+            consumer_vault_instance=consumer_vault_instance,
+            erv1_vault_output_path=vault_output_path or None,
+            superuser_role_pattern=compiled_superuser,
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
     report_md = render_markdown_report(records, vault_instance=vault_instance)
 
     mr = UpdateVaultSecretInventoryReport(

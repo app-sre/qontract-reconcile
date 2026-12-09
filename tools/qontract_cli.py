@@ -3186,7 +3186,16 @@ def secret_inventory(
         get_configured_vault_server,
         query_inventory_data,
         to_cli_rows,
+        validate_scoped_consumer_vault,
     )
+
+    try:
+        consumer_vault_instance = validate_scoped_consumer_vault(
+            vault_instance,
+            get_configured_vault_server(),
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
 
     compiled_superuser = (
         re.compile(superuser_role_pattern, re.IGNORECASE)
@@ -3194,13 +3203,16 @@ def secret_inventory(
         else None
     )
     gql_data = query_inventory_data(gql.get_api().query)
-    records = build_inventory(
-        gql_data,
-        vault_instance=vault_instance,
-        consumer_vault_instance=get_configured_vault_server(),
-        erv1_vault_output_path=vault_output_path or None,
-        superuser_role_pattern=compiled_superuser,
-    )
+    try:
+        records = build_inventory(
+            gql_data,
+            vault_instance=vault_instance,
+            consumer_vault_instance=consumer_vault_instance,
+            erv1_vault_output_path=vault_output_path or None,
+            superuser_role_pattern=compiled_superuser,
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
     filtered = filter_inventory(records, app=app, mount=mount, only_gaps=only_gaps)
     output_fmt = ctx.obj["options"].get("output")
     max_consumers = None if output_fmt in {"json", "yaml"} else 3

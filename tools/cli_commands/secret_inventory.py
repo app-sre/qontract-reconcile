@@ -537,13 +537,11 @@ def build_inventory(
         and consumer_inst is not None
         and effective_inst != consumer_inst
     ):
-        logging.warning(
-            "Scoped Vault instance %s does not match configured consumer Vault server %s; "
-            "skipping OpenShift vault-secret consumers to avoid cross-instance RBAC attribution.",
-            effective_inst,
-            consumer_inst,
+        raise ValueError(
+            f"Vault instance ({effective_inst}) does not match configured consumer "
+            f"Vault server ({consumer_inst}); refusing to build an empty or "
+            "cross-instance inventory."
         )
-        return []
 
     def _matches_instance(inst: _VaultInstanceLike | None) -> bool:
         if not target_inst:

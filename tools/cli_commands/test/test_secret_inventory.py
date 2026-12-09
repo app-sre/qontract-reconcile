@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
+from click.testing import CliRunner
 
 from reconcile.gql_definitions.vault_secret_inventory.vault_secret_inventory import (
     VaultSecretInventoryQueryData,
 )
+from tools import qontract_cli
 from tools.cli_commands.secret_inventory import (
     DEFAULT_ADMIN_ROLE_RE,
     SecretInventoryMetricBucket,
@@ -25,6 +27,9 @@ from tools.cli_commands.secret_inventory import (
     validate_scoped_consumer_vault,
     vault_glob_matches,
 )
+
+if TYPE_CHECKING:
+    from pytest_mock import MockerFixture
 
 
 def _sample_raw_gql_data() -> dict[str, Any]:
@@ -633,6 +638,13 @@ def test_filter_metrics_rows_and_markdown() -> None:
     filtered = filter_inventory(records, mount="osd-sre", only_gaps=True)
     assert [r.vault_path for r in filtered] == ["osd-sre/ims/ims-prod"]
 
+    # app filter matches both owner roles and consuming apps
+    by_owner = filter_inventory(records, app="sre")
+    assert [r.vault_path for r in by_owner] == ["osd-sre/ims/ims-prod"]
+    by_consumer = filter_inventory(records, app="backplane")
+    assert len(by_consumer) == 4
+    assert filter_inventory(records, app="nonexistent-app") == []
+
     buckets = compute_metric_buckets(records)
     assert (
         buckets[
@@ -896,16 +908,45 @@ def test_erv2_checks_managed_by_erv2_delete_and_outputs_secret_sync() -> None:
     assert records[f"{base}/nosync-key-kms"].owner_source != "graphql-er-spec"
 
 
-def test_mismatched_consumer_vault_instance_omits_consumers() -> None:
+def test_mismatched_consumer_vault_instance_raises() -> None:
     data = _sample_gql_data()
 
-    # Scoping to stage Vault when OpenShift consumers read from prod Vault omits consumers
-    stage_records = build_inventory(
-        data,
-        vault_instance="https://vault.stage.devshift.net",
-        consumer_vault_instance="https://vault.devshift.net",
-    )
-    assert stage_records == []
+    # Scoped mismatch raises instead of returning an empty inventory
+    with pytest.raises(ValueError, match="does not match configured consumer"):
+        build_inventory(
+            data,
+            vault_instance="https://vault.stage.devshift.net",
+            consumer_vault_instance="https://vault.devshift.net",
+        )
+
+    # Unscoped single-instance mismatch also raises instead of returning empty
+    single_raw = _sample_raw_gql_data()
+    single_raw["vault_secret_engines"] = [
+        e
+        for e in single_raw["vault_secret_engines"]
+        if e["instance"]["address"] == "https://vault.devshift.net"
+    ]
+    single_raw["vault_policies"] = [
+        p
+        for p in single_raw["vault_policies"]
+        if p["instance"]["address"] == "https://vault.devshift.net"
+    ]
+    single_raw["vault_roles"] = [
+        r
+        for r in single_raw["vault_roles"]
+        if r["instance"]["address"] == "https://vault.devshift.net"
+    ]
+    for role in single_raw["roles"]:
+        role["oidc_permissions"] = [
+            p
+            for p in role["oidc_permissions"]
+            if p["instance"]["address"] == "https://vault.devshift.net"
+        ]
+    with pytest.raises(ValueError, match="does not match configured consumer"):
+        build_inventory(
+            _sample_gql_data(single_raw),
+            consumer_vault_instance="https://vault.stage.devshift.net",
+        )
 
     # Equivalent normalized URLs (default port, uppercase, trailing slash) match
     prod_records = build_inventory(
@@ -1170,3 +1211,91 @@ def test_tied_wildcard_patterns_break_tie_lexicographically() -> None:
     """
     rev_rules = parse_vault_policy_hcl("pol", hcl_equal_tie_rev)
     assert policy_grants_write(rev_rules, "osd-sre/a/b/c") is True
+
+
+def test_qontract_cli_get_secret_inventory_smoke(mocker: MockerFixture) -> None:
+    raw = _sample_raw_gql_data()
+    # Add 3 more consumer apps on osd-sre/ims/ims-prod (4 total) to exercise max_consumers=None in JSON
+    for idx in range(3):
+        raw["namespaces"].append({
+            "name": f"extra-app-{idx}-prod",
+            "path": f"/services/extra-app-{idx}/namespaces/prod.yml",
+            "delete": False,
+            "managedExternalResources": False,
+            "cluster": {"name": "appsrep09ue1"},
+            "environment": {"name": "production"},
+            "app": {
+                "name": f"extra-app-{idx}",
+                "appCode": f"APP-EX0{idx}",
+                "serviceOwners": [],
+                "escalationPolicy": {"name": "esc"},
+            },
+            "openshiftResources": [
+                {
+                    "provider": "vault-secret",
+                    "path": "osd-sre/ims/ims-prod",
+                    "version": 2,
+                    "name": "ims-secret",
+                    "type": "Opaque",
+                    "annotations": None,
+                    "labels": None,
+                }
+            ],
+            "sharedResources": [],
+            "externalResources": [],
+        })
+
+    mocker.patch.object(qontract_cli.gql, "get_api")
+    mocker.patch(
+        "tools.cli_commands.secret_inventory.query_inventory_data",
+        return_value=_sample_gql_data(raw),
+    )
+    mocker.patch(
+        "tools.cli_commands.secret_inventory.get_configured_vault_server",
+        return_value="https://vault.devshift.net",
+    )
+
+    runner = CliRunner()
+    json_res = runner.invoke(
+        qontract_cli.get,
+        [
+            "-o",
+            "json",
+            "secret-inventory",
+            "--vault-instance",
+            "https://vault.devshift.net",
+            "--app",
+            "sre",
+            "--only-gaps",
+        ],
+        obj={},
+    )
+    assert json_res.exit_code == 0, json_res.output
+    rows = json.loads(json_res.output)
+    assert [row["vault_path"] for row in rows] == ["osd-sre/ims/ims-prod"]
+    assert rows[0]["consumer_app_count"] == "4"
+    assert (
+        rows[0]["consumer_apps"] == "backplane, extra-app-0, extra-app-1, extra-app-2"
+    )
+    assert "(+1 more)" not in rows[0]["consumer_apps"]
+
+    # Scoped CLI command fails closed when vault.server is unset
+    mock_query = mocker.patch(
+        "tools.cli_commands.secret_inventory.query_inventory_data"
+    )
+    mocker.patch(
+        "tools.cli_commands.secret_inventory.get_configured_vault_server",
+        return_value=None,
+    )
+    fail_res = runner.invoke(
+        qontract_cli.get,
+        [
+            "secret-inventory",
+            "--vault-instance",
+            "https://vault.devshift.net",
+        ],
+        obj={},
+    )
+    assert fail_res.exit_code != 0
+    assert "requires a configured vault.server" in fail_res.output
+    mock_query.assert_not_called()

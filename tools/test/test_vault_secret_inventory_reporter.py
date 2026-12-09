@@ -193,6 +193,54 @@ def test_reporter_cli_fails_when_scoped_vault_server_unknown_or_mismatched(
         mock_query.assert_not_called()
 
 
+def test_reporter_cli_fails_on_unscoped_vault_instance_mismatch(
+    mocker: MockerFixture,
+) -> None:
+    mocker.patch("tools.vault_secret_inventory_reporter.init_env")
+    mocker.patch("tools.vault_secret_inventory_reporter.gql")
+    mocker.patch(
+        "tools.vault_secret_inventory_reporter.get_configured_vault_server",
+        return_value="https://vault.stage.devshift.net",
+    )
+    mocker.patch(
+        "tools.vault_secret_inventory_reporter.query_inventory_data",
+        return_value=VaultSecretInventoryQueryData.model_validate({
+            "vault_secret_engines": [
+                {
+                    "_path": "app-sre/",
+                    "type": "kv",
+                    "description": "Prod KV",
+                    "instance": {"address": "https://vault.devshift.net"},
+                    "options": {"_type": "kv", "version": "2"},
+                }
+            ],
+            "vault_policies": [],
+            "vault_roles": [],
+            "roles": [],
+            "external_resources_settings": [],
+            "external_resources_modules": [],
+            "namespaces": [],
+        }),
+    )
+    mock_gateway = mocker.patch(
+        "tools.vault_secret_inventory_reporter.mr_client_gateway.init"
+    )
+
+    result = CliRunner().invoke(
+        main,
+        [
+            "--config",
+            "config.toml",
+            "--gitlab-project-id",
+            "1234",
+            "--no-dry-run",
+        ],
+    )
+    assert result.exit_code != 0
+    assert "does not match configured consumer" in result.output
+    mock_gateway.assert_not_called()
+
+
 def test_reporter_cli_dry_run_delegates_to_preview_without_submit(
     mocker: MockerFixture,
 ) -> None:
