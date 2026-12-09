@@ -51,7 +51,7 @@ def _managed_secret(name: str) -> OpenshiftResource:
 
 
 def _set_pods(oc: MagicMock, pods: list[dict[str, Any]]) -> None:
-    oc.get_items.return_value = pods
+    oc.get.return_value = {"items": pods}
 
 
 def _apply_options(
@@ -311,7 +311,8 @@ def test_secret_usage_advisory_warns_for_live_consumer(
     assert "Secret referenced-secret is referenced" in caplog.text
     assert "Pod/consumer" in caplog.text
     assert "deletion will continue" in caplog.text
-    oc.get_items.assert_called_once_with("Pod", namespace="namespace")
+    oc.get.assert_called_once_with("namespace", "Pod")
+    oc.project_exists.assert_not_called()
 
 
 def test_secret_usage_advisory_scans_for_each_secret(
@@ -336,10 +337,10 @@ def test_secret_usage_advisory_scans_for_each_secret(
             resource_name=secret_name,
         )
 
-    assert oc.get_items.call_count == 2
-    oc.get_items.assert_has_calls([
-        call("Pod", namespace="namespace"),
-        call("Pod", namespace="namespace"),
+    assert oc.get.call_count == 2
+    oc.get.assert_has_calls([
+        call("namespace", "Pod"),
+        call("namespace", "Pod"),
     ])
     assert "Pod/first-consumer" in caplog.text
     assert "Pod/second-consumer" in caplog.text
@@ -439,7 +440,7 @@ def test_secret_usage_advisory_ignores_non_secret_deletions() -> None:
         resource_name="unrelated",
     )
 
-    oc.get_items.assert_not_called()
+    oc.get.assert_not_called()
 
 
 @pytest.mark.parametrize("dry_run", [True, False])
@@ -449,11 +450,11 @@ def test_regular_delete_runs_advisory_immediately_before_delete(
     events: list[str] = []
     oc = MagicMock()
 
-    def get_items(*_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
+    def get(*_args: Any, **_kwargs: Any) -> dict[str, list[dict[str, Any]]]:
         events.append("inventory")
-        return []
+        return {"items": []}
 
-    oc.get_items.side_effect = get_items
+    oc.get.side_effect = get
     oc.delete.side_effect = lambda *_args, **_kwargs: events.append("delete")
     oc_map = MagicMock()
     oc_map.get_cluster.return_value = oc
@@ -470,14 +471,15 @@ def test_regular_delete_runs_advisory_immediately_before_delete(
     )
 
     assert events == (["inventory"] if dry_run else ["inventory", "delete"])
-    oc.get_items.assert_called_once_with("Pod", namespace="namespace")
+    oc.get.assert_called_once_with("namespace", "Pod")
+    oc.project_exists.assert_not_called()
 
 
 def test_regular_delete_continues_without_exposing_inventory_error(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     oc = MagicMock()
-    oc.get_items.side_effect = RuntimeError("sensitive provider detail")
+    oc.get.side_effect = RuntimeError("sensitive provider detail")
     oc_map = MagicMock()
     oc_map.get_cluster.return_value = oc
     gate = sut.SecretUsageAdvisory()
@@ -494,10 +496,10 @@ def test_regular_delete_continues_without_exposing_inventory_error(
             deletion_gate=gate,
         )
 
-    assert oc.get_items.call_count == 2
-    oc.get_items.assert_has_calls([
-        call("Pod", namespace="namespace"),
-        call("Pod", namespace="namespace"),
+    assert oc.get.call_count == 2
+    oc.get.assert_has_calls([
+        call("namespace", "Pod"),
+        call("namespace", "Pod"),
     ])
     assert oc.delete.call_count == 2
     assert "RuntimeError" in caplog.text
@@ -534,7 +536,7 @@ def test_regular_delete_isolates_malformed_pod_and_warns_for_valid_consumer(
     )
 
     oc.delete.assert_called_once_with("namespace", "Secret", SECRET_NAME)
-    oc.get_items.assert_called_once_with("Pod", namespace="namespace")
+    oc.get.assert_called_once_with("namespace", "Pod")
     assert "field=pods[0].spec.volumes[0].secret.secretName" in caplog.text
     assert "Pod/valid-consumer" in caplog.text
     assert "deletion will continue" in caplog.text
@@ -550,12 +552,12 @@ def test_immutable_secret_replacement_runs_advisory_before_delete() -> None:
         if events == ["apply"]:
             raise FieldIsImmutableError
 
-    def get_items(*_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
+    def get(*_args: Any, **_kwargs: Any) -> dict[str, list[dict[str, Any]]]:
         events.append("inventory")
-        return []
+        return {"items": []}
 
     oc.apply.side_effect = apply
-    oc.get_items.side_effect = get_items
+    oc.get.side_effect = get
     oc.delete.side_effect = lambda *_args, **_kwargs: events.append("delete")
     oc_map = MagicMock()
     oc_map.get_cluster.return_value = oc
@@ -573,7 +575,8 @@ def test_immutable_secret_replacement_runs_advisory_before_delete() -> None:
     )
 
     assert events == ["apply", "inventory", "delete", "apply"]
-    oc.get_items.assert_called_once_with("Pod", namespace="namespace")
+    oc.get.assert_called_once_with("namespace", "Pod")
+    oc.project_exists.assert_called_once_with("namespace")
     annotated = oc.apply.call_args_list[0].args[1]
     assert oc.apply.call_args_list == [
         call("namespace", annotated),
@@ -608,7 +611,8 @@ def test_immutable_secret_replacement_warns_and_continues_for_live_consumer(
         kind="Secret",
         name=SECRET_NAME,
     )
-    oc.get_items.assert_called_once_with("Pod", namespace="namespace")
+    oc.get.assert_called_once_with("namespace", "Pod")
+    oc.project_exists.assert_called_once_with("namespace")
     annotated = oc.apply.call_args_list[0].args[1]
     assert oc.apply.call_args_list == [
         call("namespace", annotated),
@@ -645,10 +649,10 @@ def test_advisory_does_not_change_reconciliation_outcome(
 
     assert sorted(action["name"] for action in actions) == ["referenced", "safe"]
     assert not ri.has_error_registered()
-    assert oc.get_items.call_count == 2
-    oc.get_items.assert_has_calls([
-        call("Pod", namespace="namespace"),
-        call("Pod", namespace="namespace"),
+    assert oc.get.call_count == 2
+    oc.get.assert_has_calls([
+        call("namespace", "Pod"),
+        call("namespace", "Pod"),
     ])
     assert "Secret referenced is referenced" in caplog.text
 

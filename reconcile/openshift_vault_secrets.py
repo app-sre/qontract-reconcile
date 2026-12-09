@@ -252,7 +252,7 @@ class SecretUsageAdvisory:
         if resource_type != "Secret":
             return
 
-        pods = oc.get_items("Pod", namespace=namespace)
+        pods = oc.get(namespace, "Pod")["items"]
         consumers: list[str] = []
         for pod_index, raw_pod in enumerate(pods):
             pod_location = f"pods[{pod_index}]"
