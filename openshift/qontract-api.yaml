@@ -146,7 +146,9 @@ objects:
                 limits:
                   memory: ${{QAPI_API_MEMORY_LIMITS}}
           initContainers:
-            # Kubernetes keeps the native sidecar running until the API exits.
+            # Native sidecars are enabled by default on OpenShift 4.16+ (Kubernetes 1.29+).
+            # The API starts after OPA's startup probe succeeds. On shutdown,
+            # Kubernetes keeps OPA running until the API exits.
             - name: opa
               restartPolicy: Always
               image: "${OPA_IMAGE}:${OPA_IMAGE_TAG}@${OPA_IMAGE_DIGEST}"
@@ -324,7 +326,8 @@ objects:
                   path: /health/ready
                   port: ${{QAPI_SUBSCRIBER_METRICS_PORT}}
                 periodSeconds: 60
-                timeoutSeconds: 5
+                # Allow time to return the response after the 5-second Redis ping.
+                timeoutSeconds: 6
               livenessProbe:
                 httpGet:
                   path: /health/live
