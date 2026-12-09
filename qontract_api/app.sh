@@ -28,7 +28,7 @@ CELERY_OPTS="${QAPI_CELERY_OPTS:- --pool solo}"
 
 # Subscriber runs a separate uvicorn instance
 SUBSCRIBER_OPTS="${QAPI_SUBSCRIBER_OPTS:- --host 0.0.0.0 --proxy-headers --forwarded-allow-ips=* --no-access-log}"
-SUBSCRIBER_OPTS="${SUBSCRIBER_OPTS} --port ${APP_PORT}"
+SUBSCRIBER_OPTS="${SUBSCRIBER_OPTS} --port ${QAPI_SUBSCRIBER_METRICS_PORT:-${APP_PORT}}"
 
 DEBUGGER_PORT=${DEBUGPY_PORT:-5678}
 DEBUGGER_ENABLED="${DEBUGGER_ENABLED:-false}"
