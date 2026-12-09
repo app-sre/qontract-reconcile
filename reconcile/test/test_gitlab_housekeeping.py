@@ -44,6 +44,8 @@ from reconcile.gitlab_housekeeping.helpers import (
     SKIP_CI_FILTER_UNAVAILABLE_STAGES,
     calculate_time_since_approval,
     clean_pipelines,
+    filter_authoritative_pipelines,
+    get_authoritative_pipeline_sources,
     get_timed_out_pipelines,
     init_optimistic_merge_rejection_metrics,
     init_skip_ci_metrics,
@@ -58,6 +60,7 @@ from reconcile.gitlab_housekeeping.labels import (
     is_good_to_merge,
 )
 from reconcile.gitlab_housekeeping.omm import (
+    _check_post_merge_ci,
     _committed_during_label,
     _MemberResult,
     _without_skip_ci_bot_pipelines,
@@ -493,6 +496,7 @@ def test_verify_ondemend_tests_running(
         create_autospec(
             ProjectMergeRequestPipeline,
             status="running",
+            source="external",
         )
     ]
 
@@ -664,7 +668,10 @@ def test_rebase_active_pipelines_reduce_budget(
 ) -> None:
     """1 MR rebased with running pipeline, limit=2: only 1 additional rebase."""
     running_pipeline = create_autospec(
-        ProjectMergeRequestPipeline, status="running", sha="sha-running"
+        ProjectMergeRequestPipeline,
+        status="running",
+        sha="sha-running",
+        source="external",
     )
     merge_requests = [_make_rebase_mr(1), _make_rebase_mr(2), _make_rebase_mr(3)]
 
@@ -688,10 +695,16 @@ def test_rebase_budget_exhausted(
 ) -> None:
     """2 MRs with running pipelines, limit=2: 0 rebases."""
     running_pipeline = create_autospec(
-        ProjectMergeRequestPipeline, status="running", sha="sha-running"
+        ProjectMergeRequestPipeline,
+        status="running",
+        sha="sha-running",
+        source="external",
     )
     pending_pipeline = create_autospec(
-        ProjectMergeRequestPipeline, status="pending", sha="sha-pending"
+        ProjectMergeRequestPipeline,
+        status="pending",
+        sha="sha-pending",
+        source="external",
     )
     merge_requests = [_make_rebase_mr(1), _make_rebase_mr(2), _make_rebase_mr(3)]
 
@@ -715,7 +728,10 @@ def test_rebase_all_already_rebased(
 ) -> None:
     """All MRs pass is_rebased(): 0 rebases needed."""
     success_pipeline = create_autospec(
-        ProjectMergeRequestPipeline, status="success", sha="sha-success"
+        ProjectMergeRequestPipeline,
+        status="success",
+        sha="sha-success",
+        source="external",
     )
     merge_requests = [_make_rebase_mr(1), _make_rebase_mr(2)]
 
@@ -764,10 +780,16 @@ def test_rebase_mixed_states(
     With limit=2, remaining_budget = 2 - 2 = 0, so no MRs get rebased.
     """
     success_pipeline = create_autospec(
-        ProjectMergeRequestPipeline, status="success", sha="sha-success"
+        ProjectMergeRequestPipeline,
+        status="success",
+        sha="sha-success",
+        source="external",
     )
     running_pipeline = create_autospec(
-        ProjectMergeRequestPipeline, status="running", sha="sha-running"
+        ProjectMergeRequestPipeline,
+        status="running",
+        sha="sha-running",
+        source="external",
     )
     merge_requests = [_make_rebase_mr(i) for i in range(1, 5)]
 
@@ -864,10 +886,16 @@ def test_rebase_over_committed_clamps_to_zero(
 ) -> None:
     """When already_active > limit, remaining_budget clamps to 0."""
     running_pipeline = create_autospec(
-        ProjectMergeRequestPipeline, status="running", sha="sha-running"
+        ProjectMergeRequestPipeline,
+        status="running",
+        sha="sha-running",
+        source="external",
     )
     pending_pipeline = create_autospec(
-        ProjectMergeRequestPipeline, status="pending", sha="sha-pending"
+        ProjectMergeRequestPipeline,
+        status="pending",
+        sha="sha-pending",
+        source="external",
     )
     merge_requests = [_make_rebase_mr(i) for i in range(1, 6)]
 
@@ -1006,11 +1034,12 @@ def test_rebase_running_pipeline_holds_slot_despite_older_failure(
     assert merge_requests[2].rebase.call_count == 0
 
 
-def test_rebase_push_shell_still_counts_active(
+def test_rebase_push_shell_does_not_hold_slot(
     mocker: MockerFixture, gitlab_api: Mock, state: Mock
 ) -> None:
-    """A push-source shell at pipelines[0] keeps its pre-fix accounting: the
-    fallback uses the row's own status when the sha has no usable pipelines."""
+    """A push-source shell carries no CI signal and must not hold a rebase
+    slot (APPSRE-15890): non-authoritative rows are filtered before slot
+    accounting, so the MR frees its budget for others."""
     push_shell = _pipeline(PipelineStatus.SUCCESS, "sha-1", source="push")
     merge_requests = [_make_rebase_mr(1), _make_rebase_mr(2), _make_rebase_mr(3)]
 
@@ -1026,7 +1055,7 @@ def test_rebase_push_shell_still_counts_active(
 
     assert merge_requests[0].rebase.call_count == 0
     assert merge_requests[1].rebase.call_count == 1
-    assert merge_requests[2].rebase.call_count == 0
+    assert merge_requests[2].rebase.call_count == 1
 
 
 def test_rebase_limit_independent_per_repo(mocker: MockerFixture, state: Mock) -> None:
@@ -1041,10 +1070,16 @@ def test_rebase_limit_independent_per_repo(mocker: MockerFixture, state: Mock) -
     Repo C (project_id=30): 2 active pipelines + 2 need rebase -> 0 rebased
     """
     running_pipeline = create_autospec(
-        ProjectMergeRequestPipeline, status="running", sha="sha-running"
+        ProjectMergeRequestPipeline,
+        status="running",
+        sha="sha-running",
+        source="external",
     )
     pending_pipeline = create_autospec(
-        ProjectMergeRequestPipeline, status="pending", sha="sha-pending"
+        ProjectMergeRequestPipeline,
+        status="pending",
+        sha="sha-pending",
+        source="external",
     )
 
     repo_a_merge_requests = [_make_rebase_mr(i, project_id=10) for i in range(1, 5)]
@@ -1100,7 +1135,10 @@ def test_rebase_stale_success_pipeline_does_not_block_rebase(
     for rebase.  A stale SUCCESS pipeline is worthless — it ran against
     outdated code and should not permanently block the MR or consume budget."""
     success_pipeline = create_autospec(
-        ProjectMergeRequestPipeline, status="success", sha="sha-success"
+        ProjectMergeRequestPipeline,
+        status="success",
+        sha="sha-success",
+        source="external",
     )
     merge_requests = [_make_rebase_mr(1), _make_rebase_mr(2)]
 
@@ -1395,7 +1433,9 @@ def test_merge_error_label_not_applied_in_dry_run(
 def _make_pipelines(statuses: list[str]) -> list[ProjectMergeRequestPipeline]:
     """Create a list of mock pipelines from status strings, one sha per row."""
     return [
-        create_autospec(ProjectMergeRequestPipeline, status=s, sha=f"sha{i}")
+        create_autospec(
+            ProjectMergeRequestPipeline, status=s, sha=f"sha{i}", source="external"
+        )
         for i, s in enumerate(statuses)
     ]
 
@@ -1405,7 +1445,9 @@ def _make_sha_pipelines(
 ) -> list[ProjectMergeRequestPipeline]:
     """Create a list of mock pipelines from (status, sha) pairs, newest first."""
     return [
-        create_autospec(ProjectMergeRequestPipeline, status=status, sha=sha)
+        create_autospec(
+            ProjectMergeRequestPipeline, status=status, sha=sha, source="external"
+        )
         for status, sha in rows
     ]
 
@@ -6440,6 +6482,307 @@ def test_serial_merge_refetches_cache_when_skip_ci_filter_exposes_success(
 
     mocked_gl.get_merge_request_pipelines.assert_called_once()
     mr.merge.assert_not_called()
+
+
+# --- authoritative CI sources (APPSRE-15890) ---
+
+
+def test_get_authoritative_pipeline_sources_default() -> None:
+    """Without Unleash configuration the authoritative set is external only."""
+    assert get_authoritative_pipeline_sources() == frozenset({"external"})
+
+
+def test_get_authoritative_pipeline_sources_invalid_variant_falls_back(
+    mocker: MockerFixture,
+) -> None:
+    """An empty variant falls back to external instead of gating on nothing."""
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.helpers.get_feature_variant",
+        return_value=" , ",
+    )
+    assert get_authoritative_pipeline_sources() == frozenset({"external"})
+
+
+def test_filter_authoritative_pipelines_keeps_external_only() -> None:
+    """Only authoritative rows survive: native CI, push shells and manual
+    runs must not gate the merge queue while Jenkins owns the check."""
+    pipelines = [
+        _pipeline(PipelineStatus.SUCCESS, "sha-1", source="external"),
+        _pipeline(PipelineStatus.RUNNING, "sha-2", source="merge_request_event"),
+        _pipeline(PipelineStatus.FAILED, "sha-3", source="push"),
+        _pipeline(PipelineStatus.FAILED, "sha-4", source="web"),
+    ]
+
+    kept = filter_authoritative_pipelines(pipelines)
+
+    assert [p.sha for p in kept] == ["sha-1"]
+
+
+def test_filter_authoritative_pipelines_widened_toggle(mocker: MockerFixture) -> None:
+    """Widening the Unleash variant re-admits native CI (Phase 3 cutover)."""
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.helpers.get_feature_variant",
+        return_value="external,merge_request_event",
+    )
+    pipelines = [
+        _pipeline(PipelineStatus.RUNNING, "sha-2", source="merge_request_event"),
+        _pipeline(PipelineStatus.FAILED, "sha-3", source="push"),
+    ]
+
+    kept = filter_authoritative_pipelines(pipelines)
+
+    assert [p.sha for p in kept] == ["sha-2"]
+
+
+def test_omm_member_native_pipeline_running_does_not_block(
+    mocker: MockerFixture,
+) -> None:
+    """APPSRE-15890 un-wedge: a running shadow pipeline at the head must not
+    hold up an OMM member whose authoritative (Jenkins) CI already passed."""
+    merges, mr, gl = _run_pending_member(
+        mocker,
+        [
+            _pipeline(PipelineStatus.RUNNING, "head", source="merge_request_event"),
+            _pipeline(PipelineStatus.SUCCESS, "head", source="external"),
+        ],
+        {
+            "head": _commit(_HUMAN_EMAIL, _BEFORE_LABEL),
+        },
+        _one_group_events(),
+        sha="head",
+    )
+
+    assert merges == 1
+    mr.merge.assert_called_once()
+    gl.remove_label.assert_not_called()
+
+
+def test_omm_member_native_pipeline_failed_does_not_block(
+    mocker: MockerFixture,
+) -> None:
+    """Shadow failures do not gate: an authoritative green merges the member."""
+    merges, mr, gl = _run_pending_member(
+        mocker,
+        [
+            _pipeline(PipelineStatus.FAILED, "head", source="merge_request_event"),
+            _pipeline(PipelineStatus.SUCCESS, "head", source="external"),
+        ],
+        {
+            "head": _commit(_HUMAN_EMAIL, _BEFORE_LABEL),
+        },
+        _one_group_events(),
+        sha="head",
+    )
+
+    assert merges == 1
+    mr.merge.assert_called_once()
+    gl.remove_label.assert_not_called()
+
+
+def test_omm_member_external_failure_blocks_despite_native_success(
+    mocker: MockerFixture,
+) -> None:
+    """APPSRE-15816 direction preserved: an authoritative FAILED still blocks
+    (and ejects) even when a green shadow pipeline sits at the same SHA."""
+    merges, mr, gl = _run_pending_member(
+        mocker,
+        [
+            _pipeline(PipelineStatus.SUCCESS, "head", source="merge_request_event"),
+            _pipeline(PipelineStatus.FAILED, "head", source="external"),
+        ],
+        {
+            "head": _commit(_HUMAN_EMAIL, _BEFORE_LABEL),
+        },
+        _one_group_events(),
+        sha="head",
+    )
+
+    assert merges == 0
+    mr.merge.assert_not_called()
+    gl.remove_label.assert_called_once_with(mr, "omm-pending")
+
+
+def test_omm_member_native_pipeline_gates_when_toggle_widened(
+    mocker: MockerFixture,
+) -> None:
+    """Reversibility: with the variant widened, a running native pipeline
+    gates the member again (the GitLab CI Phase 3 cutover path)."""
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.helpers.get_feature_variant",
+        return_value="external,merge_request_event",
+    )
+    merges, mr, gl = _run_pending_member(
+        mocker,
+        [
+            _pipeline(PipelineStatus.RUNNING, "head", source="merge_request_event"),
+            _pipeline(PipelineStatus.SUCCESS, "head", source="external"),
+        ],
+        {
+            "head": _commit(_HUMAN_EMAIL, _BEFORE_LABEL),
+        },
+        _one_group_events(),
+        sha="head",
+    )
+
+    assert merges == 0
+    mr.merge.assert_not_called()
+    gl.remove_label.assert_not_called()
+
+
+def test_serial_merge_native_pipeline_running_does_not_block(
+    mocker: MockerFixture,
+) -> None:
+    """The serial loop merges on the authoritative green while a shadow
+    pipeline is still running at the same SHA."""
+    mr = _make_merge_mr(10, ["approved", "tenant-foo"], sha="head-sha")
+    _call_merge(
+        mocker,
+        [_make_merge_item(mr)],
+        rebased_iids={10},
+        multi_merge=False,
+        pipelines_by_iid={
+            10: [
+                _pipeline(
+                    PipelineStatus.RUNNING, "head-sha", source="merge_request_event"
+                ),
+                _pipeline(PipelineStatus.SUCCESS, "head-sha", source="external"),
+            ]
+        },
+    )
+
+    mr.merge.assert_called_once()
+
+
+def test_serial_merge_external_failure_blocks_despite_native_success(
+    mocker: MockerFixture,
+) -> None:
+    """An authoritative FAILED at the head SHA still blocks the serial merge."""
+    mr = _make_merge_mr(10, ["approved", "tenant-foo"], sha="head-sha")
+    _call_merge(
+        mocker,
+        [_make_merge_item(mr)],
+        rebased_iids={10},
+        multi_merge=False,
+        pipelines_by_iid={
+            10: [
+                _pipeline(
+                    PipelineStatus.SUCCESS, "head-sha", source="merge_request_event"
+                ),
+                _pipeline(PipelineStatus.FAILED, "head-sha", source="external"),
+            ]
+        },
+    )
+
+    mr.merge.assert_not_called()
+
+
+def test_rebase_native_pipeline_does_not_hold_slot(
+    mocker: MockerFixture, gitlab_api: Mock, state: Mock
+) -> None:
+    """A running native pipeline must not consume rebase budget (APPSRE-15890):
+    the wedged-tail mechanism from the 2026-12-07 queue incident."""
+    native_running = _pipeline(
+        PipelineStatus.RUNNING, "sha-native", source="merge_request_event"
+    )
+    merge_requests = [_make_rebase_mr(1), _make_rebase_mr(2), _make_rebase_mr(3)]
+
+    _call_rebase(
+        mocker,
+        gitlab_api,
+        state,
+        merge_requests,
+        rebase_limit=2,
+        rebased_iids={1},
+        pipelines={1: [native_running]},
+    )
+
+    assert merge_requests[0].rebase.call_count == 0
+    assert merge_requests[1].rebase.call_count == 1
+    assert merge_requests[2].rebase.call_count == 1
+
+
+def test_pipeline_error_ignores_native_failures(project: Project) -> None:
+    """Shadow failures must not count toward the pipeline-error streak."""
+    mr = _make_healthcheck_mr(labels=["lgtm"])
+    mocked_gl = create_autospec(GitLabApi)
+    mocked_gl.project = project
+    mocked_gl.get_merge_request_pipelines.return_value = [
+        _pipeline(PipelineStatus.FAILED, "sha-1", source="merge_request_event"),
+        _pipeline(PipelineStatus.SUCCESS, "sha-1", source="external"),
+        _pipeline(PipelineStatus.FAILED, "sha-2", source="merge_request_event"),
+        _pipeline(PipelineStatus.SUCCESS, "sha-2", source="external"),
+        _pipeline(PipelineStatus.FAILED, "sha-3", source="merge_request_event"),
+        _pipeline(PipelineStatus.SUCCESS, "sha-3", source="external"),
+    ]
+
+    run_error_healthcheck(
+        dry_run=False,
+        gl=mocked_gl,
+        project_merge_requests=[mr],
+        consecutive_failure_limit=3,
+        pipeline_cache={},
+    )
+
+    mocked_gl.add_label_to_merge_request.assert_not_called()
+
+
+def test_pipeline_error_counts_external_failures_despite_native_green(
+    project: Project,
+) -> None:
+    """Authoritative failures still apply the label even when a green shadow
+    pipeline sits at every SHA (APPSRE-15816 direction preserved)."""
+    mr = _make_healthcheck_mr(labels=["lgtm"])
+    mocked_gl = create_autospec(GitLabApi)
+    mocked_gl.project = project
+    mocked_gl.get_merge_request_pipelines.return_value = [
+        _pipeline(PipelineStatus.SUCCESS, "sha-1", source="merge_request_event"),
+        _pipeline(PipelineStatus.FAILED, "sha-1", source="external"),
+        _pipeline(PipelineStatus.SUCCESS, "sha-2", source="merge_request_event"),
+        _pipeline(PipelineStatus.FAILED, "sha-2", source="external"),
+        _pipeline(PipelineStatus.SUCCESS, "sha-3", source="merge_request_event"),
+        _pipeline(PipelineStatus.FAILED, "sha-3", source="external"),
+    ]
+
+    run_error_healthcheck(
+        dry_run=False,
+        gl=mocked_gl,
+        project_merge_requests=[mr],
+        consecutive_failure_limit=3,
+        pipeline_cache={},
+    )
+
+    mocked_gl.add_label_to_merge_request.assert_called_once_with(mr, "pipeline-error")
+
+
+def test_check_post_merge_ci_ignores_native_pipelines() -> None:
+    """A failed native pipeline on the target branch must not cancel the OMM
+    group while Jenkins owns the check."""
+    lead = create_autospec(ProjectMergeRequest)
+    lead.merged_at = "2026-01-01T00:00:00+00:00"
+    lead.target_branch = "master"
+    mocked_gl = _make_omm_gl()
+    native = Mock()
+    native.status = PipelineStatus.FAILED
+    native.source = "merge_request_event"
+    native.created_at = "2026-01-01T00:05:00+00:00"
+    mocked_gl.project.pipelines.list.return_value = [native]
+
+    assert _check_post_merge_ci(mocked_gl, lead) is True
+
+
+def test_check_post_merge_ci_counts_external_failures() -> None:
+    """An authoritative post-merge failure still cancels the group."""
+    lead = create_autospec(ProjectMergeRequest)
+    lead.merged_at = "2026-01-01T00:00:00+00:00"
+    lead.target_branch = "master"
+    mocked_gl = _make_omm_gl()
+    external = Mock()
+    external.status = PipelineStatus.FAILED
+    external.source = "external"
+    external.created_at = "2026-01-01T00:05:00+00:00"
+    mocked_gl.project.pipelines.list.return_value = [external]
+
+    assert _check_post_merge_ci(mocked_gl, lead) is False
 
 
 # --- Zero-baseline init for skip-CI metrics ---

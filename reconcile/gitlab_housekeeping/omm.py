@@ -13,6 +13,7 @@ from reconcile.gitlab_housekeeping.helpers import (
     SQUASH_OPTION_ALWAYS,
     calculate_time_since_approval,
     clean_pipelines,
+    filter_authoritative_pipelines,
     get_timed_out_pipelines,
     is_rebased,
     merged_merge_requests,
@@ -571,6 +572,7 @@ def form_omm_group(
             for p in pipelines
             if not (p.status == PipelineStatus.SKIPPED or p.source == "push")
         ]
+        visible = filter_authoritative_pipelines(visible)
         visible = _without_skip_ci_bot_pipelines(gl, mr, visible)
         if not visible:
             continue
@@ -667,6 +669,9 @@ def _check_post_merge_ci(gl: GitLabApi, lead: ProjectMergeRequest) -> bool:
         per_page=1,
         get_all=False,
     )
+    # Native GitLab pipelines on the target branch must not cancel the group
+    # while Jenkins owns the check (APPSRE-15890).
+    pipelines = filter_authoritative_pipelines(pipelines)
     for pipeline in pipelines:
         if from_utc_iso_format(pipeline.created_at) < merged_at:
             break
@@ -791,12 +796,15 @@ def _process_omm_member(
     # Filter pipelines that carry no CI signal:
     # - SKIPPED: placeholder from skip_ci rebase
     # - PUSH: empty 0-job shells from skip_ci rebase (real CI is source=external)
+    # - non-authoritative sources: native GitLab CI must not gate while
+    #   Jenkins owns the check (APPSRE-15890)
     # - bot commits written while omm-pending was on: post-19.2 skip-ci Jenkins
     pipelines = [
         p
         for p in pipelines
         if not (p.status == PipelineStatus.SKIPPED or p.source == "push")
     ]
+    pipelines = filter_authoritative_pipelines(pipelines)
     pipelines = _without_skip_ci_bot_pipelines(gl, mr, pipelines)
 
     fresh_mr = gl.get_merge_request(mr.iid)

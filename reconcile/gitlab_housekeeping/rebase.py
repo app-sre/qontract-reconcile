@@ -9,6 +9,7 @@ from gitlab.const import PipelineStatus
 
 from reconcile.gitlab_housekeeping.helpers import (
     clean_pipelines,
+    filter_authoritative_pipelines,
     get_timed_out_pipelines,
     is_rebased,
     rebased_merge_requests,
@@ -190,6 +191,9 @@ def _rebase_merge_requests_active_cap(
     for mr in merge_requests:
         pipelines = gl.get_merge_request_pipelines(mr)
         pipelines = [p for p in pipelines if p.status != PipelineStatus.SKIPPED]
+        # Native GitLab pipelines must not hold rebase slots while Jenkins
+        # owns the check (APPSRE-15890).
+        pipelines = filter_authoritative_pipelines(pipelines)
         fresh_mr = gl.get_merge_request(mr.iid)
         if is_rebased(fresh_mr, gl):
             # Worst status at the newest row's sha, but in-flight pipelines

@@ -19,6 +19,7 @@ from reconcile.gitlab_housekeeping.helpers import (
     SQUASH_OPTION_ALWAYS,
     calculate_time_since_approval,
     clean_pipelines,
+    filter_authoritative_pipelines,
     get_timed_out_pipelines,
     gitlab_token_expiration,
     init_optimistic_merge_rejection_metrics,
@@ -310,6 +311,9 @@ def merge_merge_requests(
                         pipelines=timed_out_pipelines,
                     )
             kept = [p for p in raw if p.status != PipelineStatus.SKIPPED]
+            # Non-authoritative CI sources must not gate the serial merge
+            # while Jenkins owns the check (APPSRE-15890).
+            kept = filter_authoritative_pipelines(kept)
             # Same skip-ci drop as OMM. After a group expires, a failed
             # pipeline on a skip-ci SHA must not block older success.
             return _without_skip_ci_bot_pipelines(gl, current_mr, kept)

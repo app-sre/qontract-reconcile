@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import gitlab
 from gitlab.const import PipelineStatus
@@ -12,6 +12,7 @@ from prometheus_client import (
 )
 
 from reconcile.utils.datetime_util import from_utc_iso_format, utc_now
+from reconcile.utils.unleash import get_feature_variant
 
 if TYPE_CHECKING:
     from gitlab.v4.objects import (
@@ -108,6 +109,50 @@ skip_ci_filter_unavailable = Counter(
 SQUASH_OPTION_ALWAYS = "always"
 
 SKIP_CI_FILTER_UNAVAILABLE_STAGES = ("label_events", "bot_email", "commit")
+
+AUTHORITATIVE_PIPELINE_SOURCES_TOGGLE = (
+    "gitlab-housekeeping-authoritative-pipeline-sources"
+)
+DEFAULT_AUTHORITATIVE_PIPELINE_SOURCES = ("external",)
+
+
+def get_authoritative_pipeline_sources() -> frozenset[str]:
+    """Resolve the CI sources the merge queue gates on (Unleash, CSV).
+
+    Jenkins reports through external commit statuses, so ``external`` is the
+    authoritative source while Jenkins owns the check. Native GitLab CI
+    sources (push, merge_request_event, web, api, ...) are shadow CI and must
+    not gate the queue. The GitLab CI migration Phase 3 cutover widens this
+    variant (e.g. ``external,merge_request_event``) instead of changing code.
+    """
+    value = get_feature_variant(
+        AUTHORITATIVE_PIPELINE_SOURCES_TOGGLE,
+        default_variant=",".join(DEFAULT_AUTHORITATIVE_PIPELINE_SOURCES),
+    )
+    sources = frozenset(s.strip() for s in value.split(",") if s.strip())
+    if not sources:
+        logging.warning(
+            f"Invalid {AUTHORITATIVE_PIPELINE_SOURCES_TOGGLE} variant '{value}', "
+            f"falling back to {','.join(DEFAULT_AUTHORITATIVE_PIPELINE_SOURCES)}"
+        )
+        return frozenset(DEFAULT_AUTHORITATIVE_PIPELINE_SOURCES)
+    return sources
+
+
+def filter_authoritative_pipelines(pipelines: list[Any]) -> list[Any]:
+    """Keep only pipelines from authoritative CI sources.
+
+    Accepts both MR pipeline rows and branch (project) pipeline rows: both
+    carry ``source``. Non-authoritative rows (native GitLab CI next to
+    Jenkins, empty push shells, manually or scheduled runs) must not gate
+    merges, hold rebase slots, count toward pipeline-error streaks, or
+    cancel OMM groups via post-merge CI. Worst-status aggregation within
+    the authoritative set is unchanged: a FAILED from any authoritative
+    source at a SHA still blocks (APPSRE-15816), and a green
+    non-authoritative pipeline still cannot mask it (APPSRE-15890).
+    """
+    sources = get_authoritative_pipeline_sources()
+    return [p for p in pipelines if getattr(p, "source", None) in sources]
 
 
 def init_skip_ci_metrics(project_id: int | str) -> None:
