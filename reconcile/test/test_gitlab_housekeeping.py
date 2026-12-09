@@ -470,6 +470,7 @@ def gitlab_api() -> Mock:
     project = create_autospec(Project)
     project.name = "b"
     project.path_with_namespace = "a/b"
+    project.id = 1
     gl.project = project
     return gl
 
@@ -761,11 +762,12 @@ def test_rebase_mixed_states(
 ) -> None:
     """Mix of rebased-with-success, rebased-with-running, and not-rebased MRs.
 
-    MR1: rebased, pipeline success -> consumes 1 from budget
+    MR1: rebased, pipeline success -> holds no slot (APPSRE-15879): a green
+    car waiting on merge tempo is the merge path's concern
     MR2: rebased, pipeline running -> consumes 1 from budget
     MR3: not rebased -> rebase candidate
     MR4: not rebased -> rebase candidate
-    With limit=2, remaining_budget = 2 - 2 = 0, so no MRs get rebased.
+    With limit=2, remaining_budget = 2 - 1 = 1, so one MR gets rebased.
     """
     success_pipeline = create_autospec(
         ProjectMergeRequestPipeline, status="success", sha="sha-success"
@@ -787,7 +789,7 @@ def test_rebase_mixed_states(
 
     assert merge_requests[0].rebase.call_count == 0
     assert merge_requests[1].rebase.call_count == 0
-    assert merge_requests[2].rebase.call_count == 0
+    assert merge_requests[2].rebase.call_count == 1
     assert merge_requests[3].rebase.call_count == 0
 
 
@@ -1010,11 +1012,12 @@ def test_rebase_running_pipeline_holds_slot_despite_older_failure(
     assert merge_requests[2].rebase.call_count == 0
 
 
-def test_rebase_push_shell_still_counts_active(
+def test_rebase_push_shell_does_not_hold_slot(
     mocker: MockerFixture, gitlab_api: Mock, state: Mock
 ) -> None:
-    """A push-source shell at pipelines[0] keeps its pre-fix accounting: the
-    fallback uses the row's own status when the sha has no usable pipelines."""
+    """A push-source shell carries no CI signal and holds no rebase slot:
+    the fallback status (SUCCESS) is not in the in-flight-only holding set
+    (APPSRE-15879)."""
     push_shell = _pipeline(PipelineStatus.SUCCESS, "sha-1", source="push")
     merge_requests = [_make_rebase_mr(1), _make_rebase_mr(2), _make_rebase_mr(3)]
 
@@ -1030,7 +1033,7 @@ def test_rebase_push_shell_still_counts_active(
 
     assert merge_requests[0].rebase.call_count == 0
     assert merge_requests[1].rebase.call_count == 1
-    assert merge_requests[2].rebase.call_count == 0
+    assert merge_requests[2].rebase.call_count == 1
 
 
 def test_rebase_limit_independent_per_repo(mocker: MockerFixture, state: Mock) -> None:
@@ -1068,6 +1071,7 @@ def test_rebase_limit_independent_per_repo(mocker: MockerFixture, state: Mock) -
         mocked_gl = create_autospec(GitLabApi)
         mocked_gl.project = create_autospec(Project)
         mocked_gl.project.name = "test-project"
+        mocked_gl.project.id = 1
         _call_rebase(
             mocker,
             mocked_gl,
@@ -6797,6 +6801,124 @@ def test_check_post_merge_ci_counts_external_failures_by_default() -> None:
     mocked_gl.project.pipelines.list.return_value = [native]
 
     assert _check_post_merge_ci(mocked_gl, lead) is False
+
+
+# --- rebase-slot starvation fix (APPSRE-15879) ---
+
+
+def test_rebase_green_waiting_car_does_not_hold_slot(
+    mocker: MockerFixture, gitlab_api: Mock, state: Mock
+) -> None:
+    """The core fix: a rebased car whose newest pipeline is a terminal
+    SUCCESS holds no rebase slot. Under sustained master tempo
+    green-and-waiting is the steady state of top-priority cars; counting
+    them permanently saturates the cap and silently starves the tail (the
+    2026-12-07 8h starvation of !221075)."""
+    success_pipeline = create_autospec(
+        ProjectMergeRequestPipeline, status="success", sha="sha-success"
+    )
+    merge_requests = [
+        _make_rebase_mr(1),
+        _make_rebase_mr(2),
+        _make_rebase_mr(3),
+        _make_rebase_mr(4),
+    ]
+
+    _call_rebase(
+        mocker,
+        gitlab_api,
+        state,
+        merge_requests,
+        rebase_limit=2,
+        rebased_iids={1},
+        pipelines={1: [success_pipeline]},
+    )
+
+    assert merge_requests[0].rebase.call_count == 0
+    assert merge_requests[1].rebase.call_count == 1
+    assert merge_requests[2].rebase.call_count == 1
+    assert merge_requests[3].rebase.call_count == 0
+
+
+def test_rebase_green_omm_member_does_not_hold_serial_budget(
+    mocker: MockerFixture, gitlab_api: Mock, state: Mock
+) -> None:
+    """A green OMM group member no longer consumes serial-lane budget: the
+    fast lane was capturing the slow lane's cap while bypassing it."""
+    success_pipeline = create_autospec(
+        ProjectMergeRequestPipeline, status="success", sha="sha-success"
+    )
+    merge_requests = [
+        _make_rebase_mr(1, labels=["omm-pending"]),
+        _make_rebase_mr(2),
+        _make_rebase_mr(3),
+    ]
+
+    _call_rebase(
+        mocker,
+        gitlab_api,
+        state,
+        merge_requests,
+        rebase_limit=2,
+        rebased_iids={1},
+        pipelines={1: [success_pipeline]},
+    )
+
+    assert merge_requests[0].rebase.call_count == 0
+    assert merge_requests[1].rebase.call_count == 1
+    assert merge_requests[2].rebase.call_count == 1
+
+
+def test_rebase_cap_overload_gauge_reports_saturation(
+    mocker: MockerFixture, gitlab_api: Mock, state: Mock
+) -> None:
+    """already_active above the limit is the signature of the cap being
+    captured by waiting cars rather than CI load (APPSRE-15879)."""
+    running_pipeline = create_autospec(
+        ProjectMergeRequestPipeline, status="running", sha="sha-running"
+    )
+    gitlab_api.project.id = 424242
+    merge_requests = [_make_rebase_mr(i) for i in range(1, 6)]
+
+    _call_rebase(
+        mocker,
+        gitlab_api,
+        state,
+        merge_requests,
+        rebase_limit=2,
+        rebased_iids={1, 2, 3},
+        pipelines={1: [running_pipeline], 2: [running_pipeline], 3: [running_pipeline]},
+    )
+
+    value = REGISTRY.get_sample_value(
+        "qontract_reconcile_rebase_cap_overload", {"project_id": "424242"}
+    )
+    assert value == 1.0
+
+
+def test_rebase_cap_overload_gauge_zero_within_limit(
+    mocker: MockerFixture, gitlab_api: Mock, state: Mock
+) -> None:
+    running_pipeline = create_autospec(
+        ProjectMergeRequestPipeline, status="running", sha="sha-running"
+    )
+    gitlab_api.project.id = 424243
+    merge_requests = [_make_rebase_mr(i) for i in range(1, 4)]
+
+    _call_rebase(
+        mocker,
+        gitlab_api,
+        state,
+        merge_requests,
+        rebase_limit=5,
+        rebased_iids={1},
+        pipelines={1: [running_pipeline]},
+    )
+
+    value = REGISTRY.get_sample_value(
+        "qontract_reconcile_rebase_cap_overload", {"project_id": "424243"}
+    )
+    assert value == 0.0
 
 
 # --- Zero-baseline init for skip-CI metrics ---

@@ -12,6 +12,7 @@ from reconcile.gitlab_housekeeping.helpers import (
     filter_authoritative_pipelines,
     get_timed_out_pipelines,
     is_rebased,
+    rebase_cap_overload,
     rebased_merge_requests,
 )
 from reconcile.gitlab_housekeeping.queue import get_merge_requests
@@ -131,14 +132,17 @@ def _should_skip_for_running_pipeline(pipelines: list, wait_for_pipeline: bool) 
 def _sha_holds_rebase_slot(pipelines: list[ProjectMergeRequestPipeline]) -> bool:
     """True when the newest row's sha still occupies a rebase slot.
 
-    The sha holds a slot while any of its pipelines is in flight, or when
-    its decided status is running/pending/success - green and waiting to
-    merge. Worst status alone is not enough: an older terminal row
-    (manual, canceled, failed) at the same sha must not mask a newest row
-    that is still running (APPSRE-15816 sibling site). A concluded failure
-    holds no slot - that is the green-masks-red fix - and push-shell rows
-    at pipelines[0], not pre-filtered here, keep their pre-fix accounting
-    via the ``or`` fallback.
+    The cap limits CI concurrency: only in-flight pipelines hold a slot.
+    A terminal SUCCESS does not -- a green car waiting on merge tempo is
+    the merge path's concern, not the rebase path's. Counting it conflates
+    CI concurrency with merge-queue waiting: under sustained master tempo
+    green-and-waiting is the steady state of every top-priority car, and
+    that stock permanently saturates the cap, silently starving every car
+    below the budget boundary (APPSRE-15879, the 2026-12-07 8h
+    starvation of approved, green, mergeable MRs). A concluded failure
+    holds no slot either -- that is the green-masks-red fix -- and
+    push-shell rows at pipelines[0], not pre-filtered here, keep their
+    pre-fix accounting via the ``or`` fallback.
     """
     if not pipelines:
         return False
@@ -152,7 +156,6 @@ def _sha_holds_rebase_slot(pipelines: list[ProjectMergeRequestPipeline]) -> bool
     return (usable_sha_status(pipelines, newest_sha) or pipelines[0].status) in {
         PipelineStatus.RUNNING,
         PipelineStatus.PENDING,
-        PipelineStatus.SUCCESS,
     }
 
 
@@ -216,16 +219,26 @@ def _rebase_merge_requests_active_cap(
         needs_rebase.append(mr)
 
     remaining_budget = max(rebase_limit - already_active, 0)
+    # Saturation signal: already_active counts the stock of slot-holding
+    # cars, which the budget never controls -- only new rebases. Above the
+    # limit it means the cap is captured by waiting cars, not CI load
+    # (APPSRE-15879).
+    rebase_cap_overload.labels(project_id=gl.project.id).set(
+        max(already_active - rebase_limit, 0)
+    )
     rebases = 0
     for mr in needs_rebase:
         if rebases < remaining_budget:
             if _try_rebase(dry_run, gl, mr):
                 rebases += 1
         else:
-            logging.info([
+            # Do not break: every car below the budget boundary stays
+            # visible. The break made below-boundary starvation silent --
+            # cars below it received no rebase, no log, and no error
+            # (APPSRE-15879).
+            logging.debug([
                 "rebase",
                 gl.project.name,
                 mr.iid,
                 f"rebase limit reached ({already_active + rebases} active/in-flight, limit {rebase_limit}). will try next time",
             ])
-            break

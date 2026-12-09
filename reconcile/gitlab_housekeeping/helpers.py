@@ -60,6 +60,16 @@ merge_requests_error = Gauge(
     labelnames=["project_id"],
 )
 
+rebase_cap_overload = Gauge(
+    name="qontract_reconcile_rebase_cap_overload",
+    documentation=(
+        "Active cars above the rebase cap (already_active - rebase_limit, "
+        "clamped at 0). Non-zero is the signature of the cap being held by "
+        "waiting cars rather than in-flight CI (APPSRE-15879)."
+    ),
+    labelnames=["project_id"],
+)
+
 optimistic_merges = Counter(
     name="qontract_reconcile_optimistic_merges_total",
     documentation="MRs merged via the optimistic non-overlapping path",
