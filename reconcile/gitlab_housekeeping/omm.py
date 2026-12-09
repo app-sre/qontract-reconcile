@@ -346,12 +346,29 @@ def _pipeline_status_label(status: Any) -> str:
     return "unknown"
 
 
+# Terminal failures from a real CI source. The Jenkins skip path reports
+# skipped builds as SUCCESS (APPSRE-15873), never FAILED, so a row in one of
+# these statuses can only come from a check that actually ran and concluded
+# badly. Such rows must never be filtered out as skip-ci noise (APPSRE-15874).
+_TERMINAL_FAILURE_STATUSES = {PipelineStatus.FAILED, PipelineStatus.CANCELED}
+
+
 def _without_skip_ci_bot_pipelines(
     gl: GitLabApi,
     mr: ProjectMergeRequest,
     pipelines: list[Any],
 ) -> list[Any]:
-    """Drop pipelines on bot commits written while omm-pending was on.
+    """Drop no-signal pipelines on bot commits written while omm-pending was on.
+
+    A terminal FAILED/CANCELED row is never dropped: the Jenkins skip path
+    reports skipped builds as SUCCESS, never FAILED, so a terminal failure on
+    a bot commit is always a real CI result and must survive to block or
+    eject the member (APPSRE-15874, the 2026-12-07 red-merge incident).
+    Every other row on an in-window bot commit is skip-ci rebase noise
+    (APPSRE-15342): SKIPPED placeholders, empty push shells, non-terminal
+    rows while a check runs, and SUCCESS artifacts of the skip path -- a
+    skipped build's SUCCESS is not proof a check passed, so it must neither
+    block nor authorize a merge.
 
     Lookup failure keeps the pipelines. Committer alone is not a drop.
     Classification lookups that fail open increment skip_ci_filter_unavailable
@@ -398,10 +415,25 @@ def _without_skip_ci_bot_pipelines(
             continue
         email, committed_at = commit
         if email in emails and _committed_during_label(committed_at, intervals):
+            status = getattr(pipeline, "status", None)
+            if status in _TERMINAL_FAILURE_STATUSES:
+                # Real CI result on a bot commit: must survive so it can
+                # block or eject. Logged for forensics -- the incident's
+                # evidence had to be reconstructed from pipeline history.
+                logging.info([
+                    "omm-group",
+                    "skip-ci-bot-pipeline-kept",
+                    gl.project.name,
+                    mr.iid,
+                    _pipeline_status_label(status),
+                    sha,
+                ])
+                kept.append(pipeline)
+                continue
             dropped.append(sha)
             skip_ci_bot_pipelines_ignored.labels(
                 project_id=mr.target_project_id,
-                status=_pipeline_status_label(getattr(pipeline, "status", None)),
+                status=_pipeline_status_label(status),
             ).inc()
             continue
         kept.append(pipeline)
@@ -791,7 +823,9 @@ def _process_omm_member(
     # Filter pipelines that carry no CI signal:
     # - SKIPPED: placeholder from skip_ci rebase
     # - PUSH: empty 0-job shells from skip_ci rebase (real CI is source=external)
-    # - bot commits written while omm-pending was on: post-19.2 skip-ci Jenkins
+    # - no-signal rows on bot commits written while omm-pending was on:
+    #   post-19.2 skip-ci Jenkins noise -- but terminal FAILED/CANCELED rows
+    #   always survive that filter (APPSRE-15874)
     pipelines = [
         p
         for p in pipelines

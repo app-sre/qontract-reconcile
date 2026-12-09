@@ -5107,9 +5107,17 @@ def test_omm_normal_bot_rebase_failure_ejects_despite_later_skip_ci(
     gl.remove_label.assert_called_once_with(mr, "omm-pending")
 
 
-def test_omm_normal_bot_rebase_success_merges_despite_skip_ci(
+def test_omm_normal_bot_rebase_success_ejects_after_in_window_failure(
     mocker: MockerFixture,
 ) -> None:
+    """A real FAILED on an in-window bot commit is signal, not noise (APPSRE-15874).
+
+    The pre-window bot rebase's real SUCCESS cannot merge the member past a
+    terminal failure that landed on the in-window skip-ci head: the Jenkins
+    skip path reports SUCCESS, never FAILED, so the FAILED row can only be a
+    check that ran. The member is ejected and falls back to the serial queue
+    for a fresh green pipeline.
+    """
     merges, mr, gl = _run_pending_member(
         mocker,
         [
@@ -5124,9 +5132,50 @@ def test_omm_normal_bot_rebase_success_merges_despite_skip_ci(
         sha="skip-sha",
     )
 
-    assert merges == 1
-    mr.merge.assert_called_once()
-    gl.remove_label.assert_not_called()
+    assert merges == 0
+    mr.merge.assert_not_called()
+    gl.remove_label.assert_called_once_with(mr, "omm-pending")
+
+
+def test_omm_member_real_check_failed_on_formation_rebase_does_not_merge(
+    mocker: MockerFixture,
+) -> None:
+    """APPSRE-15874 acceptance: the 2026-12-07 red-merge shape does not merge.
+
+    Incident timeline (gitlab-housekeeping shard logs, APPSRE-15872):
+    17:28:55 omm-group formation rebases the member with skip_ci, creating
+    an in-window bot head; 17:31:27 the real Jenkins check on that push
+    FAILS; 17:31:51 the member gate must not merge on the older skip-ci
+    artifact SUCCESS. The FAILED row is a real CI result -- the Jenkins skip
+    path reports SUCCESS, never FAILED -- and must survive the filter to
+    eject the member.
+    """
+    before = _counter_value(
+        _OPTIMISTIC_MERGE_REJECTED_METRIC, project_id="3", reason="pipeline_failed"
+    )
+    merges, mr, gl = _run_pending_member(
+        mocker,
+        [
+            # Real check on the formation-rebase push: FAILED in-window.
+            _pipeline(PipelineStatus.FAILED, "formation-head"),
+            # Skip-ci artifact from the earlier rebase: SUCCESS pre-window.
+            _pipeline(PipelineStatus.SUCCESS, "skip-artifact"),
+        ],
+        {
+            "formation-head": _commit(_BOT_EMAIL, _DURING_LABEL),
+            "skip-artifact": _commit(_BOT_EMAIL, _BEFORE_LABEL),
+        },
+        _one_group_events(),
+        sha="formation-head",
+    )
+    after = _counter_value(
+        _OPTIMISTIC_MERGE_REJECTED_METRIC, project_id="3", reason="pipeline_failed"
+    )
+
+    assert merges == 0
+    mr.merge.assert_not_called()
+    gl.remove_label.assert_called_once_with(mr, "omm-pending")
+    assert after - before == 1
 
 
 @pytest.mark.parametrize(
@@ -5144,10 +5193,13 @@ def test_omm_member_skip_ci_head_follows_pre_rebase_revision(
 ) -> None:
     """After formation skip-ci rebase, merge follows the admitted SHA's CI.
 
-    Older SUCCESS can sit at pipelines[0] by created_at. That must not merge
-    while the pre-rebase revision is still running or has failed.
+    The head row is a skip-ci SUCCESS artifact: dropped as no-signal, so the
+    head has no usable row and the pre-rebase revision decides. Older SUCCESS
+    can sit at pipelines[0] by created_at. That must not merge while the
+    pre-rebase revision is still running or has failed. A FAILED head row is
+    covered by the in-window-failure ejection tests (APPSRE-15874).
     """
-    skip_ci = _pipeline(PipelineStatus.FAILED, "skip-ci-head")
+    skip_ci = _pipeline(PipelineStatus.SUCCESS, "skip-ci-head")
     old_success = _pipeline(PipelineStatus.SUCCESS, "older-revision")
     tested = _pipeline(tested_status, "tested-head")
     merges, mr, gl = _run_pending_member(
@@ -5175,11 +5227,15 @@ def test_omm_member_skip_ci_head_follows_pre_rebase_revision(
 def test_omm_member_tied_commit_time_does_not_merge_on_older_success(
     mocker: MockerFixture,
 ) -> None:
-    """Same commit second cannot prefer the first SHA. That SHA can be an older SUCCESS."""
+    """Same commit second cannot prefer the first SHA. That SHA can be an older SUCCESS.
+
+    The head row is a skip-ci SUCCESS artifact (dropped as no-signal), so the
+    tied-second judgment runs on the remaining revisions.
+    """
     merges, mr, gl = _run_pending_member(
         mocker,
         [
-            _pipeline(PipelineStatus.FAILED, "skip-ci-head"),
+            _pipeline(PipelineStatus.SUCCESS, "skip-ci-head"),
             _pipeline(PipelineStatus.SUCCESS, "older-revision"),
             _pipeline(PipelineStatus.FAILED, "tested-head"),
         ],
@@ -5200,11 +5256,15 @@ def test_omm_member_tied_commit_time_does_not_merge_on_older_success(
 def test_omm_member_tied_commit_time_merges_when_every_sha_succeeded(
     mocker: MockerFixture,
 ) -> None:
-    """A tied second where every SHA succeeded is still safe to merge."""
+    """A tied second where every SHA succeeded is still safe to merge.
+
+    The head row is a skip-ci SUCCESS artifact (dropped as no-signal), so the
+    tied-second judgment runs on the remaining revisions.
+    """
     merges, mr, gl = _run_pending_member(
         mocker,
         [
-            _pipeline(PipelineStatus.FAILED, "skip-ci-head"),
+            _pipeline(PipelineStatus.SUCCESS, "skip-ci-head"),
             _pipeline(PipelineStatus.SUCCESS, "older-revision"),
             _pipeline(PipelineStatus.SUCCESS, "tested-head"),
         ],
@@ -5268,12 +5328,17 @@ def test_omm_member_skips_merge_when_head_changed_with_only_older_success(
 def test_omm_push_and_bot_committer_filters_both_apply(
     mocker: MockerFixture,
 ) -> None:
-    """source=push is dropped first. A skip-ci external on that SHA is dropped next."""
+    """source=push is dropped first. A skip-ci artifact on that SHA is dropped next.
+
+    A terminal FAILED on the same SHA would survive the bot filter and eject
+    the member (APPSRE-15874); the artifact variant keeps both filters
+    exercised while preserving the noise-drop behavior.
+    """
     merges, mr, _gl = _run_pending_member(
         mocker,
         [
             _pipeline(PipelineStatus.RUNNING, "skip-sha", source="push"),
-            _pipeline(PipelineStatus.FAILED, "skip-sha"),
+            _pipeline(PipelineStatus.SUCCESS, "skip-sha"),
             _pipeline(PipelineStatus.SUCCESS, "human-sha"),
         ],
         {
@@ -5374,11 +5439,16 @@ def test_omm_human_amend_running_stays_active(mocker: MockerFixture) -> None:
 def test_omm_two_skip_ci_shas_merge_on_human_success(
     mocker: MockerFixture,
 ) -> None:
+    """Skip-ci noise rows on two bot SHAs are dropped. The human SUCCESS merges.
+
+    A terminal FAILED on either bot SHA would instead survive the filter and
+    eject the member (APPSRE-15874).
+    """
     merges, mr, _gl = _run_pending_member(
         mocker,
         [
-            _pipeline(PipelineStatus.RUNNING, "skip-2"),
-            _pipeline(PipelineStatus.FAILED, "skip-1"),
+            _pipeline(PipelineStatus.SUCCESS, "skip-2"),
+            _pipeline(PipelineStatus.RUNNING, "skip-1"),
             _pipeline(PipelineStatus.SUCCESS, "human-sha"),
         ],
         {
@@ -5394,15 +5464,15 @@ def test_omm_two_skip_ci_shas_merge_on_human_success(
     mr.merge.assert_called_once()
 
 
-def test_omm_second_group_drops_both_skip_ci_failures(
+def test_omm_second_group_drops_artifacts_from_both_windows(
     mocker: MockerFixture,
 ) -> None:
-    """a1 from group 1 and a2 from group 2 are both ignored. a0 still merges."""
+    """Skip-ci artifacts from group 1 and group 2 are both ignored. a0 still merges."""
     merges, mr, gl = _run_pending_member(
         mocker,
         [
-            _pipeline(PipelineStatus.RUNNING, "a2"),
-            _pipeline(PipelineStatus.FAILED, "a1"),
+            _pipeline(PipelineStatus.SUCCESS, "a2"),
+            _pipeline(PipelineStatus.SUCCESS, "a1"),
             _pipeline(PipelineStatus.SUCCESS, "a0"),
         ],
         {
@@ -5421,6 +5491,40 @@ def test_omm_second_group_drops_both_skip_ci_failures(
     assert merges == 1
     mr.merge.assert_called_once()
     gl.remove_label.assert_not_called()
+
+
+def test_omm_second_group_prior_window_failure_ejects(
+    mocker: MockerFixture,
+) -> None:
+    """A terminal FAILED from a previous group's window is still real CI (APPSRE-15874).
+
+    The omm-pending intervals are permanent label history, so a real failure
+    that landed on a past formation rebase is never aged out as noise. The
+    member is ejected and needs a fresh green pipeline.
+    """
+    merges, mr, gl = _run_pending_member(
+        mocker,
+        [
+            _pipeline(PipelineStatus.SUCCESS, "a2"),
+            _pipeline(PipelineStatus.FAILED, "a1"),
+            _pipeline(PipelineStatus.SUCCESS, "a0"),
+        ],
+        {
+            "a2": _commit(_BOT_EMAIL, _DURING_GROUP2),
+            "a1": _commit(_BOT_EMAIL, _DURING_LABEL),
+            "a0": _commit(_HUMAN_EMAIL, _BEFORE_LABEL),
+        },
+        [
+            _label_event("add", _LABEL_ON),
+            _label_event("remove", _LABEL_OFF),
+            _label_event("add", _GROUP2_ON),
+        ],
+        sha="a2",
+    )
+
+    assert merges == 0
+    mr.merge.assert_not_called()
+    gl.remove_label.assert_called_once_with(mr, "omm-pending")
 
 
 def test_omm_later_pipeline_on_normal_bot_sha_still_ejects(
@@ -5443,11 +5547,16 @@ def test_omm_later_pipeline_on_normal_bot_sha_still_ejects(
     gl.remove_label.assert_called_once_with(mr, "omm-pending")
 
 
-def test_omm_skip_ci_pipeline_created_after_label_removed_still_dropped(
+def test_omm_failed_pipeline_on_closed_window_sha_ejects(
     mocker: MockerFixture,
 ) -> None:
-    """Jenkins may post after the label comes off. The commit time still counts."""
-    merges, mr, _gl = _run_pending_member(
+    """A real FAILED on a closed-window bot commit still ejects (APPSRE-15874).
+
+    Jenkins may post the result after the label comes off; the commit time
+    still classifies the SHA as in-window. Terminal failures survive the
+    filter regardless of when the status arrived.
+    """
+    merges, mr, gl = _run_pending_member(
         mocker,
         [
             _pipeline(PipelineStatus.FAILED, "skip-sha"),
@@ -5464,8 +5573,40 @@ def test_omm_skip_ci_pipeline_created_after_label_removed_still_dropped(
         sha="skip-sha",
     )
 
+    assert merges == 0
+    mr.merge.assert_not_called()
+    gl.remove_label.assert_called_once_with(mr, "omm-pending")
+
+
+def test_omm_artifact_on_closed_window_sha_still_dropped(
+    mocker: MockerFixture,
+) -> None:
+    """A skip-ci artifact posted after the label comes off is still dropped.
+
+    The commit time still counts for classification: the artifact SUCCESS on
+    the in-window bot SHA carries no signal and must not block the older real
+    SUCCESS from merging.
+    """
+    merges, mr, gl = _run_pending_member(
+        mocker,
+        [
+            _pipeline(PipelineStatus.SUCCESS, "skip-sha"),
+            _pipeline(PipelineStatus.SUCCESS, "a0"),
+        ],
+        {
+            "skip-sha": _commit(_BOT_EMAIL, _DURING_LABEL),
+            "a0": _commit(_HUMAN_EMAIL, _BEFORE_LABEL),
+        },
+        [
+            _label_event("add", _LABEL_ON),
+            _label_event("remove", _LABEL_OFF),
+        ],
+        sha="skip-sha",
+    )
+
     assert merges == 1
     mr.merge.assert_called_once()
+    gl.remove_label.assert_not_called()
 
 
 def test_omm_member_skip_ci_same_second_as_fractional_label_add_merges(
@@ -5705,7 +5846,12 @@ def test_skip_ci_filter_label_never_on_is_not_fail_open() -> None:
 
 
 def test_skip_ci_dropped_pipeline_increments_ignored_counter() -> None:
-    """Each dropped bot pipeline counts once with its pipeline status."""
+    """Each dropped bot pipeline counts once with its pipeline status.
+
+    Terminal failures survive the filter and are not counted as ignored
+    (APPSRE-15874); the non-terminal RUNNING row is still dropped and
+    counted as skip-ci noise.
+    """
     mr = _make_merge_mr(11, ["approved", "omm-pending"], sha="skip-sha")
     gl = _make_omm_gl()
     _arm_skip_ci_lookups(
@@ -5737,12 +5883,111 @@ def test_skip_ci_dropped_pipeline_increments_ignored_counter() -> None:
     after = _status_counts()
     fail_open_after = _counter_total(_SKIP_CI_FILTER_UNAVAILABLE_METRIC)
 
-    assert [p.sha for p in kept] == ["normal-sha"]
-    assert after["failed"] - before["failed"] == 1
+    assert [p.sha for p in kept] == ["skip-sha", "normal-sha"]
+    assert after["failed"] == before["failed"]
     assert after["running"] - before["running"] == 1
     assert after["success"] == before["success"]
     # A successful classification must not look like a fail-open.
     assert fail_open_after == fail_open_before
+
+
+@pytest.mark.parametrize(
+    "status",
+    [PipelineStatus.FAILED, PipelineStatus.CANCELED],
+    ids=["failed", "canceled"],
+)
+def test_skip_ci_filter_keeps_terminal_failures_on_in_window_bot_commits(
+    status: str,
+) -> None:
+    """A terminal FAILED/CANCELED on an in-window bot commit survives (APPSRE-15874).
+
+    The Jenkins skip path reports skipped builds as SUCCESS, never FAILED,
+    so these rows are always real CI results: they must reach the merge
+    gates to block or eject. This is the 2026-12-07 red-merge shape.
+    """
+    mr = _make_merge_mr(11, ["approved", "omm-pending"], sha="skip-sha")
+    gl = _make_omm_gl()
+    _arm_skip_ci_lookups(
+        gl,
+        {
+            "skip-sha": _commit(_BOT_EMAIL, _DURING_LABEL),
+            "human-sha": _commit(_HUMAN_EMAIL, _BEFORE_LABEL),
+        },
+        _one_group_events(),
+    )
+    pipelines = [
+        _pipeline(status, "skip-sha"),
+        _pipeline(PipelineStatus.SUCCESS, "human-sha"),
+    ]
+
+    before = _counter_value(
+        _SKIP_CI_BOT_IGNORED_METRIC, project_id="3", status="failed"
+    )
+    kept = _without_skip_ci_bot_pipelines(gl, mr, pipelines)
+
+    assert kept == pipelines
+    assert _counter_value(
+        _SKIP_CI_BOT_IGNORED_METRIC, project_id="3", status="failed"
+    ) == before
+
+
+def test_skip_ci_filter_drops_success_artifact_in_window() -> None:
+    """A SUCCESS on an in-window bot commit is a skip artifact: dropped.
+
+    A skipped build's SUCCESS is not proof a check passed, so it must
+    neither block nor authorize. Real-pass authorization stays with the
+    pre-rebase revision.
+    """
+    mr = _make_merge_mr(11, ["approved", "omm-pending"], sha="skip-sha")
+    gl = _make_omm_gl()
+    _arm_skip_ci_lookups(
+        gl,
+        {
+            "skip-sha": _commit(_BOT_EMAIL, _DURING_LABEL),
+            "human-sha": _commit(_HUMAN_EMAIL, _BEFORE_LABEL),
+        },
+        _one_group_events(),
+    )
+    pipelines = [
+        _pipeline(PipelineStatus.SUCCESS, "skip-sha"),
+        _pipeline(PipelineStatus.SUCCESS, "human-sha"),
+    ]
+
+    before = _counter_value(
+        _SKIP_CI_BOT_IGNORED_METRIC, project_id="3", status="success"
+    )
+    kept = _without_skip_ci_bot_pipelines(gl, mr, pipelines)
+
+    assert [p.sha for p in kept] == ["human-sha"]
+    assert _counter_value(
+        _SKIP_CI_BOT_IGNORED_METRIC, project_id="3", status="success"
+    ) - before == 1
+
+
+def test_skip_ci_filter_drops_push_shell_in_window() -> None:
+    """Empty push shells on in-window bot commits stay dropped (any status).
+
+    The OMM call sites pre-filter push rows, but the serial path does not,
+    so the filter must remain safe to call with them.
+    """
+    mr = _make_merge_mr(11, ["approved", "omm-pending"], sha="skip-sha")
+    gl = _make_omm_gl()
+    _arm_skip_ci_lookups(
+        gl,
+        {
+            "skip-sha": _commit(_BOT_EMAIL, _DURING_LABEL),
+            "human-sha": _commit(_HUMAN_EMAIL, _BEFORE_LABEL),
+        },
+        _one_group_events(),
+    )
+    pipelines = [
+        _pipeline(PipelineStatus.RUNNING, "skip-sha", source="push"),
+        _pipeline(PipelineStatus.SUCCESS, "human-sha"),
+    ]
+
+    kept = _without_skip_ci_bot_pipelines(gl, mr, pipelines)
+
+    assert [p.sha for p in kept] == ["human-sha"]
 
 
 def _form_gl() -> Mock:
@@ -5930,7 +6175,38 @@ def test_form_omm_group_admits_once_normal_bot_pipeline_exists() -> None:
     assert candidates == [mr]
 
 
-def test_form_omm_group_admits_on_older_success_when_skip_ci_failed() -> None:
+def test_form_omm_group_admits_on_older_success_when_skip_ci_artifact() -> None:
+    """A skip-ci SUCCESS artifact on the head is no-signal: older success admits."""
+    mr = _make_merge_mr(11, ["approved", "tenant-bar"], sha="a1", source_project_id=99)
+    fresh = Mock()
+    fresh.rebase_in_progress = False
+    fresh.sha = "a1"
+    fresh.source_project_id = 99
+    mocked_gl = _form_gl()
+    mocked_gl.get_merge_request_pipelines.return_value = [
+        _pipeline(PipelineStatus.SUCCESS, "a1"),
+        _pipeline(PipelineStatus.SUCCESS, "a0"),
+    ]
+    mocked_gl.get_merge_request.return_value = fresh
+    _arm_skip_ci_lookups(
+        mocked_gl,
+        {
+            "a1": _commit(_BOT_EMAIL, _DURING_LABEL),
+            "a0": _commit(_HUMAN_EMAIL, _BEFORE_LABEL),
+        },
+        [
+            _label_event("add", _LABEL_ON),
+            _label_event("remove", _LABEL_OFF),
+        ],
+    )
+
+    candidates = form_omm_group(mocked_gl, [_make_merge_item(mr)], set())
+
+    assert candidates == [mr]
+
+
+def test_form_omm_group_rejects_when_skip_ci_head_failed() -> None:
+    """A terminal FAILED on an in-window bot head is real CI: not admitted (APPSRE-15874)."""
     mr = _make_merge_mr(11, ["approved", "tenant-bar"], sha="a1", source_project_id=99)
     fresh = Mock()
     fresh.rebase_in_progress = False
@@ -5956,7 +6232,7 @@ def test_form_omm_group_admits_on_older_success_when_skip_ci_failed() -> None:
 
     candidates = form_omm_group(mocked_gl, [_make_merge_item(mr)], set())
 
-    assert candidates == [mr]
+    assert candidates == []
 
 
 def test_form_omm_group_admits_skip_ci_same_second_as_fractional_label_add() -> None:
@@ -6094,9 +6370,14 @@ def test_serial_merge_skips_when_bot_email_unconfigured(
     fresh.merge.assert_not_called()
 
 
-def test_serial_merge_drops_failed_skip_ci_and_merges_older_success(
+def test_serial_merge_in_window_bot_failure_blocks_merge(
     mocker: MockerFixture,
 ) -> None:
+    """A terminal FAILED on an in-window bot commit blocks the serial merge (APPSRE-15874).
+
+    The MR needs a fresh green pipeline (a normal rebase) before it can merge;
+    the older human SUCCESS must not merge it past the real failure.
+    """
     mr = _make_merge_mr(10, ["approved", "tenant-foo"], sha="a1", source_project_id=99)
     mocker.patch(
         "reconcile.gitlab_housekeeping.integration.preprocess_merge_requests",
@@ -6122,6 +6403,70 @@ def test_serial_merge_drops_failed_skip_ci_and_merges_older_success(
     mocked_gl.project = project
     mocked_gl.get_merge_request_pipelines.return_value = [
         _pipeline(PipelineStatus.FAILED, "a1"),
+        _pipeline(PipelineStatus.SUCCESS, "a0"),
+    ]
+    mocked_gl.get_merge_request.return_value = mr
+    _arm_skip_ci_lookups(
+        mocked_gl,
+        {
+            "a1": _commit(_BOT_EMAIL, _DURING_LABEL),
+            "a0": _commit(_HUMAN_EMAIL, _BEFORE_LABEL),
+        },
+        [
+            _label_event("add", _LABEL_ON),
+            _label_event("remove", _LABEL_OFF),
+        ],
+    )
+
+    gl_h.merge_merge_requests(
+        dry_run=False,
+        gl=mocked_gl,
+        project_merge_requests=[],
+        reload_toggle=gl_h.ReloadToggle(reload=False),
+        merge_limit=10,
+        rebase=True,
+        app_sre_usernames=set(),
+        state=create_autospec(State),
+        multi_merge=False,
+        pipeline_cache={},
+    )
+
+    mr.merge.assert_not_called()
+
+
+def test_serial_merge_drops_skip_ci_artifact_and_merges_older_success(
+    mocker: MockerFixture,
+) -> None:
+    """A skip-ci SUCCESS artifact on an in-window bot SHA is dropped as no-signal.
+
+    The older real SUCCESS still merges the MR: artifacts must neither block
+    nor authorize, and here the authorization comes from the real row.
+    """
+    mr = _make_merge_mr(10, ["approved", "tenant-foo"], sha="a1", source_project_id=99)
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.integration.preprocess_merge_requests",
+        return_value=[_make_merge_item(mr)],
+    )
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.integration.is_rebased",
+        return_value=True,
+    )
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.integration.get_omm_group_lead",
+        return_value=None,
+    )
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.integration.get_omm_pending_mrs",
+        return_value=[],
+    )
+    mocked_gl = create_autospec(GitLabApi)
+    project = create_autospec(Project)
+    project.id = "proj-1"
+    project.name = "test-project"
+    project.squash_option = "never"
+    mocked_gl.project = project
+    mocked_gl.get_merge_request_pipelines.return_value = [
+        _pipeline(PipelineStatus.SUCCESS, "a1"),
         _pipeline(PipelineStatus.SUCCESS, "a0"),
     ]
     mocked_gl.get_merge_request.return_value = mr
@@ -6379,7 +6724,12 @@ def test_serial_merge_pins_sha_from_fresh_mr(mocker: MockerFixture) -> None:
 def test_serial_merge_refetches_cache_when_skip_ci_filter_exposes_success(
     mocker: MockerFixture,
 ) -> None:
-    """Cached skip-ci failure plus older SUCCESS must refetch before merge."""
+    """Cached skip-ci artifact plus older SUCCESS must refetch before merge.
+
+    The cached list's in-window bot row is a no-signal artifact (dropped),
+    exposing the older SUCCESS and triggering the stale-cache refetch. The
+    refetched list carries a real human FAILED, which must block the merge.
+    """
     mr = _make_merge_mr(10, ["approved", "tenant-foo"], sha="a1", source_project_id=99)
     mocker.patch(
         "reconcile.gitlab_housekeeping.integration.preprocess_merge_requests",
@@ -6404,7 +6754,7 @@ def test_serial_merge_refetches_cache_when_skip_ci_filter_exposes_success(
     project.squash_option = "never"
     mocked_gl.project = project
     cached = [
-        _pipeline(PipelineStatus.FAILED, "a1"),
+        _pipeline(PipelineStatus.SUCCESS, "a1"),
         _pipeline(PipelineStatus.SUCCESS, "a0"),
     ]
     mocked_gl.get_merge_request_pipelines.return_value = [

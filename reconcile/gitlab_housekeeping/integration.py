@@ -310,8 +310,10 @@ def merge_merge_requests(
                         pipelines=timed_out_pipelines,
                     )
             kept = [p for p in raw if p.status != PipelineStatus.SKIPPED]
-            # Same skip-ci drop as OMM. After a group expires, a failed
-            # pipeline on a skip-ci SHA must not block older success.
+            # Same skip-ci drop as OMM: no-signal rows on in-window bot
+            # commits are removed, but terminal FAILED/CANCELED survive and
+            # block the merge until a newer green pipeline exists
+            # (APPSRE-15874).
             return _without_skip_ci_bot_pipelines(gl, current_mr, kept)
 
         pipelines = _usable_pipelines(pipelines, mr)
