@@ -3,14 +3,19 @@
 import json
 import threading
 from collections.abc import Callable, Generator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 import redis.exceptions
+from cachetools import TTLCache
 from pydantic import BaseModel
+from pytest_mock import MockerFixture
+from redis import Redis
 
+from qontract_api.cache import factory
 from qontract_api.cache.base import CacheBackend
 
 
@@ -362,7 +367,81 @@ def test_custom_serializer_deserializer() -> None:
     assert result.value == value
 
 
+def test_get_obj_survives_concurrent_memory_cache_clear(
+    cache: ConcreteCacheBackend,
+) -> None:
+    """A memory hit must complete before another thread can clear its entry."""
+    read_started = threading.Event()
+    cache_cleared = threading.Event()
+
+    def timer() -> float:
+        if threading.current_thread() is not threading.main_thread():
+            read_started.set()
+            # Let the clear overlap the lookup if the memory cache is unlocked.
+            cache_cleared.wait(timeout=1)
+        return 0.0
+
+    cache._memory_cache = TTLCache(maxsize=10, ttl=60, timer=timer)
+    model = SampleModel(name="test", value=42)
+    cache.set_obj("key", model)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        read = executor.submit(cache.get_obj, "key", SampleModel)
+        assert read_started.wait(timeout=5)
+        cache.clear_memory_cache()
+        cache_cleared.set()
+        assert read.result(timeout=5) is model
+
+    assert cache.get_obj("key", SampleModel) == model
+
+
 # Singleton Pattern Tests
+
+
+@pytest.fixture
+def redis_factory(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
+    """Isolate the Redis singleton and use a URL with no option overrides."""
+    monkeypatch.setattr(factory.settings, "cache_backend", "redis")
+    monkeypatch.setattr(
+        factory.settings, "cache_broker_url", "redis://localhost:6379/0"
+    )
+    CacheBackend.reset_singleton("redis")
+    yield
+    CacheBackend.reset_singleton("redis")
+
+
+def test_get_cache_creates_one_redis_client_per_singleton(
+    redis_factory: None, mocker: MockerFixture
+) -> None:
+    """Share one pool across concurrent first calls and later calls."""
+    from_url = mocker.spy(Redis, "from_url")
+    callers = threading.Barrier(4)
+
+    def get_shared_cache() -> CacheBackend:
+        callers.wait(timeout=5)
+        return factory.get_cache()
+
+    with ThreadPoolExecutor(max_workers=callers.parties) as executor:
+        futures = [executor.submit(get_shared_cache) for _ in range(callers.parties)]
+        caches = [future.result(timeout=5) for future in futures]
+
+    assert all(cache is caches[0] for cache in caches)
+    assert factory.get_cache() is caches[0]
+    from_url.assert_called_once()
+
+    CacheBackend.reset_singleton("redis")
+    assert factory.get_cache() is not caches[0]
+    assert from_url.call_count == 2
+
+
+@pytest.mark.usefixtures("redis_factory")
+def test_get_cache_configures_redis_socket_options() -> None:
+    """Configure the real connection pool without opening a Redis connection."""
+    options = factory.get_cache().client.connection_pool.connection_kwargs
+
+    assert options["socket_connect_timeout"] == 5
+    assert options["socket_timeout"] == 5
+    assert options["health_check_interval"] == 30
 
 
 def test_get_instance_returns_singleton() -> None:
