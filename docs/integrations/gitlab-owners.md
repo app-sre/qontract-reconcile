@@ -178,7 +178,7 @@ cutover.
 
 #### Legacy serialization
 
-The legacy integration ran as a single-replica Deployment. [run_integration.py](https://github.com/app-sre/qontract-reconcile/blob/62f2504678156ed2a18d764a527cea2607700a4c/reconcile/run_integration.py)
+The legacy integration ran as a single-replica Deployment. [run_integration.py](https://github.com/app-sre/qontract-reconcile/blob/master/reconcile/run_integration.py)
 called the integration, waited for the run to finish, slept for
 `sleepDurationSecs`, then started the next run. The app-interface definition
 uses a post-run sleep, currently 120 seconds in production and 600 seconds in
@@ -186,9 +186,9 @@ stage. A long run therefore delayed the next start instead of overlapping with
 it.
 
 The legacy client selected one GitLab instance and filtered code components to
-that instance in [queries.py](https://github.com/app-sre/qontract-reconcile/blob/62f2504678156ed2a18d764a527cea2607700a4c/reconcile/queries.py).
+that instance in [queries.py](https://github.com/app-sre/qontract-reconcile/blob/master/reconcile/queries.py).
 It had no Redis task lock and no task deduplication. Within one run,
-[gitlab_owners.py](https://github.com/app-sre/qontract-reconcile/blob/62f2504678156ed2a18d764a527cea2607700a4c/reconcile/gitlab_owners.py)
+[gitlab_owners.py](https://github.com/app-sre/qontract-reconcile/blob/master/reconcile/gitlab_owners.py)
 processed repositories with a 10-thread pool.
 
 #### Current qontract-api serialization
@@ -298,7 +298,7 @@ members.
 
 * Server: [gitlab_owners](../../qontract_api/qontract_api/integrations/gitlab_owners/)
 * Client: [gitlab_owners_api.py](../../reconcile/gitlab_owners_api.py)
-* Legacy: [gitlab_owners.py](https://github.com/app-sre/qontract-reconcile/blob/62f2504678156ed2a18d764a527cea2607700a4c/reconcile/gitlab_owners.py)
+* Legacy: [gitlab_owners.py](https://github.com/app-sre/qontract-reconcile/blob/master/reconcile/gitlab_owners.py)
 
 ### External
 

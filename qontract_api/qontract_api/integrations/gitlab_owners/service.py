@@ -305,9 +305,11 @@ class GitlabOwnersService:
         )
 
         if approved:
-            # The legacy integration removed stale reports even when the MR
-            # became approved in the same cycle. Keep that behaviour, but do
-            # not post a new report for an approved MR.
+            # Legacy removed stale reports only when approved but unreviewed
+            # (non-empty report). We extend that to all approved MRs, which is
+            # better but causes a one-time cleanup of stale reports at cutover
+            # for MRs that are already fully approved and reviewed. Do not post
+            # a new report for an approved MR.
             stale_deletions = self._stale_report_deletions(
                 merge_request,
                 notes,
