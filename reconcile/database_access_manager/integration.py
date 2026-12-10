@@ -6,7 +6,7 @@ import json
 import logging
 import re
 from pathlib import Path
-from random import choices
+from secrets import choice
 from string import (
     ascii_letters,
     digits,
@@ -117,7 +117,9 @@ def _render_sql(template_name: str, **params: str) -> str:
 
 
 def _generate_password() -> str:
-    return "".join(choices(ascii_letters + digits, k=32))
+    # credential material: secrets.choice is the cryptographic RNG;
+    # random.choices is predictable and must not be used here
+    return "".join(choice(ascii_letters + digits) for _ in range(32))
 
 
 def _generated_username(role: str, state_key: str) -> str:
