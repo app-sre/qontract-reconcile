@@ -22,6 +22,8 @@ from gitlab import (
     Gitlab,
     GitlabCreateError,
     GitlabGetError,
+    GitlabListError,
+    GitlabOperationError,
 )
 from gitlab.const import (
     DEVELOPER_ACCESS,
@@ -83,6 +85,10 @@ def ensure_branch_prefix(branch_name: str) -> str:
     if branch_name.startswith(BRANCH_NAME_PREFIX):
         return branch_name
     return f"{BRANCH_NAME_PREFIX}{branch_name}"
+
+
+class PermanentProjectHookLookupError(GitlabOperationError):
+    """A project hook lookup that cannot be fixed by retrying."""
 
 
 class MRState:
@@ -605,6 +611,28 @@ class GitLabApi:
     ) -> None:
         merge_request.notes.create({"body": body})
 
+    def upsert_merge_request_comment(
+        self, merge_request: ProjectMergeRequest, header: str, body: str
+    ) -> None:
+        """Edit the oldest matching note authored by the authenticated user."""
+        existing = min(
+            (
+                comment
+                for comment in self.get_merge_request_comments(merge_request)
+                if comment.note is not None
+                and comment.username == self.user.username
+                and comment.body.partition("\n")[0] == header
+            ),
+            key=attrgetter("created_at", "id"),
+            default=None,
+        )
+        body = body.rstrip()
+        if existing is None:
+            self.add_comment_to_merge_request(merge_request, body)
+        elif existing.body != body and existing.note is not None:
+            existing.note.body = body
+            existing.note.save()
+
     def create_label(self, label_text: str, label_color: str) -> None:
         self.project.labels.create({"name": label_text, "color": label_color})
 
@@ -682,12 +710,22 @@ class GitLabApi:
             return None
         return user[0]
 
-    @retry()
+    @retry(no_retry_exceptions=(PermanentProjectHookLookupError,))
     def get_project_hooks(self, repo_url: str) -> list[ProjectHook]:
-        p = self.get_project(repo_url)
-        if p is None:
-            return []
-        return p.hooks.list(per_page=100, get_all=True)
+        repo = repo_url.removeprefix(self.server).strip("/")
+        # A failed project lookup must not look like an empty hook list: callers
+        # would create every desired hook again during a GitLab API outage.
+        try:
+            p = self.gl.projects.get(repo)
+            return p.hooks.list(per_page=100, get_all=True)
+        except (GitlabGetError, GitlabListError) as e:
+            if e.response_code not in {403, 404}:
+                raise
+            raise PermanentProjectHookLookupError(
+                e.error_message,
+                response_code=e.response_code,
+                response_body=e.response_body,
+            ) from e
 
     def create_project_hook(self, repo_url: str, data: Mapping) -> None:
         p = self.get_project(repo_url)

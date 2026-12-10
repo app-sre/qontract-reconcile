@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, cast
 
 import pytest
+from gitlab.exceptions import GitlabUpdateError
 
+from reconcile.change_owners import change_owners
 from reconcile.change_owners.approver import Approver
 from reconcile.change_owners.bundle import BundleFileType, FileRef
 from reconcile.change_owners.change_owners import (
@@ -15,12 +18,17 @@ from reconcile.change_owners.change_types import (
     ChangeTypeContext,
     DiffCoverage,
 )
-from reconcile.change_owners.decision import ChangeDecision, DecisionCommand
+from reconcile.change_owners.decision import ChangeDecision, Decision, DecisionCommand
 from reconcile.test.change_owners.fixtures import (
+    build_bundle_datafile_change,
     change_type_to_processor,
 )
+from reconcile.utils.mr.labels import RESTRICTED
 
 if TYPE_CHECKING:
+    from pathlib import Path
+    from unittest.mock import MagicMock
+
     from pytest_mock import MockerFixture
 
     from reconcile.change_owners.changes import BundleFileChange
@@ -153,6 +161,147 @@ def test_assert_restrictive_ok_to_test(
     )
 
 
+@pytest.fixture
+def change_owners_gitlab(mocker: MockerFixture) -> MagicMock:
+    mocker.patch.object(change_owners, "gql")
+    mocker.patch.object(change_owners, "fetch_change_type_processors", return_value=[])
+    mocker.patch.object(change_owners, "validate_self_service_roles")
+    mocker.patch.object(change_owners, "cover_changes")
+    gl = mocker.patch.object(
+        change_owners, "init_gitlab"
+    ).return_value.__enter__.return_value
+    gl.get_merge_request.return_value.labels = []
+    gl.get_app_sre_group_users.return_value = []
+    gl.get_merge_request_comments.return_value = []
+    gl.get_merge_request_author_username.return_value = "foo"
+    gl.user.username = "bot"
+    return gl
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("admitted", [True, False])
+@pytest.mark.parametrize("report_writable", [True, False])
+def test_run_preserves_admission_when_writing_report(
+    mocker: MockerFixture,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    change_owners_gitlab: MagicMock,
+    restrictive_type: ChangeTypeV1,
+    dry_run: bool,
+    admitted: bool,
+    report_writable: bool,
+) -> None:
+    change = build_bundle_datafile_change(
+        path="/somepath.yml",
+        schema="/myschema.yml",
+        old_content={"foo": "bar"},
+        new_content={"foo": "baz"},
+    )
+    assert change is not None
+    change.diff_coverage[0].coverage.append(
+        ChangeTypeContext(
+            change_type_processor=change_type_to_processor(restrictive_type),
+            context="restricted",
+            origin=restrictive_type.name,
+            context_file=change.fileref,
+            approvers=[Approver(org_username="foo")],
+        )
+    )
+
+    mocker.patch.object(change_owners, "fetch_bundle_changes", return_value=[change])
+    gl = change_owners_gitlab
+    gl.get_merge_request_author_username.return_value = "foo" if admitted else "baz"
+
+    report_file = (tmp_path if report_writable else tmp_path / "missing") / "report.md"
+    expected_exit = (
+        nullcontext()
+        if admitted and report_writable
+        else pytest.raises(SystemExit, match="^1$")
+    )
+    with expected_exit:
+        change_owners.run(
+            dry_run=dry_run,
+            gitlab_project_id="1",
+            gitlab_merge_request_id=2,
+            comparison_sha="comparison",
+            change_type_processing_mode=change_owners.CHANGE_TYPE_PROCESSING_MODE_AUTHORITATIVE,
+            mr_management_enabled=True,
+            mr_report_file=str(report_file),
+        )
+
+    gl.set_labels_on_merge_request.assert_called_once()
+    _, labels = gl.set_labels_on_merge_request.call_args.args
+    assert (RESTRICTED in labels) is not admitted
+    gl.upsert_merge_request_comment.assert_not_called()
+    assert report_file.exists() is report_writable
+    if report_writable:
+        report = report_file.read_text(encoding="utf-8")
+        assert ("Approval Required" in report) is not admitted
+    assert ("Could not write coverage report" in caplog.text) is not report_writable
+    assert ("Change not admitted" in caplog.text) is not admitted
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_run_rejects_report_file_without_mr_management(
+    mocker: MockerFixture,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    change_owners_gitlab: MagicMock,
+    dry_run: bool,
+) -> None:
+    mocker.patch.object(change_owners, "fetch_bundle_changes", return_value=[])
+    report_file = tmp_path / "report.md"
+
+    with pytest.raises(SystemExit, match="^1$"):
+        change_owners.run(
+            dry_run=dry_run,
+            gitlab_project_id="1",
+            gitlab_merge_request_id=2,
+            comparison_sha="comparison",
+            change_type_processing_mode=change_owners.CHANGE_TYPE_PROCESSING_MODE_AUTHORITATIVE,
+            mr_management_enabled=False,
+            mr_report_file=str(report_file),
+        )
+
+    assert "--mr-report-file requires --mr-management" in caplog.text
+    change_owners_gitlab.get_merge_request.assert_not_called()
+    assert not report_file.exists()
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("report_requested", [True, False])
+def test_run_label_update_failure(
+    mocker: MockerFixture,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    change_owners_gitlab: MagicMock,
+    dry_run: bool,
+    report_requested: bool,
+) -> None:
+    mocker.patch.object(change_owners, "fetch_bundle_changes", return_value=[])
+    change_owners_gitlab.set_labels_on_merge_request.side_effect = GitlabUpdateError(
+        "label update failed"
+    )
+    report_file = tmp_path / "report.md"
+    expected_exit = (
+        pytest.raises(SystemExit, match="^1$") if report_requested else nullcontext()
+    )
+    with expected_exit:
+        change_owners.run(
+            dry_run=dry_run,
+            gitlab_project_id="1",
+            gitlab_merge_request_id=2,
+            comparison_sha="comparison",
+            change_type_processing_mode=change_owners.CHANGE_TYPE_PROCESSING_MODE_AUTHORITATIVE,
+            mr_management_enabled=True,
+            mr_report_file=str(report_file) if report_requested else None,
+        )
+
+    change_owners_gitlab.set_labels_on_merge_request.assert_called_once()
+    assert "label update failed" in caplog.text
+    assert not report_file.exists()
+
+
 #
 # self-service portion approval tests
 #
@@ -202,6 +351,58 @@ def _change_decision(
         else []
     )
     return _decision_with_coverage(mocker, coverage)
+
+
+@pytest.mark.parametrize("admitted", [True, False])
+def test_coverage_report_separates_pending_and_approved_changes(
+    mocker: MockerFixture, admitted: bool
+) -> None:
+    change = build_bundle_datafile_change(
+        path="/test/report.yml",
+        schema="/myschema.yml",
+        old_content={"pending_field": 0, "approved_field": 0, "held_field": 0},
+        new_content={"pending_field": 1, "approved_field": 1, "held_field": 1},
+    )
+    assert change is not None
+    context = _context(mocker, name="test role", approvers=["alice"])
+    decisions = {
+        coverage.diff.path_str(): ChangeDecision(
+            file=change.fileref,
+            diff=coverage.diff,
+            coverage=[context],
+        )
+        for coverage in change.diff_coverage
+    }
+    approval = Decision(approver_name="alice", command=DecisionCommand.APPROVED)
+    decisions["approved_field"].apply_decision(context, approval)
+    decisions["held_field"].apply_decision(context, approval)
+    decisions["held_field"].apply_context_decision(
+        context.context, DecisionCommand.HOLD
+    )
+
+    report = change_owners.build_coverage_report(
+        self_serviceable=True,
+        self_service_portion_approved=False,
+        change_decisions=list(decisions.values()),
+        change_admitted=admitted,
+        authoritative=True,
+        self_service_approved=False,
+    )
+    pending, _, approved = report.partition("## Approved changes\n")
+    assert "## Pending changes" in pending
+    assert "pending_field" in pending
+    assert "held_field" in pending
+    if admitted:
+        assert "approved_field" not in pending
+        assert "| hold " in pending
+        assert "approved_field" in approved
+        assert "approved by `alice`" in approved
+        assert "pending_field" not in approved
+        assert "held_field" not in approved
+    else:
+        assert "approved_field" in pending
+        assert "| restricted " in pending
+        assert not approved
 
 
 def test_self_service_portion_approved_no_covered_changes(
@@ -450,7 +651,11 @@ def test_status_message_not_admitted_takes_priority() -> None:
     assert "/ok-to-test" in message
 
 
-def test_status_message_self_serviceable() -> None:
+@pytest.mark.parametrize(
+    ("approved", "heading"),
+    [(False, "Ready for Review"), (True, "Self-Service Approved")],
+)
+def test_status_message_self_serviceable(approved: bool, heading: str) -> None:
     message = build_status_message(
         self_serviceable=True,
         self_service_portion_approved=True,
@@ -458,8 +663,9 @@ def test_status_message_self_serviceable() -> None:
         change_admitted=True,
         approver_reachability=set(),
         supported_commands=[],
+        self_service_approved=approved,
     )
-    assert "Ready for Review" in message
+    assert heading in message
 
 
 def test_status_message_pending_self_service_approval() -> None:

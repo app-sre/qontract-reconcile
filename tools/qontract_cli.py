@@ -4173,6 +4173,7 @@ def sre_checkpoint_metadata(
 @click.option(
     "--vault-secret-version",
     help="Optionally also specify the secret's version",
+    type=int,
     default=-1,
 )
 @click.option("--file-path", help="Local file path to the secret")
@@ -4190,7 +4191,7 @@ def sre_checkpoint_metadata(
 )
 def gpg_encrypt(
     vault_path: str,
-    vault_secret_version: str,
+    vault_secret_version: int,
     file_path: str,
     openshift_path: str,
     output: str,
@@ -4205,7 +4206,7 @@ def gpg_encrypt(
     return GPGEncryptCommand.create(
         command_data=GPGEncryptCommandData(
             vault_secret_path=vault_path,
-            vault_secret_version=int(vault_secret_version),
+            vault_secret_version=vault_secret_version,
             secret_file_path=file_path,
             openshift_path=openshift_path,
             output=output,

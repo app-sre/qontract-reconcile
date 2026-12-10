@@ -3802,6 +3802,11 @@ def integrations_manager(
     default=bool(os.environ.get("MR_MANAGEMENT")),
     help="Manage MR labels and comments (default to false)",
 )
+@click.option(
+    "--mr-report-file",
+    type=click.Path(dir_okay=False),
+    help="With --mr-management, write the coverage report to this file for CI to publish.",
+)
 @click.pass_context
 def change_owners(
     ctx: click.Context,
@@ -3810,6 +3815,7 @@ def change_owners(
     comparison_sha: str | None,
     change_type_processing_mode: str,
     mr_management: bool,
+    mr_report_file: str | None,
 ) -> None:
     import reconcile.change_owners.change_owners
 
@@ -3821,6 +3827,7 @@ def change_owners(
         comparison_sha,
         change_type_processing_mode,
         mr_management,
+        mr_report_file,
     )
 
 

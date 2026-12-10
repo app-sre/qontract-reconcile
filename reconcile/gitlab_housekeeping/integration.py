@@ -21,6 +21,8 @@ from reconcile.gitlab_housekeeping.helpers import (
     clean_pipelines,
     get_timed_out_pipelines,
     gitlab_token_expiration,
+    init_optimistic_merge_rejection_metrics,
+    init_skip_ci_metrics,
     is_rebased,
     merge_batch_size_histogram,
     merge_requests_error,
@@ -495,6 +497,11 @@ def run(dry_run: bool, wait_for_pipeline: bool) -> None:
         with GitLabApi(
             instance, project_url=project_url, secret_reader=secret_reader
         ) as gl:
+            # Pre-create the skip-CI labeled series at 0 so the first scrape
+            # after a deploy/restart does not miss one-off events. Each shard
+            # initializes only its own projects.
+            init_skip_ci_metrics(gl.project.id)
+            init_optimistic_merge_rejection_metrics(gl.project.id)
             if not app_sre_usernames:
                 app_sre_usernames = get_app_sre_usernames(gl)
             issues = gl.get_issues(state=MRState.OPENED)
