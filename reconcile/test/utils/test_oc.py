@@ -3,17 +3,26 @@ from __future__ import annotations
 import logging
 import os
 from subprocess import CompletedProcess
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, NotRequired, TypedDict, cast
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
 import pytest
+import urllib3.util.retry
+from kubernetes.client import ApiClient, Configuration
+from kubernetes.client.exceptions import ApiException
 from kubernetes.dynamic import Resource
-from kubernetes.dynamic.exceptions import ResourceNotFoundError
+from kubernetes.dynamic.exceptions import (
+    BadRequestError,
+    ForbiddenError,
+    ResourceNotFoundError,
+)
 
 import reconcile.utils.oc
 from reconcile.utils.oc import (
     GET_REPLICASET_MAX_ATTEMPTS,
+    K8S_API_RETRY,
     LABEL_MAX_KEY_NAME_LENGTH,
     LABEL_MAX_KEY_PREFIX_LENGTH,
     LABEL_MAX_VALUE_LENGTH,
@@ -37,6 +46,7 @@ from reconcile.utils.secret_reader import (
 )
 
 if TYPE_CHECKING:
+    from pytest_httpserver import HTTPServer
     from pytest_mock import MockerFixture
 
 
@@ -1497,6 +1507,218 @@ def test_oc_native_get_all(oc_native: OCNative) -> None:
     oc_native.client.resources.get.return_value.get.assert_called_once_with(
         _request_timeout=60,
     )
+
+
+def _make_dynamic_error(
+    exc_cls: type[Exception], status: int, reason: str
+) -> Exception:
+    return exc_cls(ApiException(status=status, reason=reason))
+
+
+def _make_test_api_client(base_url: str) -> ApiClient:
+    configuration = Configuration()
+    configuration.host = base_url
+    configuration.verify_ssl = False
+    configuration.retries = K8S_API_RETRY
+    return ApiClient(configuration)
+
+
+def _call_k8s_api(api_client: ApiClient, method: str, url: str) -> Any:
+    response = api_client.call_api(method, url)
+    response.read()
+    if not 200 <= response.status <= 299:
+        api_client.response_deserialize(response, {})
+    return response
+
+
+def test_oc_native_get_client_configures_k8s_api_retry(
+    mocker: MockerFixture,
+) -> None:
+    fake_client = MagicMock()
+    mock_api_client = mocker.patch("reconcile.utils.oc.ApiClient")
+    mocker.patch("reconcile.utils.oc.DynamicClient", return_value=fake_client)
+    oc_instance = object.__new__(OCNative)
+
+    client = oc_instance._get_client("https://example.cluster", "token")
+
+    assert client is fake_client
+    configuration = mock_api_client.call_args.args[0]
+    assert configuration.retries is K8S_API_RETRY
+    assert K8S_API_RETRY.total == 4
+    assert K8S_API_RETRY.status_forcelist == frozenset({429, 500, 502, 503, 504})
+    assert K8S_API_RETRY.allowed_methods == frozenset({"GET", "HEAD"})
+    assert K8S_API_RETRY.respect_retry_after_header is True
+    assert K8S_API_RETRY.raise_on_status is False
+
+
+@pytest.fixture
+def patch_urllib3_sleep(mocker: MockerFixture) -> MagicMock:
+    mock_sleep = MagicMock()
+    mocker.patch.object(urllib3.util.retry, "time", SimpleNamespace(sleep=mock_sleep))
+    return mock_sleep
+
+
+@pytest.mark.usefixtures("patch_urllib3_sleep")
+@pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
+def test_k8s_api_retry_retries_transient_get_statuses(
+    httpserver: HTTPServer,
+    status: int,
+) -> None:
+    httpserver.expect_ordered_request(
+        "/api/v1/namespaces/ns1", method="GET"
+    ).respond_with_data("transient error", status=status)
+    httpserver.expect_ordered_request(
+        "/api/v1/namespaces/ns1", method="GET"
+    ).respond_with_json({"metadata": {"name": "ns1"}}, status=200)
+
+    api_client = _make_test_api_client(httpserver.url_for("").rstrip("/"))
+    try:
+        response = _call_k8s_api(
+            api_client, "GET", httpserver.url_for("/api/v1/namespaces/ns1")
+        )
+        assert response.status == 200
+    finally:
+        api_client.close()
+
+    assert len(httpserver.log) == 2
+
+
+def test_k8s_api_retry_honors_retry_after_header(
+    httpserver: HTTPServer,
+    patch_urllib3_sleep: MagicMock,
+) -> None:
+    httpserver.expect_ordered_request(
+        "/api/v1/namespaces/ns1", method="GET"
+    ).respond_with_data(
+        "rate limited",
+        status=429,
+        headers={"Retry-After": "7"},
+    )
+    httpserver.expect_ordered_request(
+        "/api/v1/namespaces/ns1", method="GET"
+    ).respond_with_json({"metadata": {"name": "ns1"}}, status=200)
+
+    api_client = _make_test_api_client(httpserver.url_for("").rstrip("/"))
+    try:
+        response = _call_k8s_api(
+            api_client, "GET", httpserver.url_for("/api/v1/namespaces/ns1")
+        )
+        assert response.status == 200
+    finally:
+        api_client.close()
+
+    assert len(httpserver.log) == 2
+    patch_urllib3_sleep.assert_called_once_with(7.0)
+
+
+def test_k8s_api_retry_raises_api_exception_when_exhausted(
+    httpserver: HTTPServer,
+    patch_urllib3_sleep: MagicMock,
+) -> None:
+    httpserver.expect_request("/api/v1/namespaces/ns1", method="GET").respond_with_data(
+        "service unavailable", status=503
+    )
+
+    api_client = _make_test_api_client(httpserver.url_for("").rstrip("/"))
+    try:
+        with pytest.raises(ApiException) as exc_info:
+            _call_k8s_api(
+                api_client, "GET", httpserver.url_for("/api/v1/namespaces/ns1")
+            )
+    finally:
+        api_client.close()
+
+    assert exc_info.value.status == 503
+    # 1 initial attempt + 4 retries = 5 total requests (urllib3 skips sleep on 1st retry)
+    assert len(httpserver.log) == 5
+    assert [c.args[0] for c in patch_urllib3_sleep.call_args_list] == [1.0, 2.0, 4.0]
+
+
+@pytest.mark.parametrize(
+    ("method", "status"),
+    [
+        ("GET", 400),
+        ("GET", 404),
+        ("POST", 503),
+    ],
+)
+def test_k8s_api_retry_does_not_retry_non_transient_get_or_writes(
+    httpserver: HTTPServer,
+    patch_urllib3_sleep: MagicMock,
+    method: str,
+    status: int,
+) -> None:
+    httpserver.expect_request(
+        "/api/v1/namespaces/ns1", method=method
+    ).respond_with_data("error", status=status)
+
+    api_client = _make_test_api_client(httpserver.url_for("").rstrip("/"))
+    try:
+        with pytest.raises(ApiException) as exc_info:
+            _call_k8s_api(
+                api_client, method, httpserver.url_for("/api/v1/namespaces/ns1")
+            )
+    finally:
+        api_client.close()
+
+    assert exc_info.value.status == status
+    assert len(httpserver.log) == 1
+    patch_urllib3_sleep.assert_not_called()
+
+
+def test_oc_native_get_retries_forbidden_error(
+    patch_sleep: MagicMock,
+    oc_native: OCNative,
+) -> None:
+    result_obj = MagicMock()
+    result_obj.to_dict.return_value = {"kind": "kind1", "metadata": {"name": "name"}}
+    oc_native.client.resources.get.return_value.get.side_effect = [
+        _make_dynamic_error(ForbiddenError, 403, "Forbidden"),
+        result_obj,
+    ]
+
+    result = oc_native.get("namespace", "kind1", "name")
+
+    assert result == {"kind": "kind1", "metadata": {"name": "name"}}
+    assert oc_native.client.resources.get.return_value.get.call_count == 2
+    patch_sleep.assert_called_once_with(1)
+
+
+def test_oc_native_get_does_not_retry_bad_request(
+    patch_sleep: MagicMock,
+    oc_native: OCNative,
+) -> None:
+    oc_native.client.resources.get.return_value.get.side_effect = _make_dynamic_error(
+        BadRequestError, 400, "Bad Request"
+    )
+
+    with pytest.raises(BadRequestError):
+        oc_native.get("namespace", "kind1", "name")
+
+    assert oc_native.client.resources.get.return_value.get.call_count == 1
+    patch_sleep.assert_not_called()
+
+
+def test_oc_native_get_client_retries_forbidden_error(
+    patch_sleep: MagicMock,
+    mocker: MockerFixture,
+) -> None:
+    fake_client = MagicMock()
+    mock_dynamic_client = mocker.patch(
+        "reconcile.utils.oc.DynamicClient",
+        side_effect=[
+            _make_dynamic_error(ForbiddenError, 403, "Forbidden"),
+            fake_client,
+        ],
+    )
+    mocker.patch("reconcile.utils.oc.ApiClient")
+    oc_instance = object.__new__(OCNative)
+
+    client = oc_instance._get_client("https://example.cluster", "token")
+
+    assert client is fake_client
+    assert mock_dynamic_client.call_count == 2
+    patch_sleep.assert_called_once_with(1)
 
 
 @pytest.mark.parametrize(
