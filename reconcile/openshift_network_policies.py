@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import logging
 import sys
-from typing import TYPE_CHECKING
+from operator import itemgetter
+from typing import TYPE_CHECKING, Any
+
+from deepdiff import DeepHash
 
 import reconcile.openshift_base as ob
 from reconcile.gql_definitions.openshift_network_policies.namespaces import (
@@ -14,6 +17,7 @@ from reconcile.utils.constants import DEFAULT_THREAD_POOL_SIZE
 from reconcile.utils.defer import defer
 from reconcile.utils.openshift_resource import OpenshiftResource as OR
 from reconcile.utils.openshift_resource import ResourceInventory
+from reconcile.utils.runtime.integration import DesiredStateShardConfig
 from reconcile.utils.semver_helper import make_semver
 from reconcile.utils.sharding import is_in_shard
 
@@ -22,6 +26,51 @@ if TYPE_CHECKING:
 
 QONTRACT_INTEGRATION = "openshift-network-policies"
 QONTRACT_INTEGRATION_VERSION = make_semver(0, 1, 0)
+
+
+def desired_state_shard_config() -> DesiredStateShardConfig:
+    return DesiredStateShardConfig(
+        shard_arg_name="cluster_name",
+        shard_arg_is_collection=True,
+        shard_path_selectors={"state.*.shard"},
+        sharded_run_review=lambda proposal: len(proposal.proposed_shards) <= 2,
+    )
+
+
+def early_exit_desired_state(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Desired state for early exit: the app interface network policy
+    definitions per cluster, derived from a single GQL query without any
+    additional requests. Used to detect early-exit eligibility and the
+    affected clusters (shards) in MR checks."""
+    if not (query_func := kwargs.get("query_func")):
+        query_func = gql.get_api().query
+
+    state_for_clusters: dict[str, list[dict[str, Any]]] = {}
+    for ns in query(query_func=query_func).namespaces or []:
+        if ns.delete or not ns.network_policies_allow:
+            continue
+        cluster_state = state_for_clusters.setdefault(ns.cluster.name, [])
+        cluster_state.append({
+            "namespace": ns.name,
+            "cluster_admin": bool(ns.cluster_admin),
+            "network_policies_allow": [
+                {
+                    "namespace": source.name,
+                    "cluster": source.cluster.name,
+                }
+                for source in ns.network_policies_allow
+            ],
+        })
+
+    for cluster_state in state_for_clusters.values():
+        cluster_state.sort(key=itemgetter("namespace"))
+
+    return {
+        "state": {
+            cluster: {"shard": cluster, "hash": DeepHash(state).get(state)}
+            for cluster, state in state_for_clusters.items()
+        }
+    }
 
 
 def construct_oc_resource(name: str, source_ns: str) -> OR:
