@@ -10,6 +10,7 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Self
 
 import hvac
+import hvac.exceptions
 import requests
 from hvac.exceptions import InvalidPath
 from requests.adapters import HTTPAdapter
@@ -32,6 +33,16 @@ _VAULT_RETRYABLE_EXCEPTIONS = (
     requests.exceptions.ConnectionError,
     requests.exceptions.Timeout,
     requests.exceptions.TooManyRedirects,
+    # hvac raises these for transient gateway responses; the transport
+    # retry does not cover them (no status_forcelist) and login failures
+    # surface as exceptions, not request errors. Credential errors
+    # (Unauthorized, Forbidden, InvalidRequest, InvalidPath) stay
+    # fail-fast by omission.
+    hvac.exceptions.BadGateway,
+    hvac.exceptions.VaultDown,
+    hvac.exceptions.InternalServerError,
+    hvac.exceptions.RateLimitExceeded,
+    hvac.exceptions.UnexpectedError,
 )
 
 

@@ -230,3 +230,80 @@ def test_empty_kv2_engine(
     ):
         result = getattr(kv2_client_invalid_path, method_name)("engine/some/path")
         assert result == expected
+
+
+def _auth_client_with_flaky_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception | None,
+    failures: int = 1,
+) -> tuple[dict[str, int], vault.VaultClient | Exception, MagicMock]:
+    """Construct a VaultClient whose _refresh_client_auth raises `error`
+    for the first `failures` calls and succeeds afterwards. Returns the
+    call counter, the client (or the exception the constructor raised),
+    and the sleep mock (the module's own time binding is patched so
+    backoff is instant)."""
+    hvac_client = MagicMock()
+    hvac_client.is_authenticated.return_value = True
+    monkeypatch.setattr(vault.hvac, "Client", MagicMock(return_value=hvac_client))
+    monkeypatch.setattr(vault, "get_config", lambda: {"vault": {}})
+    sleep = MagicMock()
+    monkeypatch.setattr(vault, "time", SimpleNamespace(sleep=sleep))
+    calls = {"n": 0}
+
+    def flaky_refresh(self: vault.VaultClient) -> None:
+        calls["n"] += 1
+        if calls["n"] <= failures and error is not None:
+            raise error
+
+    monkeypatch.setattr(vault.VaultClient, "_refresh_client_auth", flaky_refresh)
+    try:
+        client: vault.VaultClient | Exception = vault.VaultClient(
+            server="https://vault.example.com",
+            role_id="role",
+            secret_id="secret",
+            auto_refresh=False,
+        )
+    except Exception as exc:
+        client = exc
+    return calls, client, sleep
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        hvac.exceptions.BadGateway,
+        hvac.exceptions.VaultDown,
+        hvac.exceptions.InternalServerError,
+        hvac.exceptions.RateLimitExceeded,
+        hvac.exceptions.UnexpectedError,
+    ],
+)
+def test_auth_retries_transient_vault_gateway_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    error: type[Exception],
+) -> None:
+    """hvac raises status-mapped exceptions (502 BadGateway, 503 VaultDown,
+    500 InternalServerError, 429 RateLimitExceeded, unmapped/504
+    UnexpectedError) from kube/approle login when Vault sits behind a
+    flapping gateway. These enter the same retry and backoff path as
+    connection errors instead of aborting the constructor on the first
+    attempt."""
+    calls, _, sleep = _auth_client_with_flaky_refresh(monkeypatch, error("gateway"))
+
+    assert calls["n"] == 2
+    sleep.assert_called_once()
+
+
+def test_auth_fails_fast_on_credential_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Permanent auth failures (403 Forbidden) must not be retried: the
+    original error propagates after the first attempt with no backoff,
+    instead of being retried or wrapped."""
+    calls, outcome, sleep = _auth_client_with_flaky_refresh(
+        monkeypatch, hvac.exceptions.Forbidden("denied"), failures=99
+    )
+
+    assert isinstance(outcome, hvac.exceptions.Forbidden)
+    assert calls["n"] == 1
+    sleep.assert_not_called()
