@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Any
 from unittest.mock import ANY, MagicMock
 
 import pytest
+from UnleashClient.constants import FEATURES_URL
 
 import reconcile.utils.unleash.client
 from reconcile.utils.unleash.client import (
@@ -123,6 +125,8 @@ def test__get_unleash_api_client(
             "enableCluster": ANY,
             "disableCluster": ANY,
         },
+        disable_metrics=False,
+        disable_registration=False,
     )
     call_kwargs = mock_unleash_client.call_args.kwargs
     assert isinstance(
@@ -133,6 +137,125 @@ def test__get_unleash_api_client(
     )
     mock_unleash_client.return_value.initialize_client.assert_called_once_with()
     assert reconcile.utils.unleash.client.client == c
+
+
+def test__get_unleash_api_client_prefetched_features(
+    mocker: MockerFixture,
+    mock_unleash_client: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    mocked_cache_dict = mocker.patch(
+        "reconcile.utils.unleash.client.CacheDict",
+        autospec=True,
+    )
+    features_file = tmp_path / "unleash-features.json"
+    features_file.write_text('{"version": 2, "features": []}')
+    monkeypatch.setenv("UNLEASH_FEATURES_FILE", str(features_file))
+
+    _get_unleash_api_client("https://u/api", "foo")
+
+    mock_unleash_client.assert_called_once_with(
+        url="https://u/api",
+        app_name="qontract-reconcile",
+        custom_headers={"Authorization": "foo"},
+        cache=mocked_cache_dict.return_value,
+        custom_strategies=ANY,
+        disable_metrics=True,
+        disable_registration=True,
+    )
+    mocked_cache_dict.return_value.set.assert_called_once_with(
+        FEATURES_URL, '{"version": 2, "features": []}'
+    )
+    mock_unleash_client.return_value.initialize_client.assert_called_once_with(
+        fetch_toggles=False
+    )
+
+
+@pytest.mark.parametrize("content", ["", "not json"], ids=["empty", "invalid-json"])
+def test__get_unleash_api_client_prefetched_features_fallback(
+    mock_unleash_client: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    content: str,
+) -> None:
+    features_file = tmp_path / "unleash-features.json"
+    features_file.write_text(content)
+    monkeypatch.setenv("UNLEASH_FEATURES_FILE", str(features_file))
+
+    _get_unleash_api_client("https://u/api", "foo")
+
+    call_kwargs = mock_unleash_client.call_args.kwargs
+    assert call_kwargs["disable_metrics"] is False
+    assert call_kwargs["disable_registration"] is False
+    mock_unleash_client.return_value.initialize_client.assert_called_once_with()
+
+
+def test__get_unleash_api_client_prefetched_features_missing_file(
+    mock_unleash_client: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("UNLEASH_FEATURES_FILE", "/must/not/exist")
+
+    _get_unleash_api_client("https://u/api", "foo")
+
+    mock_unleash_client.return_value.initialize_client.assert_called_once_with()
+
+
+def test_get_feature_toggle_state_with_prefetched_features_no_network(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """toggle evaluation works from a prefetched registry without an
+    unleash server: a disabled integration evaluates to False, an enabled
+    one to True, and custom strategies keep applying."""
+    features = {
+        "version": 2,
+        "features": [
+            {
+                "strategies": [],
+                "impressionData": False,
+                "enabled": False,
+                "name": "disabled-int",
+                "description": "",
+                "project": "default",
+                "stale": False,
+                "type": "release",
+                "variants": [],
+            },
+            {
+                "strategies": [
+                    {
+                        "name": "enableCluster",
+                        "constraints": [],
+                        "parameters": {"cluster_name": "enabled-cluster"},
+                    },
+                ],
+                "impressionData": False,
+                "enabled": True,
+                "name": "cluster-strategy-int",
+                "description": "",
+                "project": "default",
+                "stale": False,
+                "type": "release",
+                "variants": [],
+            },
+        ],
+    }
+    features_file = tmp_path / "unleash-features.json"
+    features_file.write_text(json.dumps(features))
+    monkeypatch.setenv("UNLEASH_API_URL", "https://unleash.invalid")
+    monkeypatch.setenv("UNLEASH_CLIENT_ACCESS_TOKEN", "token")
+    monkeypatch.setenv("UNLEASH_FEATURES_FILE", str(features_file))
+
+    assert not get_feature_toggle_state("disabled-int")
+    assert get_feature_toggle_state("unknown-toggle")  # falls back to default
+    assert get_feature_toggle_state(
+        "cluster-strategy-int", context={"cluster_name": "enabled-cluster"}
+    )
+    assert not get_feature_toggle_state(
+        "cluster-strategy-int", context={"cluster_name": "other-cluster"}
+    )
 
 
 def test__get_unleash_api_client_skip_create(mock_unleash_client: MagicMock) -> None:
