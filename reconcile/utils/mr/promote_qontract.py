@@ -22,6 +22,7 @@ IMAGE_REQUEST_TIMEOUT = 60
 OPA_MASTER_IMAGE = (
     "quay.io/redhat-services-prod/app-sre-tenant/qontract-reconcile-master/opa-master"
 )
+AUTO_MERGE_AUTHORS = frozenset({"red-hat-konflux[bot]"})
 
 
 def _get_file_if_exists(gitlab_cli: GitLabApi, path: str) -> bytes | None:
@@ -59,7 +60,7 @@ class PromoteQontractSchemas(MergeRequestBase):
 
         super().__init__()
 
-        self.labels = [AUTO_MERGE]
+        self.labels = [AUTO_MERGE] if github_user_id in AUTO_MERGE_AUTHORS else []
 
     @property
     def title(self) -> str:
@@ -143,7 +144,7 @@ class PromoteQontractReconcileCommercial(MergeRequestBase):
 
         super().__init__()
 
-        self.labels = []
+        self.labels = [AUTO_MERGE] if github_user_id in AUTO_MERGE_AUTHORS else []
 
     @property
     def title(self) -> str:
@@ -399,14 +400,6 @@ Please use `/retest` once the RPA finished (that should be the case after ~5min 
 class PromoteQontractValidator(PromoteQontractReconcileCommercial):
     name = "promote_qontract_validator"
     project_display_name = "qontract-validator"
-
-    def __init__(
-        self, version: str, commit_sha: str, github_user_id: str | None = None
-    ):
-        super().__init__(
-            version=version, commit_sha=commit_sha, github_user_id=github_user_id
-        )
-        self.labels = [AUTO_MERGE]
 
     def process(self, gitlab_cli: GitLabApi) -> None:
         self._process_by(
