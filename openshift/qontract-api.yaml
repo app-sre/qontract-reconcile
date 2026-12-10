@@ -145,8 +145,12 @@ objects:
                   memory: ${{QAPI_API_MEMORY_REQUESTS}}
                 limits:
                   memory: ${{QAPI_API_MEMORY_LIMITS}}
-            # OPA sidecar for parameter-level authorization
+          initContainers:
+            # Native sidecars are enabled by default on OpenShift 4.16+ (Kubernetes 1.29+).
+            # The API starts after OPA's startup probe succeeds. On shutdown,
+            # Kubernetes keeps OPA running until the API exits.
             - name: opa
+              restartPolicy: Always
               image: "${OPA_IMAGE}:${OPA_IMAGE_TAG}@${OPA_IMAGE_DIGEST}"
               args:
                 - run
@@ -162,13 +166,6 @@ objects:
               ports:
                 - name: opa
                   containerPort: 8181
-              lifecycle:
-                preStop:
-                  exec:
-                    command:
-                      - sh
-                      - "-c"
-                      - sleep 2
               # httpGet/tcpSocket probes can't reach a loopback-only port from
               # the kubelet (outside the pod's network namespace), so probes
               # exec curl from inside the container instead.
@@ -327,18 +324,19 @@ objects:
               readinessProbe:
                 httpGet:
                   path: /health/ready
-                  port: ${{QAPI_APP_PORT}}
+                  port: ${{QAPI_SUBSCRIBER_METRICS_PORT}}
                 periodSeconds: 60
-                timeoutSeconds: 5
+                # Allow time to return the response after the 5-second Redis ping.
+                timeoutSeconds: 6
               livenessProbe:
                 httpGet:
                   path: /health/live
-                  port: ${{QAPI_APP_PORT}}
+                  port: ${{QAPI_SUBSCRIBER_METRICS_PORT}}
                 periodSeconds: 15
                 timeoutSeconds: 5
               startupProbe:
                 tcpSocket:
-                  port: ${{QAPI_APP_PORT}}
+                  port: ${{QAPI_SUBSCRIBER_METRICS_PORT}}
                 initialDelaySeconds: 5
                 periodSeconds: 5
                 timeoutSeconds: 5
