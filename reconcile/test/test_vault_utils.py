@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import logging
 import os
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ from unittest.mock import (
 
 import hvac.exceptions
 import pytest
+import requests
 
 from reconcile.utils import vault
 
@@ -275,7 +277,6 @@ def _auth_client_with_flaky_refresh(
         hvac.exceptions.VaultDown,
         hvac.exceptions.InternalServerError,
         hvac.exceptions.RateLimitExceeded,
-        hvac.exceptions.UnexpectedError,
     ],
 )
 def test_auth_retries_transient_vault_gateway_errors(
@@ -283,11 +284,10 @@ def test_auth_retries_transient_vault_gateway_errors(
     error: type[Exception],
 ) -> None:
     """hvac raises status-mapped exceptions (502 BadGateway, 503 VaultDown,
-    500 InternalServerError, 429 RateLimitExceeded, unmapped/504
-    UnexpectedError) from kube/approle login when Vault sits behind a
-    flapping gateway. These enter the same retry and backoff path as
-    connection errors instead of aborting the constructor on the first
-    attempt."""
+    500 InternalServerError, 429 RateLimitExceeded) from kube/approle
+    login when Vault sits behind a flapping gateway. These enter the same
+    retry and backoff path as connection errors instead of aborting the
+    constructor on the first attempt."""
     calls, _, sleep = _auth_client_with_flaky_refresh(monkeypatch, error("gateway"))
 
     assert calls["n"] == 2
@@ -306,4 +306,108 @@ def test_auth_fails_fast_on_credential_errors(
 
     assert isinstance(outcome, hvac.exceptions.Forbidden)
     assert calls["n"] == 1
+    sleep.assert_not_called()
+
+
+def _http_response(status: int, body: dict) -> requests.Response:
+    """A real requests.Response with canned status and JSON body, so the
+    session's response hook and hvac's status mapping behave exactly as
+    against a live server."""
+    resp = requests.Response()
+    resp.status_code = status
+    resp.headers["Content-Type"] = "application/json"
+    resp._content = json.dumps(body).encode()
+    resp.url = "https://vault.example.com/v1/auth/approle/login"
+    resp.request = requests.Request("POST", resp.url).prepare()
+    return resp
+
+
+def _patch_adapter_send(
+    monkeypatch: pytest.MonkeyPatch,
+    plan: dict[str, list[tuple[int, dict]]],
+) -> dict[str, int]:
+    """Patch HTTPAdapter.send to return canned HTTP responses per URL
+    suffix, consuming each suffix's plan left to right (last entry
+    repeats). Returns the per-suffix call counter."""
+    counters: dict[str, int] = {}
+
+    def fake_send(
+        self: object, request: requests.Request, **_: object
+    ) -> requests.Response:
+        url = str(getattr(request, "url", ""))
+        for suffix, responses in plan.items():
+            if url.endswith(suffix):
+                idx = counters.get(suffix, 0)
+                counters[suffix] = idx + 1
+                return _http_response(*responses[min(idx, len(responses) - 1)])
+        raise AssertionError(f"unexpected request url: {url}")
+
+    monkeypatch.setattr(vault.HTTPAdapter, "send", fake_send)
+    return counters
+
+
+_LOGIN_OK = {"auth": {"client_token": "tok", "lease_duration": 60}}
+_LOOKUP_OK = {"data": {"id": "tok", "ttl": 60, "policies": []}}
+
+
+def test_auth_retries_504_http_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A real 504 from Vault's login endpoint (hvac raises
+    UnexpectedError, the unmapped-status fallback) retries with backoff
+    and succeeds on the second attempt."""
+    monkeypatch.setattr(vault, "get_config", lambda: {"vault": {}})
+    sleep = MagicMock()
+    monkeypatch.setattr(vault, "time", SimpleNamespace(sleep=sleep))
+    counters = _patch_adapter_send(
+        monkeypatch,
+        {
+            "auth/approle/login": [
+                (504, {"errors": ["request timed out"]}),
+                (200, _LOGIN_OK),
+            ],
+            "auth/token/lookup-self": [(200, _LOOKUP_OK)],
+        },
+    )
+
+    client = vault.VaultClient(
+        server="https://vault.example.com",
+        role_id="role",
+        secret_id="secret",
+        auto_refresh=False,
+    )
+
+    assert counters["auth/approle/login"] == 2
+    sleep.assert_called_once()
+    assert client._client.is_authenticated()
+
+
+@pytest.mark.parametrize("status", [405, 422])
+def test_auth_fails_fast_on_permanent_unmapped_statuses(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    """Unmapped statuses that are NOT gateway transients (405, 422 --
+    also UnexpectedError in hvac) must fail fast on the first attempt
+    with no backoff."""
+    monkeypatch.setattr(vault, "get_config", lambda: {"vault": {}})
+    sleep = MagicMock()
+    monkeypatch.setattr(vault, "time", SimpleNamespace(sleep=sleep))
+    counters = _patch_adapter_send(
+        monkeypatch,
+        {"auth/approle/login": [(status, {"errors": ["nope"]})]},
+    )
+
+    try:
+        vault.VaultClient(
+            server="https://vault.example.com",
+            role_id="role",
+            secret_id="secret",
+            auto_refresh=False,
+        )
+        outcome: Exception | None = None
+    except Exception as exc:
+        outcome = exc
+
+    assert isinstance(outcome, hvac.exceptions.UnexpectedError)
+    assert counters["auth/approle/login"] == 1
     sleep.assert_not_called()

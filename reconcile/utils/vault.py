@@ -33,17 +33,22 @@ _VAULT_RETRYABLE_EXCEPTIONS = (
     requests.exceptions.ConnectionError,
     requests.exceptions.Timeout,
     requests.exceptions.TooManyRedirects,
-    # hvac raises these for transient gateway responses; the transport
-    # retry does not cover them (no status_forcelist) and login failures
-    # surface as exceptions, not request errors. Credential errors
-    # (Unauthorized, Forbidden, InvalidRequest, InvalidPath) stay
-    # fail-fast by omission.
+    # hvac raises these exact classes for the mapped transient statuses
+    # (502 BadGateway, 503 VaultDown, 500 InternalServerError, 429
+    # RateLimitExceeded). Credential errors (Unauthorized, Forbidden,
+    # InvalidRequest, InvalidPath) stay fail-fast by omission.
+    # UnexpectedError, hvac's fallback for EVERY unmapped status (504 but
+    # also 405/422), is handled by the auth loop via the response status
+    # the session hook stashes, because the exception carries no status.
     hvac.exceptions.BadGateway,
     hvac.exceptions.VaultDown,
     hvac.exceptions.InternalServerError,
     hvac.exceptions.RateLimitExceeded,
-    hvac.exceptions.UnexpectedError,
 )
+
+# Among hvac's unmapped statuses, only these are transient gateway
+# responses worth retrying; 405/422 etc. must fail fast.
+_VAULT_RETRYABLE_GATEWAY_STATUSES = frozenset({504})
 
 
 class PathAccessForbiddenError(Exception):
@@ -137,7 +142,9 @@ class VaultClient:
         self._get_mount_version = lru_cache(maxsize=128)(self.__get_mount_version)
         self._read_pinned_v2 = lru_cache(maxsize=2048)(self._fetch_all_v2)
 
+        self._response_status = threading.local()
         session = requests.Session()
+        session.hooks["response"].append(self._stash_response_status)
         transport_retry = Urllib3Retry(
             total=3,
             connect=3,
@@ -164,7 +171,9 @@ class VaultClient:
                     attempt + 1,
                     VAULT_AUTH_MAX_ATTEMPTS,
                 )
-            except _VAULT_RETRYABLE_EXCEPTIONS as exc:
+            except Exception as exc:
+                if not self._is_retryable_auth_error(exc):
+                    raise
                 last_error = exc
                 LOG.warning(
                     "Vault auth attempt %d/%d hit retryable error: %s",
@@ -238,6 +247,29 @@ class VaultClient:
                         VAULT_AUTO_REFRESH_INTERVAL,
                         exc_info=True,
                     )
+
+    def _stash_response_status(
+        self, response: requests.Response, **_: Any
+    ) -> requests.Response:
+        """Record the status of the last Vault response on this thread.
+
+        hvac's UnexpectedError (raised for every unmapped HTTP status)
+        does not carry the status code, so the auth retry loop reads it
+        from here to tell 504 (transient gateway) from 405/422
+        (permanent). Requests dispatches this hook before hvac raises.
+        """
+        self._response_status.status = response.status_code
+        return response
+
+    def _is_retryable_auth_error(self, exc: Exception) -> bool:
+        if isinstance(exc, _VAULT_RETRYABLE_EXCEPTIONS):
+            return True
+        if isinstance(exc, hvac.exceptions.UnexpectedError):
+            return (
+                getattr(self._response_status, "status", None)
+                in _VAULT_RETRYABLE_GATEWAY_STATUSES
+            )
+        return False
 
     def _refresh_client_auth(self) -> None:
         if self.kube_auth_enabled:
