@@ -312,9 +312,8 @@ def merge_merge_requests(
                     )
             kept = [p for p in raw if p.status != PipelineStatus.SKIPPED]
             if multi_merge:
-                # OMM-active repos gate on Jenkins verdicts only: a green
-                # native pipeline (e.g. on the MR's merge ref) must not
-                # authorize a merge Jenkins would reject (APPSRE-15890).
+                # Jenkins verdicts only: a green native pipeline must not
+                # authorize what Jenkins rejected (APPSRE-15890).
                 kept = filter_external_ci_pipelines(kept)
             # Same skip-ci drop as OMM. After a group expires, a failed
             # pipeline on a skip-ci SHA must not block older success.

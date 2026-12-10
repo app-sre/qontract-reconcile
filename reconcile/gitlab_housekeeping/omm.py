@@ -791,12 +791,10 @@ def _process_omm_member(
                 pipelines=timed_out,
             )
 
-    # Filter pipelines that carry no CI signal:
-    # - SKIPPED: placeholder from skip_ci rebase
-    # - PUSH: empty 0-job shells from skip_ci rebase (real CI is source=external)
-    # - native GitLab CI rows: OMM is the Jenkins-only optimistic model, so
-    #   the member gate judges Jenkins verdicts only (APPSRE-15890)
-    # - bot commits written while omm-pending was on: post-19.2 skip-ci Jenkins
+    # Drop rows that carry no CI signal: SKIPPED placeholders and empty
+    # push shells from skip_ci rebases, native GitLab CI rows (Jenkins
+    # verdicts only, APPSRE-15890), and skip-ci noise from bot commits
+    # written while omm-pending was on.
     pipelines = [
         p
         for p in pipelines

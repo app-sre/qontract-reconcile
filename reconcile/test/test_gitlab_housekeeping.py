@@ -756,15 +756,8 @@ def test_rebase_dry_run_no_rebases(
 def test_rebase_mixed_states(
     mocker: MockerFixture, gitlab_api: Mock, state: Mock
 ) -> None:
-    """Mix of rebased-with-success, rebased-with-running, and not-rebased MRs.
-
-    MR1: rebased, pipeline success -> holds no slot (APPSRE-15879): a green
-    car waiting on merge tempo is the merge path's concern
-    MR2: rebased, pipeline running -> consumes 1 from budget
-    MR3: not rebased -> rebase candidate
-    MR4: not rebased -> rebase candidate
-    With limit=2, remaining_budget = 2 - 1 = 1, so one MR gets rebased.
-    """
+    """MR1 rebased+success holds no slot (APPSRE-15879); MR2
+    rebased+running consumes 1 of limit 2; one of MR3/MR4 gets rebased."""
     success_pipeline = create_autospec(
         ProjectMergeRequestPipeline, status="success", sha="sha-success"
     )
@@ -1011,9 +1004,8 @@ def test_rebase_running_pipeline_holds_slot_despite_older_failure(
 def test_rebase_push_shell_does_not_hold_slot(
     mocker: MockerFixture, gitlab_api: Mock, state: Mock
 ) -> None:
-    """A push-source shell carries no CI signal and holds no rebase slot:
-    the fallback status (SUCCESS) is not in the in-flight-only holding set
-    (APPSRE-15879)."""
+    """A push shell's fallback status is not in the in-flight-only
+    holding set (APPSRE-15879)."""
     push_shell = _pipeline(PipelineStatus.SUCCESS, "sha-1", source="push")
     merge_requests = [_make_rebase_mr(1), _make_rebase_mr(2), _make_rebase_mr(3)]
 
@@ -6447,16 +6439,11 @@ def test_serial_merge_refetches_cache_when_skip_ci_filter_exposes_success(
 
 # --- Jenkins-only merge gating for OMM-active repos (APPSRE-15890) ---
 #
-# The 2026-12-07 red merge (APPSRE-15872) was authorized by a green the
-# per-SHA worst-status rules could never pair with the real failures:
-# the GitLab CI pipeline ran on the MR's merge ref
-# (refs/merge-requests/<iid>/merge, source=merge_request_event) -- a SHA
-# Jenkins never reported on, because Jenkins reports on the fork's branch
-# SHAs -- while every Jenkins verdict on the MR was FAILED. The gate
-# judges the newest row's SHA; the newest revision was the merge-ref
-# green, so the MR merged 24 seconds after its final failing check.
-# OMM-active repos (multi_merge, app-interface today) therefore gate
-# merge decisions on Jenkins verdicts only.
+# The 2026-12-07 red merge (APPSRE-15872) was authorized by a green GitLab
+# CI pipeline on the MR's merge ref -- a SHA Jenkins never reported on, so
+# per-SHA worst status could never pair it with the real failures. OMM-
+# active repos (multi_merge, app-interface today) therefore gate merge
+# decisions on Jenkins verdicts only.
 
 
 def test_filter_external_ci_pipelines_keeps_jenkins_verdicts() -> None:
@@ -6494,16 +6481,10 @@ def _incident_commits() -> dict[str, Mock]:
 
 
 def test_omm_member_incident_shape_ejects(mocker: MockerFixture) -> None:
-    """The OMM member gate judges Jenkins verdicts only: the merge-ref
-    green vanishes, the newest surviving row is the Jenkins FAILED on the
-    last serial rebase SHA, and the member is ejected instead of merged
-    (APPSRE-15890; the exact APPSRE-15872 shape).
-
-    Note both Jenkins verdicts in the incident: the formation-sha verdict
-    was push-source (dropped by the push pre-filter in every world), and
-    it is the serial-rebase verdict -- a proper external FAILED -- that
-    drives the ejection once the merge-ref green no longer masks it.
-    """
+    """The APPSRE-15872 shape: the merge-ref green is filtered out and
+    the external FAILED on the serial-rebase SHA drives the ejection. The
+    formation-sha verdict stays push-source -- dropped by the push
+    pre-filter in every world."""
     merges, mr, gl = _run_pending_member(
         mocker,
         _incident_pipelines(),
@@ -6518,10 +6499,8 @@ def test_omm_member_incident_shape_ejects(mocker: MockerFixture) -> None:
 
 
 def test_omm_member_all_push_verdicts_stalls_not_merges(mocker: MockerFixture) -> None:
-    """Safety under the reviewer's hypothetical: if Jenkins left no
-    external rows at all (every verdict push-source), filtering yields an
-    empty list and the member waits in the group (still pending, no
-    merge). A stall, not a red merge."""
+    """No external verdicts at all: the member waits in the group (no
+    OMM signal), never a red merge. A stall, not an ejection."""
     merges, mr, gl = _run_pending_member(
         mocker,
         [
@@ -6544,10 +6523,8 @@ def _run_serial_incident(
     mocker: MockerFixture,
     multi_merge: bool,
 ) -> tuple[Mock, Mock]:
-    """Serial lane, post-group-expiry shape for an OMM-active repo: the
-    head is the old formation commit (in-window of a closed interval)
-    with no usable rows, and the newest remaining revision is the
-    merge-ref green."""
+    """Serial lane, post-group-expiry shape: stale in-window head with
+    no usable rows; the merge-ref green is the newest revision."""
     listed = _make_merge_mr(
         10, ["approved", "tenant-foo"], sha="old", target_project_id=10
     )
@@ -6606,11 +6583,8 @@ def _run_serial_incident(
 def test_serial_merge_mergeref_green_merges_when_omm_disabled(
     mocker: MockerFixture,
 ) -> None:
-    """Documents the hazard: for repos not running OMM the gates are
-    unchanged and the merge-ref green at the newest revision authorizes
-    the merge although Jenkins FAILED at an older revision. Repos without
-    multi_merge keep today's semantics -- including native-CI-only repos,
-    whose verdicts are their only check."""
+    """Repos without multi_merge keep today's semantics -- including
+    native-CI-only repos, whose verdicts are their only check."""
     listed, fresh = _run_serial_incident(mocker, multi_merge=False)
     listed.merge.assert_called_once()
     fresh.merge.assert_not_called()
@@ -6619,8 +6593,7 @@ def test_serial_merge_mergeref_green_merges_when_omm_disabled(
 def test_serial_merge_external_only_blocks_when_omm_active(
     mocker: MockerFixture,
 ) -> None:
-    """An OMM-active repo's serial lane also gates on Jenkins verdicts
-    only: the expired-member fallback path cannot be authorized by the
+    """The expired-member fallback lane cannot be authorized by the
     merge-ref green."""
     listed, fresh = _run_serial_incident(mocker, multi_merge=True)
     listed.merge.assert_not_called()
@@ -6633,11 +6606,8 @@ def test_serial_merge_external_only_blocks_when_omm_active(
 def test_rebase_green_waiting_car_does_not_hold_slot(
     mocker: MockerFixture, gitlab_api: Mock, state: Mock
 ) -> None:
-    """The core fix: a rebased car whose newest pipeline is a terminal
-    SUCCESS holds no rebase slot. Under sustained master tempo
-    green-and-waiting is the steady state of top-priority cars; counting
-    them permanently saturates the cap and silently starves the tail (the
-    2026-12-07 8h starvation of !221075)."""
+    """The core APPSRE-15879 fix: a green, rebased car holds no slot --
+    waiting on merge tempo is the merge path's concern."""
     success_pipeline = create_autospec(
         ProjectMergeRequestPipeline, status="success", sha="sha-success"
     )
@@ -6667,8 +6637,7 @@ def test_rebase_green_waiting_car_does_not_hold_slot(
 def test_rebase_green_omm_member_does_not_hold_serial_budget(
     mocker: MockerFixture, gitlab_api: Mock, state: Mock
 ) -> None:
-    """A green OMM group member no longer consumes serial-lane budget: the
-    fast lane was capturing the slow lane's cap while bypassing it."""
+    """A green OMM member no longer consumes serial-lane budget."""
     success_pipeline = create_autospec(
         ProjectMergeRequestPipeline, status="success", sha="sha-success"
     )

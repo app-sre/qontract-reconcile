@@ -111,21 +111,14 @@ SKIP_CI_FILTER_UNAVAILABLE_STAGES = ("label_events", "bot_email", "commit")
 
 
 def filter_external_ci_pipelines(pipelines: list[Any]) -> list[Any]:
-    """Keep only Jenkins-verdict rows (source=external) for merge decisions.
+    """Keep only Jenkins-verdict rows (source=external).
 
-    OMM-active repos (``multi_merge: true`` — app-interface today) run the
-    Jenkins-only optimistic model, so their merge gates must judge only
-    Jenkins verdicts. Native GitLab CI -- merge-request and merge-ref
-    pipelines next to Jenkins, empty push shells, manual runs -- is shadow
-    CI there and must not authorize a merge: the 2026-12-07 red merge
-    (APPSRE-15872) was authorized by a green GitLab CI pipeline on the
-    MR's merge ref, a SHA Jenkins never reported on, while every Jenkins
-    verdict on the MR was FAILED (APPSRE-15890).
-
-    Worst-status aggregation within the external rows is unchanged: a
-    FAILED verdict still blocks its SHA (APPSRE-15816). Repos without
-    ``multi_merge`` never call this filter, so repos that run native
-    GitLab CI as their only check keep gating on it unchanged.
+    Merge gates of OMM-active repos call this: a green native GitLab CI
+    pipeline (e.g. on the MR's merge ref, a SHA Jenkins never reports on)
+    must not authorize a merge Jenkins would reject (APPSRE-15890, the
+    2026-12-07 red merge). Worst status among the kept rows is unchanged
+    (APPSRE-15816). Repos without ``multi_merge`` never call this, so
+    native-CI-only repos keep gating on their own verdicts.
     """
     return [p for p in pipelines if getattr(p, "source", None) == "external"]
 

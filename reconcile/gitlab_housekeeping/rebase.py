@@ -130,17 +130,11 @@ def _should_skip_for_running_pipeline(pipelines: list, wait_for_pipeline: bool) 
 def _sha_holds_rebase_slot(pipelines: list[ProjectMergeRequestPipeline]) -> bool:
     """True when the newest row's sha still occupies a rebase slot.
 
-    The cap limits CI concurrency: only in-flight pipelines hold a slot.
-    A terminal SUCCESS does not -- a green car waiting on merge tempo is
-    the merge path's concern, not the rebase path's. Counting it conflates
-    CI concurrency with merge-queue waiting: under sustained master tempo
-    green-and-waiting is the steady state of every top-priority car, and
-    that stock permanently saturates the cap, silently starving every car
-    below the budget boundary (APPSRE-15879, the 2026-12-07 8h
-    starvation of approved, green, mergeable MRs). A concluded failure
-    holds no slot either -- that is the green-masks-red fix -- and
-    push-shell rows at pipelines[0], not pre-filtered here, are judged
-    by the same in-flight-only rule via the ``or`` fallback.
+    The cap limits CI concurrency, so only in-flight rows hold a slot: a
+    terminal SUCCESS is a car waiting on merge tempo -- the merge path's
+    concern, not the rebase path's (APPSRE-15879) -- and a concluded
+    failure holds no slot either. Push-shell rows at pipelines[0], not
+    pre-filtered here, fall back to their own status.
     """
     if not pipelines:
         return False
@@ -220,10 +214,8 @@ def _rebase_merge_requests_active_cap(
             if _try_rebase(dry_run, gl, mr):
                 rebases += 1
         else:
-            # Do not break: every car below the budget boundary stays
-            # visible. The break made below-boundary starvation silent --
-            # cars below it received no rebase, no log, and no error
-            # (APPSRE-15879).
+            # Continue, not break: below-boundary cars stay visible
+            # instead of being silently starved (APPSRE-15879).
             logging.debug([
                 "rebase",
                 gl.project.name,
