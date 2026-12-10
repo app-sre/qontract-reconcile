@@ -6,7 +6,10 @@ Manages namespace-scoped RoleBindings within OpenShift namespaces.
 from __future__ import annotations
 
 import sys
-from typing import TYPE_CHECKING
+from operator import itemgetter
+from typing import TYPE_CHECKING, Any
+
+from deepdiff import DeepHash
 
 import reconcile.openshift_base as ob
 from reconcile.openshift_bindings.constants import (
@@ -29,6 +32,7 @@ from reconcile.utils.membershipsources.resolver import (
     resolve_role_members,
 )
 from reconcile.utils.runtime.integration import (
+    DesiredStateShardConfig,
     PydanticRunParams,
     QontractReconcileIntegration,
 )
@@ -50,6 +54,7 @@ class OpenShiftRoleBindingsIntegrationParams(PydanticRunParams):
     enforced_user_keys: list[str] | None = None
     thread_pool_size: int = DEFAULT_THREAD_POOL_SIZE
     internal: bool | None = None
+    cluster_name: list[str] | None = None
 
 
 class OpenShiftRoleBindingsIntegration(
@@ -62,11 +67,12 @@ class OpenShiftRoleBindingsIntegration(
         ri, oc_map = self.fetch_current_state()
         if defer:
             defer(oc_map.cleanup)
+        allowed_clusters = self._allowed_clusters(oc_map)
         self.fetch_desired_state(
             ri,
             support_role_ref=self.params.support_role_ref,
             enforced_user_keys=self.params.enforced_user_keys,
-            allowed_clusters=set(oc_map.clusters()),
+            allowed_clusters=allowed_clusters,
         )
         ob.publish_metrics(ri, self.name)
         ob.realize_data(dry_run, oc_map, ri, self.params.thread_pool_size)
@@ -81,12 +87,78 @@ class OpenShiftRoleBindingsIntegration(
     def name(self) -> str:
         return OPENSHIFT_ROLEBINDINGS_INTEGRATION_NAME
 
+    def _shard_clusters(self) -> set[str] | None:
+        """The clusters of a sharded run, or None for an unsharded run."""
+        if self.params.cluster_name:
+            return set(self.params.cluster_name)
+        return None
+
+    def _allowed_clusters(self, oc_map: OC_Map) -> set[str] | None:
+        shard_clusters = self._shard_clusters()
+        reachable_clusters = set(oc_map.clusters())
+        if shard_clusters is None:
+            return reachable_clusters
+        return reachable_clusters & shard_clusters
+
+    def get_early_exit_desired_state(self) -> dict[str, Any]:
+        """Desired state for early exit: the app-interface role
+        configuration per cluster, derived from a single GQL query without
+        resolving membership sources (no LDAP or other provider lookups).
+        The comparison-bundle check therefore decides on app-interface
+        configuration changes, not on membership-provider drift."""
+        roles: list[RoleV1] = expiration.filter(get_app_interface_roles())
+        state_for_clusters: dict[str, list[dict[str, Any]]] = {}
+        for role in roles:
+            for access in role.access or []:
+                namespace = access.namespace
+                if not (
+                    namespace
+                    and is_valid_namespace(namespace)
+                    and (access.role or access.cluster_role)
+                ):
+                    continue
+                cluster_state = state_for_clusters.setdefault(
+                    namespace.cluster.name, []
+                )
+                cluster_state.append({
+                    "role": role.name,
+                    "namespace": namespace.name,
+                    "role_binding": access.role,
+                    "cluster_role_binding": access.cluster_role,
+                    "expiration_date": role.expiration_date,
+                    "member_sources": [
+                        ms.model_dump() for ms in role.member_sources or []
+                    ],
+                    "users": [u.model_dump() for u in role.users],
+                    "bots": [b.model_dump() for b in role.bots],
+                })
+
+        for cluster_state in state_for_clusters.values():
+            cluster_state.sort(key=itemgetter("namespace"))
+
+        return {
+            "state": {
+                cluster: {"shard": cluster, "hash": DeepHash(state).get(state)}
+                for cluster, state in state_for_clusters.items()
+            }
+        }
+
+    def get_desired_state_shard_config(self) -> DesiredStateShardConfig:
+        return DesiredStateShardConfig(
+            shard_arg_name="cluster_name",
+            shard_arg_is_collection=True,
+            shard_path_selectors={"state.*.shard"},
+            sharded_run_review=lambda proposal: len(proposal.proposed_shards) <= 2,
+        )
+
     def fetch_current_state(self) -> tuple[ResourceInventory, OC_Map]:
         """Fetch current RoleBindings state from namespaces."""
+        shard_clusters = self._shard_clusters()
         namespaces = [
             namespace.model_dump(by_alias=True, exclude={"openshift_resources"})
             for namespace in get_namespaces()
             if is_valid_namespace(namespace)
+            and (shard_clusters is None or namespace.cluster.name in shard_clusters)
         ]
         return ob.fetch_current_state(
             namespaces=namespaces,

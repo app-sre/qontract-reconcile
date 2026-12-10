@@ -10,6 +10,7 @@ from reconcile.openshift_serviceaccount_tokens import (
     QONTRACT_INTEGRATION,
     canonicalize_namespaces,
     construct_sa_token_oc_resource,
+    early_exit_desired_state,
     fetch_desired_state,
     get_namespaces_with_serviceaccount_tokens,
     get_tokens_for_service_account,
@@ -300,3 +301,54 @@ def test_openshift_serviceaccount_tokens__service_account_token_request() -> Non
     assert resource.body["type"] == "kubernetes.io/service-account-token"
     assert resource.kind == "Secret"
     assert resource.integration != QONTRACT_INTEGRATION
+
+
+def test_openshift_serviceaccount_tokens__early_exit_desired_state(
+    query_func: Callable,
+) -> None:
+    state = early_exit_desired_state(query_func=query_func)
+
+    assert state["state"]["cluster"]["shard"] == "cluster"
+    assert state == early_exit_desired_state(query_func=query_func)
+
+
+def test_openshift_serviceaccount_tokens__early_exit_desired_state_changes_with_tokens(
+    query_func: Callable,
+) -> None:
+    before = early_exit_desired_state(query_func=query_func)
+
+    changed_value = {"namespaces": query_func()["namespaces"][:1]}
+    after = early_exit_desired_state(query_func=lambda *a, **k: changed_value)
+
+    assert before["state"]["cluster"]["hash"] != after["state"]["cluster"]["hash"]
+
+
+def test_openshift_serviceaccount_tokens__run_filters_namespaces_by_cluster(
+    mocker: MockerFixture,
+    query_func: Callable,
+) -> None:
+    from reconcile.openshift_serviceaccount_tokens import run
+
+    gql_api = mocker.patch("reconcile.openshift_serviceaccount_tokens.gql.get_api")
+    gql_api.return_value.query = query_func
+    fetch_current_state = mocker.patch(
+        "reconcile.openshift_serviceaccount_tokens.ob.fetch_current_state"
+    )
+    mocker.patch("reconcile.openshift_serviceaccount_tokens.ob.realize_data")
+    fetch_desired_state = mocker.patch(
+        "reconcile.openshift_serviceaccount_tokens.fetch_desired_state"
+    )
+    ri = mocker.MagicMock()
+    ri.has_error_registered.return_value = False
+    fetch_current_state.return_value = (ri, mocker.MagicMock())
+
+    # shard run for a cluster without any token definitions
+    run(dry_run=True, thread_pool_size=1, cluster_name=["unknown-cluster"])
+
+    passed_namespaces = fetch_current_state.call_args.kwargs["namespaces"]
+    assert passed_namespaces == []
+    # full run passes all namespaces
+    run(dry_run=True, thread_pool_size=1)
+    assert fetch_desired_state.called
+    passed_namespaces = fetch_current_state.call_args.kwargs["namespaces"]
+    assert passed_namespaces != []
