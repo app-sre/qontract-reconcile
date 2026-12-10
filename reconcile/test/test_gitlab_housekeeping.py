@@ -467,7 +467,6 @@ def gitlab_api() -> Mock:
     project = create_autospec(Project)
     project.name = "b"
     project.path_with_namespace = "a/b"
-    project.id = 1
     gl.project = project
     return gl
 
@@ -1068,7 +1067,6 @@ def test_rebase_limit_independent_per_repo(mocker: MockerFixture, state: Mock) -
         mocked_gl = create_autospec(GitLabApi)
         mocked_gl.project = create_autospec(Project)
         mocked_gl.project.name = "test-project"
-        mocked_gl.project.id = 1
         _call_rebase(
             mocker,
             mocked_gl,
@@ -6693,61 +6691,6 @@ def test_rebase_green_omm_member_does_not_hold_serial_budget(
     assert merge_requests[0].rebase.call_count == 0
     assert merge_requests[1].rebase.call_count == 1
     assert merge_requests[2].rebase.call_count == 1
-
-
-def test_rebase_cap_overload_gauge_reports_saturation(
-    mocker: MockerFixture, gitlab_api: Mock, state: Mock
-) -> None:
-    """already_active above the limit is the signature of the cap being
-    captured by waiting cars rather than CI load (APPSRE-15879)."""
-    running_pipeline = create_autospec(
-        ProjectMergeRequestPipeline, status="running", sha="sha-running"
-    )
-    gitlab_api.project.id = 424242
-    merge_requests = [_make_rebase_mr(i) for i in range(1, 6)]
-
-    _call_rebase(
-        mocker,
-        gitlab_api,
-        state,
-        merge_requests,
-        rebase_limit=2,
-        rebased_iids={1, 2, 3},
-        pipelines={1: [running_pipeline], 2: [running_pipeline], 3: [running_pipeline]},
-    )
-
-    value = REGISTRY.get_sample_value(
-        "qontract_reconcile_rebase_cap_overload", {"project_id": "424242"}
-    )
-    assert value == 1.0
-
-
-def test_rebase_cap_overload_gauge_zero_within_limit(
-    mocker: MockerFixture, gitlab_api: Mock, state: Mock
-) -> None:
-    running_pipeline = create_autospec(
-        ProjectMergeRequestPipeline, status="running", sha="sha-running"
-    )
-    gitlab_api.project.id = 424243
-    merge_requests = [_make_rebase_mr(i) for i in range(1, 4)]
-
-    _call_rebase(
-        mocker,
-        gitlab_api,
-        state,
-        merge_requests,
-        rebase_limit=5,
-        rebased_iids={1},
-        pipelines={1: [running_pipeline]},
-    )
-
-    value = REGISTRY.get_sample_value(
-        "qontract_reconcile_rebase_cap_overload", {"project_id": "424243"}
-    )
-    assert value == 0.0
-
-
-# --- Zero-baseline init for skip-CI metrics ---
 
 
 def test_init_skip_ci_metrics_precreates_zero_series(

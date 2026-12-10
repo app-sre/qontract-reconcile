@@ -11,7 +11,6 @@ from reconcile.gitlab_housekeeping.helpers import (
     clean_pipelines,
     get_timed_out_pipelines,
     is_rebased,
-    rebase_cap_overload,
     rebased_merge_requests,
 )
 from reconcile.gitlab_housekeeping.queue import get_merge_requests
@@ -215,13 +214,6 @@ def _rebase_merge_requests_active_cap(
         needs_rebase.append(mr)
 
     remaining_budget = max(rebase_limit - already_active, 0)
-    # Saturation signal: already_active counts the stock of slot-holding
-    # cars, which the budget never controls -- only new rebases. Above the
-    # limit it means the cap is captured by waiting cars, not CI load
-    # (APPSRE-15879).
-    rebase_cap_overload.labels(project_id=gl.project.id).set(
-        max(already_active - rebase_limit, 0)
-    )
     rebases = 0
     for mr in needs_rebase:
         if rebases < remaining_budget:
