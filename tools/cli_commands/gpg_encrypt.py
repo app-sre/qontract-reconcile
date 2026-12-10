@@ -99,10 +99,10 @@ class GPGEncryptCommand:
     def _fetch_vault_secret(self) -> str:
         vault_path = self._command_data.vault_secret_path
         vault_version = self._command_data.vault_secret_version
-        d = {"path": vault_path}
+        secret_ref: dict[str, str | int] = {"path": vault_path}
         if vault_version > 0:
-            d["version"] = str(vault_version)
-        secret = self._secret_reader.read_all(d)
+            secret_ref["version"] = vault_version
+        secret = self._secret_reader.read_all(secret_ref)
         return GPGEncryptCommand._format(secret)
 
     def _fetch_local_file_secret(self) -> str:

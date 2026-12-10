@@ -1,10 +1,13 @@
+from __future__ import annotations
+
 import importlib
 import logging
 import os
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import (
     MagicMock,
+    call,
     patch,
 )
 
@@ -12,6 +15,9 @@ import hvac.exceptions
 import pytest
 
 from reconcile.utils import vault
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 class SleepCalledError(Exception):
@@ -58,22 +64,100 @@ class TestVaultUtils:
             with pytest.raises(SleepCalledError):
                 client._auto_refresh_client_auth()
 
-    @staticmethod
-    def test_read_all_with_version_kvv2_default_to_latest_version() -> None:
-        """Test that version=None in secret defaults to SECRET_VERSION_LATEST for KV v2."""
-        with patch("reconcile.utils.vault.VaultClient.__init__", return_value=None):
-            client = vault.VaultClient()
-            client._read_all_v2 = MagicMock(return_value=({"key": "value"}, "1"))
 
-        with patch.object(client, "_get_mount_version_by_secret_path", return_value=2):
-            result = client.read_all_with_version({
-                "path": "test/secret",
-                "version": None,
-            })
-            assert result == ({"key": "value"}, "1")
-            client._read_all_v2.assert_called_once_with(
-                "test/secret", vault.SECRET_VERSION_LATEST
-            )
+@pytest.fixture
+def kv2_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[tuple[vault.VaultClient, MagicMock]]:
+    hvac_client = MagicMock()
+    hvac_client.is_authenticated.return_value = True
+    monkeypatch.setattr(vault.hvac, "Client", MagicMock(return_value=hvac_client))
+    monkeypatch.setattr(vault, "get_config", lambda: {"vault": {}})
+    with vault.VaultClient(
+        server="https://vault.example.com",
+        role_id="role",
+        secret_id="secret",
+        auto_refresh=False,
+    ) as client:
+        yield client, hvac_client.secrets.kv.v2.read_secret_version
+
+
+@pytest.mark.parametrize(
+    "version_argument",
+    [{}, {"version": None}, {"version": 0}, {"version": "0"}, {"version": ""}],
+)
+def test_kv2_latest_reads_use_version_zero(
+    kv2_client: tuple[vault.VaultClient, MagicMock],
+    version_argument: dict[str, int | str | None],
+) -> None:
+    client, read_version = kv2_client
+    read_version.side_effect = [
+        {"data": {"data": {"key": "old"}, "metadata": {"version": 1}}},
+        {"data": {"data": {"key": "new"}, "metadata": {"version": 2}}},
+    ]
+
+    secret = {"path": "test/secret", **version_argument}
+    assert client.read_all_with_version(secret) == ({"key": "old"}, 1)
+    assert client.read({**secret, "field": "key"}) == "new"
+    assert read_version.call_args_list == [
+        call(mount_point="test", path="secret", version=0),
+        call(mount_point="test", path="secret", version=0),
+    ]
+
+
+def test_kv2_rejects_latest_string(
+    kv2_client: tuple[vault.VaultClient, MagicMock], patch_sleep: MagicMock
+) -> None:
+    client, read_version = kv2_client
+
+    with pytest.raises(ValueError, match="LATEST"):
+        client.read_all({"path": "test/secret", "version": "LATEST"})
+    read_version.assert_not_called()
+
+
+def test_kv2_pinned_reads_reuse_cache(
+    kv2_client: tuple[vault.VaultClient, MagicMock],
+) -> None:
+    client, read_version = kv2_client
+    read_version.return_value = {
+        "data": {"data": {"key": "pinned"}, "metadata": {"version": 1}}
+    }
+
+    assert client.read_all({"path": "test/secret", "version": 1}) == {"key": "pinned"}
+    assert (
+        client.read({"path": "test/secret", "version": "1", "field": "key"}) == "pinned"
+    )
+    read_version.assert_called_once_with(mount_point="test", path="secret", version=1)
+
+
+def test_kv2_latest_read_fails_when_current_version_disappears(
+    kv2_client: tuple[vault.VaultClient, MagicMock], patch_sleep: MagicMock
+) -> None:
+    client, read_version = kv2_client
+    read_version.return_value = {
+        "data": {"data": {"key": "old"}, "metadata": {"version": 1}}
+    }
+    secret = {"path": "test/secret", "version": 0}
+    assert client.read_all(secret) == {"key": "old"}
+
+    read_version.side_effect = hvac.exceptions.InvalidPath()
+    with pytest.raises(vault.SecretVersionNotFoundError, match="version '0' not found"):
+        client.read_all(secret)
+    assert all(kwargs["version"] == 0 for _, kwargs in read_version.call_args_list)
+
+
+def test_kv2_missing_field_error_reports_resolved_version(
+    kv2_client: tuple[vault.VaultClient, MagicMock], patch_sleep: MagicMock
+) -> None:
+    client, read_version = kv2_client
+    read_version.return_value = {
+        "data": {"data": {"other": "value"}, "metadata": {"version": 7}}
+    }
+
+    with pytest.raises(
+        vault.SecretFieldNotFoundError, match=r"^test/secret/missing \(7\)$"
+    ):
+        client.read({"path": "test/secret", "field": "missing"})
 
 
 def test_refresh_client_auth_collapses_multiline_exception_message(

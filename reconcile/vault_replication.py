@@ -169,7 +169,7 @@ def copy_vault_secret(
     dry_run: bool, source_vault: VaultClient, dest_vault: VaultClient, path: str
 ) -> None:
     """Copies a secret from the source vault to the destination vault"""
-    secret_dict = {"path": path, "version": "LATEST"}
+    secret_dict = {"path": path, "version": 0}
 
     try:
         source_data, version = source_vault.read_all_with_version(secret_dict)

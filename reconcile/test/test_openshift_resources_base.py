@@ -31,6 +31,8 @@ from reconcile.utils import oc
 from reconcile.utils.exceptions import AppInterfaceSettingsError
 from reconcile.utils.openshift_resource import OpenshiftResource as OR
 from reconcile.utils.openshift_resource import ResourceInventory
+from reconcile.utils.secret_reader import VaultSecretReader
+from reconcile.utils.vault import VaultClient
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -47,11 +49,11 @@ def resource_settings() -> AppInterfaceSettingsV1:
 
 
 @pytest.fixture
-def vault_resource() -> dict[str, str | None]:
+def vault_resource() -> dict[str, str | int | None]:
     return {
         "provider": "vault-secret",
         "path": "example/secret",
-        "version": "1",
+        "version": 1,
         "name": "example",
         "labels": None,
         "annotations": None,
@@ -60,7 +62,7 @@ def vault_resource() -> dict[str, str | None]:
 
 
 def test_vault_resources_use_supplied_reader(
-    secret_reader: MagicMock, vault_resource: Mapping[str, str | None]
+    secret_reader: MagicMock, vault_resource: Mapping[str, str | int | None]
 ) -> None:
     secret_reader.read_all.return_value = {"key": "value"}
 
@@ -76,8 +78,49 @@ def test_vault_resources_use_supplied_reader(
     assert secret_reader.read_all.call_count == 2
     secret_reader.read_all.assert_called_with({
         "path": "example/secret",
-        "version": "1",
+        "version": 1,
     })
+
+
+def test_vault_resource_reads_rotated_latest_version(
+    vault_resource: Mapping[str, str | int | None], mocker: MockerFixture
+) -> None:
+    hvac_client = mocker.patch("reconcile.utils.vault.hvac.Client").return_value
+    hvac_client.is_authenticated.return_value = True
+    mocker.patch("reconcile.utils.vault.get_config", return_value={"vault": {}})
+    read_version = hvac_client.secrets.kv.v2.read_secret_version
+    read_version.side_effect = [
+        {"data": {"data": {"key": "before"}, "metadata": {"version": 1}}},
+        {"data": {"data": {"key": "after"}, "metadata": {"version": 2}}},
+    ]
+    resource = {**vault_resource, "version": 0}
+
+    with VaultClient(
+        server="https://vault.example.com",
+        role_id="role",
+        secret_id="secret",
+        auto_refresh=False,
+    ) as client:
+        reader = VaultSecretReader(client)
+        before = orb.fetch_openshift_resource(
+            resource=resource,
+            parent={},
+            repo_url=REPO_URL,
+            secret_reader=reader,
+        )
+        after = orb.fetch_openshift_resource(
+            resource=resource,
+            parent={},
+            repo_url=REPO_URL,
+            secret_reader=reader,
+        )
+
+    assert before.body["data"] == {"key": "YmVmb3Jl"}
+    assert after.body["data"] == {"key": "YWZ0ZXI="}
+    assert read_version.call_args_list == [
+        mocker.call(mount_point="example", path="secret", version=0),
+        mocker.call(mount_point="example", path="secret", version=0),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -85,6 +128,11 @@ def test_vault_resources_use_supplied_reader(
     [
         ("resource-template", "jinja2", '{{ vault("example", "key") }}'),
         ("resource-template", "extracurlyjinja2", '{{{ vault("example", "key") }}}'),
+        (
+            "resource-template",
+            "extracurlyjinja2",
+            '{{{ vault("example", "key", 0) }}}',
+        ),
         (
             "prometheus-rule",
             "resource-template-jinja2",
@@ -121,16 +169,16 @@ def test_resource_templates_use_supplied_reader(
     secret_reader.read_all.assert_called_once_with({
         "path": "example",
         "field": "",
-        "version": None,
+        "version": 0,
     })
 
 
 @pytest.mark.parametrize(
     ("tls_path", "tls_version"),
-    [(None, None), (None, "1"), ("example/tls", None), ("example/tls", "1")],
+    [(None, None), (None, 1), ("example/tls", None), ("example/tls", 1)],
 )
 def test_routes_use_supplied_reader_only_for_versioned_tls(
-    secret_reader: MagicMock, tls_path: str | None, tls_version: str | None
+    secret_reader: MagicMock, tls_path: str | None, tls_version: int | None
 ) -> None:
     secret_reader.read_all.return_value = {"termination": "edge", "key": "tls-key"}
 
@@ -263,7 +311,7 @@ def test_early_exit_desired_state_empty_namespaces_skips_settings(
 def test_desired_state_uses_supplied_reader(
     oc_cs1: oc.OCClient,
     secret_reader: MagicMock,
-    vault_resource: Mapping[str, str | None],
+    vault_resource: Mapping[str, str | int | None],
 ) -> None:
     secret_reader.read_all.return_value = {"key": "value"}
     ri = ResourceInventory()
@@ -287,7 +335,7 @@ def test_desired_state_uses_supplied_reader(
     assert resources["desired"]["example"].body["data"] == {"key": "dmFsdWU="}
     secret_reader.read_all.assert_called_once_with({
         "path": "example/secret",
-        "version": "1",
+        "version": 1,
     })
 
 
