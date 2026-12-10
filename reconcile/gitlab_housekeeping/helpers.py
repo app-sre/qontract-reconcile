@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import gitlab
 from gitlab.const import PipelineStatus
@@ -108,6 +108,19 @@ skip_ci_filter_unavailable = Counter(
 SQUASH_OPTION_ALWAYS = "always"
 
 SKIP_CI_FILTER_UNAVAILABLE_STAGES = ("label_events", "bot_email", "commit")
+
+
+def filter_external_ci_pipelines(pipelines: list[Any]) -> list[Any]:
+    """Keep only Jenkins-verdict rows (source=external).
+
+    Merge gates of OMM-active repos call this: a green native GitLab CI
+    pipeline (e.g. on the MR's merge ref, a SHA Jenkins never reports on)
+    must not authorize a merge Jenkins would reject (APPSRE-15890, the
+    2026-12-07 red merge). Worst status among the kept rows is unchanged
+    (APPSRE-15816). Repos without ``multi_merge`` never call this, so
+    native-CI-only repos keep gating on their own verdicts.
+    """
+    return [p for p in pipelines if getattr(p, "source", None) == "external"]
 
 
 def init_skip_ci_metrics(project_id: int | str) -> None:

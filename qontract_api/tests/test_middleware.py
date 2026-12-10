@@ -17,9 +17,18 @@ from qontract_api.middleware import _decompress_gzip_bounded, _read_compressed_b
 from qontract_api.models import TokenData
 
 
-@pytest.mark.parametrize("health_path", ["/health/live", "/health/ready"])
+@pytest.mark.parametrize(
+    ("health_path", "expected_status"),
+    [
+        ("/health/live", HTTPStatus.OK),
+        ("/health/ready", HTTPStatus.SERVICE_UNAVAILABLE),
+    ],
+)
 def test_health_check_requests_are_logged_at_debug(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch, health_path: str
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    health_path: str,
+    expected_status: HTTPStatus,
 ) -> None:
     """Test that health probe requests log Start/Done at DEBUG, not INFO."""
     mock_info = MagicMock()
@@ -29,7 +38,7 @@ def test_health_check_requests_are_logged_at_debug(
 
     response = client.get(health_path)
 
-    assert response.status_code == HTTPStatus.OK
+    assert response.status_code == expected_status
     assert mock_debug.call_count == 2
     mock_info.assert_not_called()
 

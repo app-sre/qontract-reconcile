@@ -11,11 +11,13 @@ from reconcile.gql_definitions.common.smtp_client_settings import SmtpSettingsV1
 from reconcile.gql_definitions.fragments.user import User
 from reconcile.gql_definitions.fragments.vault_secret import VaultSecret
 from reconcile.utils.gitlab_api import GitLabApi
+from reconcile.utils.mr import init_from_sqs_message
 from reconcile.utils.mr.base import (
     MergeRequestBase,
     MergeRequestProcessingError,
     app_interface_email,
 )
+from reconcile.utils.mr.labels import AUTO_MERGE
 from reconcile.utils.mr.promote_qontract import (
     PromoteQontractReconcileCommercial,
     PromoteQontractSchemas,
@@ -396,6 +398,54 @@ def test_promote_qontract_schemas_skips_gitlab_ci_when_missing() -> None:
 
     gitlab_cli.update_file.assert_called_once()
     assert gitlab_cli.update_file.call_args.kwargs["file_path"] == ".env"
+
+
+@pytest.mark.parametrize(
+    ("pr_type", "project_display_name"),
+    [
+        ("promote_qontract_server", "qontract-server"),
+        ("promote_qontract_reconcile", "qontract-reconcile"),
+        ("promote_qontract_schemas", "qontract-schemas"),
+        ("promote_qontract_validator", "qontract-validator"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("github_user_id", "expected_labels"),
+    [
+        ("red-hat-konflux[bot]", [AUTO_MERGE]),
+        ("renovate[bot]", []),
+        ("human", []),
+        (None, []),
+    ],
+)
+def test_promote_qontract_labels_from_sqs_author(
+    pr_type: str,
+    project_display_name: str,
+    github_user_id: str | None,
+    expected_labels: list[str],
+) -> None:
+    message = {
+        "pr_type": pr_type,
+        "version": "abcdef1",
+        "commit_sha": "abcdef1" + "0" * 33,
+    }
+    if github_user_id is not None:
+        message["github_user_id"] = github_user_id
+
+    mr = init_from_sqs_message(message)
+
+    assert mr.sqs_data == {
+        **message,
+        "pr_type": pr_type,
+        "github_user_id": github_user_id,
+    }
+    with patch("reconcile.utils.mr.promote_qontract.get_users", return_value=[]):
+        gitlab_data = mr.gitlab_data(target_branch="master")
+    expected_title = f"[{pr_type}] promote {project_display_name} to version abcdef1"
+    if github_user_id is not None:
+        expected_title += f" by {github_user_id}"
+    assert gitlab_data["title"] == expected_title
+    assert gitlab_data["labels"] == expected_labels
 
 
 def test_promote_qontract_validator_updates_env_and_gitlab_ci() -> None:
