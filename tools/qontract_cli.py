@@ -3141,12 +3141,7 @@ def systems_and_tools(ctx: click.Context) -> None:
 @click.option(
     "--vault-instance",
     default=None,
-    help="Scope Vault policies and mounts to one Vault instance address (e.g. https://vault.devshift.net).",
-)
-@click.option(
-    "--superuser-role-pattern",
-    default=None,
-    help="Optional regex matching tenant-wide superuser roles to separate from sub-team write owners.",
+    help="Scope Vault policies and mounts to one Vault instance address (defaults to vault.server in config).",
 )
 @click.option(
     "--app",
@@ -3161,7 +3156,7 @@ def systems_and_tools(ctx: click.Context) -> None:
 @click.option(
     "--vault-output-path",
     default="",
-    help="Vault output prefix used by ERv1 terraform-resources (e.g. app-sre/integrations-output).",
+    help="Vault output prefix used by ERv1 terraform-resources (defaults to vault.output_path in config).",
 )
 @click.option(
     "--only-gaps",
@@ -3173,7 +3168,6 @@ def systems_and_tools(ctx: click.Context) -> None:
 def secret_inventory(
     ctx: click.Context,
     vault_instance: str | None,
-    superuser_role_pattern: str | None,
     app: str | None,
     mount: str | None,
     vault_output_path: str,
@@ -3183,44 +3177,56 @@ def secret_inventory(
         CLI_COLUMNS,
         build_inventory,
         filter_inventory,
+        get_configured_vault_output_path,
         get_configured_vault_server,
         query_inventory_data,
+        render_markdown_report,
         to_cli_rows,
         validate_scoped_consumer_vault,
+        validate_scoped_vault_output_path,
     )
 
+    configured_vault_server = get_configured_vault_server()
+    effective_vault_instance = vault_instance or configured_vault_server
+    effective_vault_output_path = (
+        vault_output_path or get_configured_vault_output_path()
+    )
     try:
         consumer_vault_instance = validate_scoped_consumer_vault(
-            vault_instance,
-            get_configured_vault_server(),
+            effective_vault_instance,
+            configured_vault_server,
+        )
+        erv1_vault_output_path = validate_scoped_vault_output_path(
+            effective_vault_instance,
+            effective_vault_output_path,
         )
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
 
-    compiled_superuser = (
-        re.compile(superuser_role_pattern, re.IGNORECASE)
-        if superuser_role_pattern
-        else None
-    )
     gql_data = query_inventory_data(gql.get_api().query)
     try:
         records = build_inventory(
             gql_data,
-            vault_instance=vault_instance,
+            vault_instance=effective_vault_instance,
             consumer_vault_instance=consumer_vault_instance,
-            erv1_vault_output_path=vault_output_path or None,
-            superuser_role_pattern=compiled_superuser,
+            erv1_vault_output_path=erv1_vault_output_path,
         )
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
     filtered = filter_inventory(records, app=app, mount=mount, only_gaps=only_gaps)
     output_fmt = ctx.obj["options"].get("output")
-    max_consumers = None if output_fmt in {"json", "yaml"} else 3
-    print_output(
-        ctx.obj["options"],
-        to_cli_rows(filtered, max_consumers=max_consumers),
-        CLI_COLUMNS,
-    )
+    if output_fmt == "md":
+        print(
+            render_markdown_report(filtered, vault_instance=effective_vault_instance),
+            end="",
+        )
+    else:
+        max_consumers = None if output_fmt in {"json", "yaml"} else 3
+        print_output(
+            ctx.obj["options"],
+            to_cli_rows(filtered, max_consumers=max_consumers),
+            CLI_COLUMNS,
+        )
 
 
 @get.command(short_help="get integration logs")

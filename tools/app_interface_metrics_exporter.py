@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import re
 from typing import TYPE_CHECKING
 
 import click
@@ -29,9 +28,11 @@ from tools.cli_commands.secret_inventory import (
     SecretInventoryMetricBucket,
     build_inventory,
     compute_metric_buckets,
+    get_configured_vault_output_path,
     get_configured_vault_server,
     query_inventory_data,
     validate_scoped_consumer_vault,
+    validate_scoped_vault_output_path,
 )
 
 if TYPE_CHECKING:
@@ -129,50 +130,46 @@ def publish_vault_secret_inventory(
     default=None,
     help="Vault instance address to enable and scope secret inventory metrics (opt-in).",
 )
-@click.option(
-    "--superuser-role-pattern",
-    default=None,
-    help="Optional regex matching tenant-wide superuser roles to separate from sub-team write owners.",
-)
 def main(
     configfile: str,
     dry_run: bool,
     log_level: str,
     vault_output_path: str = "",
     vault_instance: str | None = None,
-    superuser_role_pattern: str | None = None,
 ) -> None:
     init_env(log_level=log_level, config_file=configfile)
-    gqlapi = gql.get_api()
-    repos = get_tf_repo_inventory(gqlapi)
-    publish_tf_repo_inventory(repos)
-    onboarding_status = get_onboarding_status(gqlapi)
-    publish_onboarding_status_metrics(onboarding_status)
+    consumer_vault_instance: str | None = None
+    erv1_vault_output_path: str | None = None
     if vault_instance:
         try:
             consumer_vault_instance = validate_scoped_consumer_vault(
                 vault_instance,
                 get_configured_vault_server(),
             )
+            erv1_vault_output_path = validate_scoped_vault_output_path(
+                vault_instance,
+                vault_output_path or get_configured_vault_output_path(),
+            )
         except ValueError as exc:
             raise click.ClickException(str(exc)) from exc
-        compiled_superuser = (
-            re.compile(superuser_role_pattern, re.IGNORECASE)
-            if superuser_role_pattern
-            else None
-        )
+    gqlapi = gql.get_api()
+    repos = get_tf_repo_inventory(gqlapi)
+    publish_tf_repo_inventory(repos)
+    onboarding_status = get_onboarding_status(gqlapi)
+    publish_onboarding_status_metrics(onboarding_status)
+    if vault_instance:
         gql_data = query_inventory_data(gqlapi.query)
         try:
             secret_records = build_inventory(
                 gql_data,
                 vault_instance=vault_instance,
                 consumer_vault_instance=consumer_vault_instance,
-                erv1_vault_output_path=vault_output_path or None,
-                superuser_role_pattern=compiled_superuser,
+                erv1_vault_output_path=erv1_vault_output_path,
             )
         except ValueError as exc:
             raise click.ClickException(str(exc)) from exc
-        publish_vault_secret_inventory(compute_metric_buckets(secret_records))
+        with metrics.transactional_metrics("vault-secret-inventory"):
+            publish_vault_secret_inventory(compute_metric_buckets(secret_records))
 
 
 if __name__ == "__main__":

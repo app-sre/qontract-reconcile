@@ -7,9 +7,7 @@ without ever reading Vault secret values (/data/*).
 Phase 1 intentionally evaluates Vault policies offline from qontract-server
 GraphQL (using python-hcl2 + JSON parsing) rather than calling Vault's native
 ``POST /v1/sys/capabilities`` API so the inventory join itself requires zero
-live Vault API calls or credentials. Note that the scheduled reporter's
-``mr_client_gateway`` may still authenticate to Vault to fetch GitLab
-credentials when ``vault: true`` is enabled in app-interface settings.
+live Vault API calls or credentials.
 """
 
 from __future__ import annotations
@@ -68,10 +66,6 @@ _LEGACY_POLICY_CAPABILITIES: dict[str, frozenset[str]] = {
     "write": frozenset({"create", "read", "update", "delete", "list"}),
     "sudo": frozenset({"create", "read", "update", "delete", "list", "sudo"}),
 }
-DEFAULT_ADMIN_ROLE_RE = re.compile(
-    r"^(?:app[-_]?sre|app[-_]?sre[-_]?(?:emeritus|vault|admin)|(?:app[-_]?sre[-_]?)?vault[-_]?admin|root|qontract[-_]?reconcile|vault[-_]?manager)$",
-    re.IGNORECASE,
-)
 
 _HCL2_SERIALIZATION_OPTIONS = SerializationOptions(
     with_comments=False,
@@ -130,8 +124,6 @@ class SecretRecord:
     owner_source: str
     owner_app_code: str | None
     write_rbac_roles: tuple[str, ...]
-    superuser_write_rbac_roles: tuple[str, ...]
-    admin_write_rbac_roles: tuple[str, ...]
     machine_write_roles: tuple[str, ...]
     producer: str
     producer_source: str
@@ -455,6 +447,18 @@ def get_configured_vault_server() -> str | None:
     return None
 
 
+def get_configured_vault_output_path() -> str | None:
+    """Return the configured ERv1 Vault output path prefix from vault.output_path, if any."""
+    vault_cfg = config.get_config().get("vault")
+    if isinstance(vault_cfg, Mapping):
+        output_path = vault_cfg.get("output_path")
+        if isinstance(output_path, str):
+            cleaned = output_path.strip().strip("/")
+            if cleaned:
+                return cleaned
+    return None
+
+
 def validate_scoped_consumer_vault(
     vault_instance: str | None,
     consumer_vault_instance: str | None,
@@ -486,14 +490,26 @@ def validate_scoped_consumer_vault(
     return norm_consumer
 
 
+def validate_scoped_vault_output_path(
+    vault_instance: str | None,
+    vault_output_path: str | None,
+) -> str | None:
+    """Validate that a scoped Vault run provides an ERv1 vault output path prefix."""
+    cleaned = (vault_output_path or "").strip("/")
+    if vault_instance and not cleaned:
+        raise ValueError(
+            f"Scoped --vault-instance ({vault_instance}) requires --vault-output-path "
+            "(or vault.output_path in config) for complete ERv1 owner attribution."
+        )
+    return cleaned or None
+
+
 def build_inventory(
     gql_data: VaultSecretInventoryQueryData,
     *,
     vault_instance: str | None = None,
     consumer_vault_instance: str | None = None,
     erv1_vault_output_path: str | None = None,
-    admin_role_pattern: re.Pattern[str] = DEFAULT_ADMIN_ROLE_RE,
-    superuser_role_pattern: re.Pattern[str] | None = None,
 ) -> list[SecretRecord]:
     """Join GraphQL Vault RBAC, ER specs, and namespace consumers into SecretRecords."""
     target_inst = normalize_vault_address(vault_instance) if vault_instance else None
@@ -753,21 +769,13 @@ def build_inventory(
         er_match = er_path_index.get(vpath)
 
         human_writers: set[str] = set()
-        superuser_writers: set[str] = set()
-        admin_writers: set[str] = set()
         machine_writers: set[str] = set()
         pset_write_cache: dict[tuple[str, frozenset[str]], bool] = {
             pset_key: policy_grants_write(rules, vpath, kv_version=kv_version)
             for pset_key, rules in policy_set_rules.items()
         }
         for rname, pset_key in human_role_policy_sets:
-            if not pset_write_cache[pset_key]:
-                continue
-            if admin_role_pattern.search(rname):
-                admin_writers.add(rname)
-            elif superuser_role_pattern and superuser_role_pattern.search(rname):
-                superuser_writers.add(rname)
-            else:
+            if pset_write_cache[pset_key]:
                 human_writers.add(rname)
         for vrname, pset_key in machine_role_policy_sets:
             if pset_write_cache[pset_key]:
@@ -786,12 +794,6 @@ def build_inventory(
         elif human_writers:
             owners = tuple(sorted(human_writers))
             owner_source = "vault-rbac-write"
-        elif superuser_writers:
-            owners = tuple(sorted(superuser_writers))
-            owner_source = "vault-rbac-superuser-only"
-        elif admin_writers:
-            owners = tuple(sorted(admin_writers))
-            owner_source = "vault-rbac-admin-only"
         elif len(direct_consumer_apps) == 1:
             owners = (direct_consumer_apps[0],)
             owner_source = "inferred-single-consumer"
@@ -838,8 +840,6 @@ def build_inventory(
                 owner_source=owner_source,
                 owner_app_code=owner_app_code,
                 write_rbac_roles=tuple(sorted(human_writers)),
-                superuser_write_rbac_roles=tuple(sorted(superuser_writers)),
-                admin_write_rbac_roles=tuple(sorted(admin_writers)),
                 machine_write_roles=tuple(sorted(machine_writers)),
                 producer=producer,
                 producer_source=producer_source,
@@ -1021,27 +1021,21 @@ def render_markdown_report(
     for mount, cnt in sorted(mount_counts.items(), key=lambda x: (-x[1], x[0])):
         ms = by_mount[mount]
         kv = ms[0].kv_version
-        t_rbac = sum(
-            1
-            for r in ms
-            if r.owner_source in {"vault-rbac-write", "vault-rbac-superuser-only"}
-        )
-        a_rbac = sum(1 for r in ms if r.owner_source == "vault-rbac-admin-only")
+        rbac_cnt = sum(1 for r in ms if r.owner_source == "vault-rbac-write")
         er_cnt = sum(1 for r in ms if r.owner_source == "graphql-er-spec")
         op_cnt = sum(1 for r in ms if r.is_opaque_unclassified)
         mount_rows.append([
             f"`{mount}`",
             kv,
             cnt,
-            t_rbac,
-            a_rbac,
+            rbac_cnt,
             er_cnt,
             f"{op_cnt} ({_pct(op_cnt, cnt)})",
         ])
     mount_table = _render_markdown_table(
-        ["Mount", "KV", "Paths", "Tenant RBAC", "Admin-Only", "ER Spec", "Opaque"],
+        ["Mount", "KV", "Paths", "Vault RBAC", "ER Spec", "Opaque"],
         mount_rows,
-        colalign=("left", "center", "right", "right", "right", "right", "right"),
+        colalign=("left", "center", "right", "right", "right", "right"),
     )
 
     sections = [

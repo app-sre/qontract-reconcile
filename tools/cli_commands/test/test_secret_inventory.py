@@ -12,12 +12,12 @@ from reconcile.gql_definitions.vault_secret_inventory.vault_secret_inventory imp
 )
 from tools import qontract_cli
 from tools.cli_commands.secret_inventory import (
-    DEFAULT_ADMIN_ROLE_RE,
     SecretInventoryMetricBucket,
     build_inventory,
     compute_metric_buckets,
     derive_pickup_mode,
     filter_inventory,
+    get_configured_vault_output_path,
     normalize_vault_address,
     parse_vault_policy_hcl,
     policy_grants_write,
@@ -25,6 +25,7 @@ from tools.cli_commands.secret_inventory import (
     render_markdown_report,
     to_cli_rows,
     validate_scoped_consumer_vault,
+    validate_scoped_vault_output_path,
     vault_glob_matches,
 )
 
@@ -401,7 +402,7 @@ def test_cross_policy_deny_overrides_write_per_role() -> None:
         )
     }
     ims = records["osd-sre/ims/ims-prod"]
-    assert ims.owners == ("sre",)
+    assert ims.owners == ("app-sre", "sre")
     assert "sre-restricted" not in ims.write_rbac_roles
 
 
@@ -460,29 +461,6 @@ def test_kv2_raw_api_path_matching_handles_plus_and_rejects_missing_data_prefix(
     assert policy_grants_write(rules, "osd-sre/foo/secret", kv_version="kv-v1") is True
 
 
-def test_default_admin_role_regex_is_anchored() -> None:
-    for admin_role in (
-        "app-sre",
-        "app-sre-emeritus",
-        "app-sre-vault",
-        "app-sre-admin",
-        "app-sre-vault-admin",
-        "vault-admin",
-        "root",
-        "qontract-reconcile",
-        "vault-manager",
-    ):
-        assert DEFAULT_ADMIN_ROLE_RE.search(admin_role) is not None, admin_role
-
-    for non_admin_role in (
-        "grassroots-team",
-        "my-root-role",
-        "app-sre-tenant",
-        "team-vault-admin-ro",
-    ):
-        assert DEFAULT_ADMIN_ROLE_RE.search(non_admin_role) is None, non_admin_role
-
-
 def test_derive_pickup_mode_exact_recycle_and_no_reloader_prefix_heuristic() -> None:
     assert derive_pickup_mode({"qontract.recycle": "true"}, {}) == (
         "qontract-recycle",
@@ -516,16 +494,16 @@ def test_build_inventory_scopes_vault_instance_and_separates_owners() -> None:
 
     ims = records["osd-sre/ims/ims-prod"]
     assert ims.kv_version == "kv-v2"
-    assert ims.owners == ("sre",)
+    assert ims.owners == ("app-sre", "sre")
     assert ims.owner_source == "vault-rbac-write"
-    assert ims.admin_write_rbac_roles == ("app-sre",)
+    assert ims.write_rbac_roles == ("app-sre", "sre")
     assert ims.consumers[0].pickup_mode == "qontract-recycle"
     assert ims.is_opaque_unclassified is True
 
     sast = records["app-sre/creds/sast"]
     assert sast.kv_version == "kv-v1"
     assert sast.owners == ("app-sre",)
-    assert sast.owner_source == "vault-rbac-admin-only"
+    assert sast.owner_source == "vault-rbac-write"
     assert sast.is_shared_secret is True
     assert sast.is_opaque_unclassified is True
 
@@ -675,7 +653,7 @@ def test_filter_metrics_rows_and_markdown() -> None:
             SecretInventoryMetricBucket(
                 mount="app-sre",
                 kv_version="kv-v1",
-                owner_source="vault-rbac-admin-only",
+                owner_source="vault-rbac-write",
                 classified="false",
                 shared="true",
             )
@@ -692,7 +670,7 @@ def test_filter_metrics_rows_and_markdown() -> None:
     assert "`osd-sre/ims/ims-prod`" in md
 
 
-def test_superuser_role_pattern_and_shared_blast_radius_section() -> None:
+def test_shared_blast_radius_section_and_all_human_writers() -> None:
     raw = _sample_raw_gql_data()
     raw["roles"].append({
         "name": "tenant-superuser",
@@ -741,13 +719,12 @@ def test_superuser_role_pattern_and_shared_blast_radius_section() -> None:
     records = build_inventory(
         _sample_gql_data(raw),
         vault_instance="https://vault.devshift.net",
-        superuser_role_pattern=re.compile(r"^tenant-superuser$"),
     )
     by_path = {r.vault_path: r for r in records}
 
     ims = by_path["osd-sre/ims/ims-prod"]
-    assert ims.owners == ("sre",)
-    assert ims.superuser_write_rbac_roles == ("tenant-superuser",)
+    assert ims.owners == ("app-sre", "sre", "tenant-superuser")
+    assert ims.write_rbac_roles == ("app-sre", "sre", "tenant-superuser")
 
     md = render_markdown_report(records, vault_instance="https://vault.devshift.net")
     assert "## Top Shared Secrets (Blast Radius)" in md
@@ -979,6 +956,17 @@ def test_normalize_vault_address_and_scoped_validation() -> None:
         validate_scoped_consumer_vault(
             "https://vault.stage.example.com", "https://vault.example.com"
         )
+    assert (
+        validate_scoped_vault_output_path(
+            "https://vault.example.com", "/app-sre/integrations-output/"
+        )
+        == "app-sre/integrations-output"
+    )
+    assert validate_scoped_vault_output_path(None, "") is None
+    with pytest.raises(ValueError, match="requires --vault-output-path"):
+        validate_scoped_vault_output_path("https://vault.example.com", "")
+    with pytest.raises(ValueError, match="requires --vault-output-path"):
+        validate_scoped_vault_output_path("https://vault.example.com", "/")
 
 
 def test_erv1_ignores_delete_and_preserves_s3_even_with_managed_by_erv2() -> None:
@@ -1091,10 +1079,10 @@ def test_erv1_excludes_aws_iam_role_managed_by_erv2() -> None:
             erv1_vault_output_path="app-sre/integrations-output",
         )
     }
-    # Flagged aws-iam-role is excluded by ERv1 and unsupported by ERv2, so RBAC owner is preserved
+    # Flagged aws-iam-role is excluded by ERv1 and unsupported by ERv2, so RBAC owners are preserved
     flagged = records[f"{base_v1}/flagged-role-iam"]
     assert flagged.owner_source == "vault-rbac-write"
-    assert flagged.owners == ("sre",)
+    assert flagged.owners == ("app-sre", "sre")
 
     # Unflagged aws-iam-role remains attributed to ERv1 terraform-resources
     unflagged = records[f"{base_v1}/unflagged-role-iam"]
@@ -1254,8 +1242,26 @@ def test_qontract_cli_get_secret_inventory_smoke(mocker: MockerFixture) -> None:
         "tools.cli_commands.secret_inventory.get_configured_vault_server",
         return_value="https://vault.devshift.net",
     )
+    mocker.patch(
+        "tools.cli_commands.secret_inventory.get_configured_vault_output_path",
+        return_value="app-sre/integrations-output",
+    )
 
     runner = CliRunner()
+    # Bare invocation (as run by app-interface-output) pulls vault.server and vault.output_path
+    # from config and prints the full Markdown report on -o md.
+    md_res = runner.invoke(
+        qontract_cli.get,
+        ["-o", "md", "secret-inventory"],
+        obj={},
+    )
+    assert md_res.exit_code == 0, md_res.output
+    assert "# Vault Secret Inventory Report" in md_res.output
+    assert "**Vault Instance Scope:** `https://vault.devshift.net`" in md_res.output
+    assert "## Coverage Summary" in md_res.output
+    assert "## Secret Paths" in md_res.output
+    assert "`osd-sre/ims/ims-prod`" in md_res.output
+
     json_res = runner.invoke(
         qontract_cli.get,
         [
@@ -1264,6 +1270,8 @@ def test_qontract_cli_get_secret_inventory_smoke(mocker: MockerFixture) -> None:
             "secret-inventory",
             "--vault-instance",
             "https://vault.devshift.net",
+            "--vault-output-path",
+            "app-sre/integrations-output",
             "--app",
             "sre",
             "--only-gaps",
@@ -1279,10 +1287,28 @@ def test_qontract_cli_get_secret_inventory_smoke(mocker: MockerFixture) -> None:
     )
     assert "(+1 more)" not in rows[0]["consumer_apps"]
 
-    # Scoped CLI command fails closed when vault.server is unset
+    # Scoped CLI command fails closed when neither --vault-output-path nor vault.output_path is set
     mock_query = mocker.patch(
         "tools.cli_commands.secret_inventory.query_inventory_data"
     )
+    mocker.patch(
+        "tools.cli_commands.secret_inventory.get_configured_vault_output_path",
+        return_value=None,
+    )
+    missing_prefix_res = runner.invoke(
+        qontract_cli.get,
+        [
+            "secret-inventory",
+            "--vault-instance",
+            "https://vault.devshift.net",
+        ],
+        obj={},
+    )
+    assert missing_prefix_res.exit_code != 0
+    assert "--vault-output-path" in missing_prefix_res.output
+    mock_query.assert_not_called()
+
+    # Scoped CLI command fails closed when vault.server is unset
     mocker.patch(
         "tools.cli_commands.secret_inventory.get_configured_vault_server",
         return_value=None,
@@ -1293,9 +1319,31 @@ def test_qontract_cli_get_secret_inventory_smoke(mocker: MockerFixture) -> None:
             "secret-inventory",
             "--vault-instance",
             "https://vault.devshift.net",
+            "--vault-output-path",
+            "app-sre/integrations-output",
         ],
         obj={},
     )
     assert fail_res.exit_code != 0
     assert "requires a configured vault.server" in fail_res.output
     mock_query.assert_not_called()
+
+
+def test_get_configured_vault_output_path(mocker: MockerFixture) -> None:
+    mocker.patch(
+        "tools.cli_commands.secret_inventory.config.get_config",
+        return_value={"vault": {"output_path": " /app-sre/integrations-output/ "}},
+    )
+    assert get_configured_vault_output_path() == "app-sre/integrations-output"
+
+    mocker.patch(
+        "tools.cli_commands.secret_inventory.config.get_config",
+        return_value={"vault": {"output_path": " / "}},
+    )
+    assert get_configured_vault_output_path() is None
+
+    mocker.patch(
+        "tools.cli_commands.secret_inventory.config.get_config",
+        return_value={},
+    )
+    assert get_configured_vault_output_path() is None
