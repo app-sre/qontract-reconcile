@@ -884,7 +884,6 @@ class DamJobHarness:
             db_access=db_access,
             namespace=self.namespace,
             admin_secret_name=E2E_ADMIN_SECRET_NAME,
-            engine="postgres",
             secret_reader=self.secret_reader,
             vault_output_path="vault-out",
             vault_client=self.vault_client,

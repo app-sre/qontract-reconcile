@@ -274,7 +274,6 @@ def _run_harness_entry(
         db_access=db_access,
         namespace=harness.namespace,
         admin_secret_name=E2E_ADMIN_SECRET_NAME,
-        engine="postgres",
         secret_reader=harness.secret_reader,
         vault_output_path="vault-out",
         vault_client=harness.vault_client,

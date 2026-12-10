@@ -625,7 +625,6 @@ def _process_db_access(
     db_access: DatabaseAccessV1,
     namespace: NamespaceV1,
     admin_secret_name: str,
-    engine: str,
     secret_reader: SecretReaderBase,
     vault_output_path: str,
     vault_client: VaultClient,
@@ -1118,6 +1117,15 @@ class DatabaseAccessManagerIntegration(QontractReconcileIntegration):
                     else:
                         admin_secret_name = resource.output_resource_name
 
+                    # validate the engine once per resource: every entry
+                    # of this resource is processed against it, and a bad
+                    # engine skips only this resource
+                    try:
+                        get_db_engine(resource)
+                    except ValueError as e:
+                        encountered_errors.append(e)
+                        continue
+
                     # resolve usernames per entry: entries that fail
                     # resolution (no username, no role) are collected
                     # as errors without blocking the valid entries
@@ -1148,7 +1156,6 @@ class DatabaseAccessManagerIntegration(QontractReconcileIntegration):
                                 db_access=db_access,
                                 namespace=namespace,
                                 admin_secret_name=admin_secret_name,
-                                engine=get_db_engine(resource),
                                 secret_reader=self.secret_reader,
                                 vault_output_path=self.params.vault_output_path,
                                 vault_client=vault_client,
