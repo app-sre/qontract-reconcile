@@ -566,6 +566,19 @@ class OpenshiftResourceInventoryGauge(OpenshiftResourceBaseMetric, GaugeMetric):
         return "qontract_reconcile_openshift_resource_inventory"
 
 
+class OpenshiftVaultSecretMissingGauge(OpenshiftResourceBaseMetric, GaugeMetric):
+    "Gauge marking a vault-secret skipped due to a missing vault secret version"
+
+    cluster: str
+    namespace: str
+    path: str
+    version: str
+
+    @classmethod
+    def name(cls) -> str:
+        return "qontract_reconcile_openshift_vault_secret_missing"
+
+
 class ResourceInventory:
     def __init__(self) -> None:
         self._clusters: dict[str, dict[str, dict[str, dict[str, Any]]]] = {}
@@ -692,6 +705,30 @@ class ResourceInventory:
             for namespace_name, namespace in cluster.items():
                 for resource_type, resource in namespace.items():
                     yield (cluster_name, namespace_name, resource_type, resource)
+
+    def remove_current(
+        self,
+        cluster: str,
+        namespace: str,
+        resource_type: str,
+        name: str,
+    ) -> None:
+        """Remove a resource from the current-state inventory.
+
+        Used to exclude resources that must neither be deleted nor
+        applied in the current run, e.g. Secrets skipped because their
+        referenced vault secret version is missing. A no-op if the
+        resource is not in the inventory.
+        """
+        with self._lock:
+            current = (
+                self._clusters
+                .get(cluster, {})
+                .get(namespace, {})
+                .get(resource_type, {})
+                .get("current", {})
+            )
+            current.pop(name, None)
 
     def register_error(self, cluster: str | None = None) -> None:
         self._error_registered = True
