@@ -60,7 +60,10 @@ def _repo_belongs_to_instance(instance_url: str, repo_url: str) -> bool:
     try:
         if not same_origin(instance, repo):
             return False
-    except ValueError:
+    except ValueError as exc:
+        logging.warning(
+            f"Skipping repo with invalid URL {repo_url!r} for instance {instance_url!r}: {exc}"
+        )
         return False
 
     instance_path = instance.path.rstrip("/")
