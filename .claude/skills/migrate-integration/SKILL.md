@@ -580,8 +580,13 @@ Phases have dependencies. Document these in the migration plan so phases can be 
   only as granular as its message — cluster-level guards (e.g. the delete-all
   guard, whose message names only the cluster) do not identify the pool, so
   equal error counts can match across different pools. Future parity
-  harnesses should record pool identity for cluster-level errors through a
-  source other than the error message (e.g. the plan's action set). Note the limit: identity equality does
+  harnesses must not rely on the plan's action set for this either:
+  guards that fire before an action is added (e.g. the delete-all
+  guard, which records its error and continues) leave no trace of the
+  rejected pool in the returned actions. Record pool identity for
+  rejected candidates explicitly — capture the pre-guard delete
+  candidates, or have the service return structured errors carrying
+  the pool id. Note the limit: identity equality does
   not establish payload parity (two updates with the same identity but different
   replica counts or labels compare equal) — compare payloads separately where
   those differences matter. Note the
