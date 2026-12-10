@@ -1189,7 +1189,6 @@ def test_pull_secret_uses_dockerconfigjson_type(mocker: MockerFixture) -> None:
         "cluster",
         "namespace",
         MagicMock(),
-        "vault-out",
         "vault/path",
         None,
     )

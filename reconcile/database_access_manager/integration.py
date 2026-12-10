@@ -587,7 +587,6 @@ def _ensure_pull_secret(
     cluster_name: str,
     namespace_name: str,
     secret_reader: SecretReaderBase,
-    vault_output_path: str,
     pull_secret_path: str | None,
     pull_secret_version: str | None,
 ) -> str | None:
@@ -675,7 +674,6 @@ def _process_db_access(
             cluster_name,
             namespace_name,
             secret_reader,
-            vault_output_path,
             pull_secret_path,
             pull_secret_version,
         )
