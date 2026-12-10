@@ -70,10 +70,7 @@ from reconcile.utils.runtime.integration import DesiredStateShardConfig
 from reconcile.utils.secret_reader import SecretReaderBase, create_secret_reader
 from reconcile.utils.semver_helper import make_semver
 from reconcile.utils.sharding import is_in_shard
-from reconcile.utils.vault import (
-    SecretVersionIsNoneError,
-    SecretVersionNotFoundError,
-)
+from reconcile.utils.vault import SecretVersionNotFoundError
 
 # +-----------------------+-------------------------+-------------+
 # |   Current / Desired   |         Present         | Not Present |
@@ -421,7 +418,7 @@ def fetch_provider_resource(
 
 def fetch_provider_vault_secret(
     path: str,
-    version: str,
+    version: int,
     name: str,
     labels: Mapping[str, str] | None,
     annotations: Mapping[str, str],
@@ -485,7 +482,7 @@ def assert_valid_secret_keys(secrets_data: dict[str, str]) -> None:
 def fetch_provider_route(
     resource: Mapping,
     tls_path: str | None,
-    tls_version: str | None,
+    tls_version: int | None,
     secret_reader: SecretReaderBase,
     repo_url: str,
 ) -> OR:

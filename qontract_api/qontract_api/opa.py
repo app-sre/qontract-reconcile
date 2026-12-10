@@ -121,9 +121,19 @@ class OPAClient:
             opa_decisions_total.labels(result="error", obj=obj).inc()
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
 
-        opa_result = response.json().get("result", {})
+        try:
+            opa_result = response.json()["result"]
+            authorized = opa_result.get("authorized")
+        except ValueError, KeyError, TypeError, AttributeError:
+            logger.exception(
+                "OPA returned malformed response (fail-closed)",
+                username=username,
+                operation=obj,
+            )
+            opa_decisions_total.labels(result="error", obj=obj).inc()
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN) from None
 
-        if not opa_result.get("authorized"):
+        if not authorized:
             logger.warning(
                 "OPA authorization denied",
                 username=username,

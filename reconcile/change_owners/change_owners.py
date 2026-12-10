@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import sys
 import traceback
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from reconcile import queries
@@ -61,14 +62,10 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
     from collections.abc import Set as AbstractSet
 
-    from gitlab.v4.objects import ProjectMergeRequest
 
 QONTRACT_INTEGRATION = "change-owners"
 QONTRACT_INTEGRATION_VERSION = make_semver(0, 1, 0)
-
-
-class NotAdmittedError(Exception):
-    pass
+CHANGE_COVERAGE_REPORT_HEADER = "Change coverage report"
 
 
 def cover_changes(
@@ -179,6 +176,7 @@ def build_status_message(
     change_admitted: bool,
     approver_reachability: set[str],
     supported_commands: list[str],
+    self_service_approved: bool = False,
 ) -> str:
     """
     Build a user-friendly status message based on the MR state.
@@ -199,6 +197,11 @@ Your changes need `/ok-to-test` approval from a listed approver before review ca
     code_warning = ""
     if not authoritative:
         code_warning = "⚠️ **Code changes outside of data and resources detected** - please review carefully\n\n"
+
+    if self_serviceable and self_service_approved:
+        return f"""## ✅ Self-Service Approved
+
+{commands_text}"""
 
     if self_serviceable:
         return f"""## ✅ Ready for Review
@@ -254,29 +257,17 @@ def _format_change_responsible(cr: ChangeResponsibles) -> str:
     return f"<details><summary>{cr.context}</summary>{usernames_text}</details>"
 
 
-def write_coverage_report_to_mr(
+def build_coverage_report(
     self_serviceable: bool,
     self_service_portion_approved: bool,
     change_decisions: list[ChangeDecision],
     change_admitted: bool,
     authoritative: bool,
-    merge_request: ProjectMergeRequest,
-    gl: GitLabApi,
-) -> None:
-    """
-    adds the change coverage report and decision summary as a comment
-    to the merge request. this will delete the last report comment and add
-    a new one.
-    """
-    change_coverage_report_header = "Change coverage report"
-    # delete previous report comment
-    gl.delete_merge_request_comments(
-        merge_request,
-        startswith=change_coverage_report_header,
-    )
-
-    # Build change coverage table
-    results = []
+    self_service_approved: bool,
+) -> str:
+    """Render the review status and change coverage tables as Markdown."""
+    pending_changes: list[dict[str, str]] = []
+    approved_changes: list[dict[str, str]] = []
     approver_reachability = set()
     for d in change_decisions:
         approvers = [_format_change_responsible(cr) for cr in d.change_responsibles]
@@ -292,21 +283,26 @@ def write_coverage_report_to_mr(
             approvers = ["[- not self-serviceable -]"]
         item = {
             "file": d.file.path,
-            "schema": d.file.schema,
-            "change": d.diff.path,
+            "change": d.diff.path_str(),
+            "status": "pending",
+            "approvers": "".join(approvers),
         }
+        rows = pending_changes
         if not change_admitted:
             item["status"] = "restricted"
         elif d.is_held():
             item["status"] = "hold"
         elif d.is_approved():
-            item["status"] = "approved"
-        item["approvers"] = "".join(approvers)
-        results.append(item)
-
-    coverage_report = format_table(
-        results, ["file", "change", "status", "approvers"], table_format="github"
-    )
+            approvers_who_approved = ", ".join(
+                f"`{username}`" for username in sorted(d.approval_usernames)
+            )
+            item["status"] = (
+                f"approved by {approvers_who_approved}"
+                if approvers_who_approved
+                else "approved"
+            )
+            rows = approved_changes
+        rows.append(item)
 
     # Build user-friendly status message
     supported_commands = [d.value for d in DecisionCommand]
@@ -317,17 +313,22 @@ def write_coverage_report_to_mr(
         change_admitted=change_admitted,
         approver_reachability=approver_reachability,
         supported_commands=supported_commands,
+        self_service_approved=self_service_approved,
     )
 
-    # Create the full comment
-    full_comment = f"""{change_coverage_report_header}
-
-{status_message}
-
-## 📋 Change Summary
-{coverage_report}"""
-
-    gl.add_comment_to_merge_request(merge_request, full_comment)
+    sections = [CHANGE_COVERAGE_REPORT_HEADER, status_message.strip()]
+    for heading, changes in (
+        ("Pending changes", pending_changes),
+        ("Approved changes", approved_changes),
+    ):
+        if changes:
+            table = format_table(
+                changes,
+                ["file", "change", "status", "approvers"],
+                table_format="github",
+            )
+            sections.append(f"## {heading}\n\n{table}")
+    return "\n\n".join(sections)
 
 
 def write_coverage_report_to_stdout(change_decisions: list[ChangeDecision]) -> None:
@@ -546,7 +547,12 @@ def run(
     comparison_sha: str,
     change_type_processing_mode: str,
     mr_management_enabled: bool = False,
+    mr_report_file: str | None = None,
 ) -> None:
+    if mr_report_file is not None and not mr_management_enabled:
+        logging.error("--mr-report-file requires --mr-management")
+        sys.exit(1)
+
     comparison_gql_api = gql.get_api_for_sha(
         comparison_sha, QONTRACT_INTEGRATION, validate_schemas=False
     )
@@ -594,8 +600,8 @@ def run(
         comparison_gql_api, file_diff_resolver
     )
 
-    # an error while trying to cover changes will not fail the integration
-    # and the PR check - self service merges will not be available though
+    # Coverage processing is best effort for callers that do not request a report file.
+    report = None
     try:
         #
         #   C H A N G E   C O V E R A G E
@@ -666,16 +672,19 @@ def run(
             #
 
             if mr_management_enabled:
-                write_coverage_report_to_mr(
+                report = build_coverage_report(
                     self_serviceable,
                     self_service_portion_approved,
                     change_decisions,
                     change_admitted,
                     change_type_processing_mode
                     == CHANGE_TYPE_PROCESSING_MODE_AUTHORITATIVE,
-                    merge_request,
-                    gl,
+                    approved,
                 )
+                if mr_report_file is None:
+                    gl.upsert_merge_request_comment(
+                        merge_request, CHANGE_COVERAGE_REPORT_HEADER, report
+                    )
             write_coverage_report_to_stdout(change_decisions)
 
             #
@@ -743,13 +752,27 @@ def run(
                 ):
                     gl.remove_label(merge_request, show_in_review_queue_label)
 
-            if not change_admitted:
-                raise NotAdmittedError("Change not admitted")
-
-    except NotAdmittedError as e:
-        # This is not an error, but we want to fail the integration, since the
-        # MR author is not allowed to do this change
-        logging.error(e)
-        sys.exit(1)
     except BaseException:
         logging.error(traceback.format_exc())
+        if mr_report_file is not None:
+            sys.exit(1)
+        return
+
+    exit_code = 0
+    if not change_admitted:
+        logging.error("Change not admitted")
+        exit_code = 1
+
+    # Admission labels are already set. A requested report must be written
+    # successfully for the check to pass.
+    if mr_report_file is not None and report is not None:
+        try:
+            Path(mr_report_file).write_text(report, encoding="utf-8")
+        except OSError as e:
+            logging.error(
+                "Could not write coverage report to %s: %s", mr_report_file, e
+            )
+            exit_code = 1
+
+    if exit_code:
+        sys.exit(exit_code)
