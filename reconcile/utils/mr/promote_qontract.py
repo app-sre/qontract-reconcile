@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import logging
+from abc import abstractmethod
 from io import StringIO
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING
 
 from gitlab.exceptions import GitlabGetError
 from jsonpath_ng.ext import parser
@@ -47,8 +48,6 @@ def _get_file_if_exists(gitlab_cli: GitLabApi, path: str) -> bytes | None:
 
 
 class _QontractPromotion(MergeRequestBase):
-    project_display_name: ClassVar[str]
-
     def __init__(
         self, version: str, commit_sha: str, github_user_id: str | None = None
     ):
@@ -59,6 +58,11 @@ class _QontractPromotion(MergeRequestBase):
         super().__init__()
 
         self.labels = [AUTO_MERGE] if github_user_id in AUTO_MERGE_AUTHORS else []
+
+    @property
+    @abstractmethod
+    def project_display_name(self) -> str:
+        """Name of the project in promotion merge requests."""
 
     @property
     def title(self) -> str:
@@ -185,18 +189,21 @@ Please use `/retest` once the RPA finished (that should be the case after ~5min 
 
 class PromoteQontractSchemas(_QontractPromotion):
     name = "promote_qontract_schemas"
-    project_display_name = "qontract-schemas"
-    path = ".env"
+
+    @property
+    def project_display_name(self) -> str:
+        return "qontract-schemas"
 
     def process(self, gitlab_cli: GitLabApi) -> None:
+        env_path = ".env"
         raw_file = gitlab_cli.get_raw_file(
             project=gitlab_cli.project,
-            path=self.path,
+            path=env_path,
             ref=gitlab_cli.main_branch,
         )
         gitlab_cli.update_file(
             branch_name=self.branch,
-            file_path=self.path,
+            file_path=env_path,
             commit_message=self.description,
             content=self._process_by_line_search(
                 raw_file,
@@ -217,7 +224,10 @@ class PromoteQontractSchemas(_QontractPromotion):
 
 class PromoteQontractReconcileCommercial(_QontractPromotion):
     name = "promote_qontract_reconcile"
-    project_display_name = "qontract-reconcile"
+
+    @property
+    def project_display_name(self) -> str:
+        return "qontract-reconcile"
 
     def _resolve_opa_image_pin_replacements(self) -> list[tuple[str, str]]:
         """
@@ -350,7 +360,10 @@ class PromoteQontractReconcileCommercial(_QontractPromotion):
 
 class PromoteQontractValidator(_QontractPromotion):
     name = "promote_qontract_validator"
-    project_display_name = "qontract-validator"
+
+    @property
+    def project_display_name(self) -> str:
+        return "qontract-validator"
 
     def process(self, gitlab_cli: GitLabApi) -> None:
         self._process_by(
@@ -374,7 +387,10 @@ class PromoteQontractValidator(_QontractPromotion):
 
 class PromoteQontractServer(_QontractPromotion):
     name = "promote_qontract_server"
-    project_display_name = "qontract-server"
+
+    @property
+    def project_display_name(self) -> str:
+        return "qontract-server"
 
     def process(self, gitlab_cli: GitLabApi) -> None:
         # .env

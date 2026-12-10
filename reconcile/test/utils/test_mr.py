@@ -401,12 +401,12 @@ def test_promote_qontract_schemas_skips_gitlab_ci_when_missing() -> None:
 
 
 @pytest.mark.parametrize(
-    "pr_type",
+    ("pr_type", "project_display_name"),
     [
-        "promote_qontract_server",
-        "promote_qontract_reconcile",
-        "promote_qontract_schemas",
-        "promote_qontract_validator",
+        ("promote_qontract_server", "qontract-server"),
+        ("promote_qontract_reconcile", "qontract-reconcile"),
+        ("promote_qontract_schemas", "qontract-schemas"),
+        ("promote_qontract_validator", "qontract-validator"),
     ],
 )
 @pytest.mark.parametrize(
@@ -419,7 +419,10 @@ def test_promote_qontract_schemas_skips_gitlab_ci_when_missing() -> None:
     ],
 )
 def test_promote_qontract_labels_from_sqs_author(
-    pr_type: str, github_user_id: str | None, expected_labels: list[str]
+    pr_type: str,
+    project_display_name: str,
+    github_user_id: str | None,
+    expected_labels: list[str],
 ) -> None:
     message = {
         "pr_type": pr_type,
@@ -437,7 +440,12 @@ def test_promote_qontract_labels_from_sqs_author(
         "github_user_id": github_user_id,
     }
     with patch("reconcile.utils.mr.promote_qontract.get_users", return_value=[]):
-        assert mr.gitlab_data(target_branch="master")["labels"] == expected_labels
+        gitlab_data = mr.gitlab_data(target_branch="master")
+    expected_title = f"[{pr_type}] promote {project_display_name} to version abcdef1"
+    if github_user_id is not None:
+        expected_title += f" by {github_user_id}"
+    assert gitlab_data["title"] == expected_title
+    assert gitlab_data["labels"] == expected_labels
 
 
 def test_promote_qontract_validator_updates_env_and_gitlab_ci() -> None:
