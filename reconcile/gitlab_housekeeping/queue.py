@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Any
 
 from gitlab.const import PipelineStatus
 
-from reconcile.gitlab_housekeeping.helpers import filter_authoritative_pipelines
 from reconcile.gitlab_housekeeping.labels import (
     ERROR_LABELS,
     MERGE_LABELS_PRIORITY,
@@ -41,14 +40,7 @@ def verify_on_demand_tests(
     Check if MR has passed all necessary test jobs and add comments to indicate test results.
     """
     pipelines = gl.get_merge_request_pipelines(mr)
-    # Only authoritative CI can hold up on-demand test verification when the
-    # repo opts in (APPSRE-15890): a running shadow pipeline must not make
-    # the MR wait.
-    running_pipelines = [
-        p
-        for p in filter_authoritative_pipelines(pipelines, mr.target_project_id)
-        if p.status == PipelineStatus.RUNNING
-    ]
+    running_pipelines = [p for p in pipelines if p.status == PipelineStatus.RUNNING]
     if running_pipelines:
         # wait for pipelines completion
         return False

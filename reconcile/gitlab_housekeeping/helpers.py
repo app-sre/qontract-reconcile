@@ -12,7 +12,6 @@ from prometheus_client import (
 )
 
 from reconcile.utils.datetime_util import from_utc_iso_format, utc_now
-from reconcile.utils.unleash import get_feature_variant
 
 if TYPE_CHECKING:
     from gitlab.v4.objects import (
@@ -120,69 +119,25 @@ SQUASH_OPTION_ALWAYS = "always"
 
 SKIP_CI_FILTER_UNAVAILABLE_STAGES = ("label_events", "bot_email", "commit")
 
-AUTHORITATIVE_PIPELINE_SOURCES_TOGGLE = (
-    "gitlab-housekeeping-authoritative-pipeline-sources"
-)
 
+def filter_external_ci_pipelines(pipelines: list[Any]) -> list[Any]:
+    """Keep only Jenkins-verdict rows (source=external) for merge decisions.
 
-def get_authoritative_pipeline_sources(
-    project_id: int | str,
-) -> frozenset[str] | None:
-    """Resolve the CI sources the merge queue gates on for one project.
+    OMM-active repos (``multi_merge: true`` — app-interface today) run the
+    Jenkins-only optimistic model, so their merge gates must judge only
+    Jenkins verdicts. Native GitLab CI -- merge-request and merge-ref
+    pipelines next to Jenkins, empty push shells, manual runs -- is shadow
+    CI there and must not authorize a merge: the 2026-12-07 red merge
+    (APPSRE-15872) was authorized by a green GitLab CI pipeline on the
+    MR's merge ref, a SHA Jenkins never reported on, while every Jenkins
+    verdict on the MR was FAILED (APPSRE-15890).
 
-    Reads the Unleash variant ``gitlab-housekeeping-authoritative-pipeline-
-    sources``: a CSV of ``project_id=source;source`` entries, e.g.
-    ``13582=external`` (Jenkins reports through external commit statuses).
-    Projects without an entry -- and any lookup failure, empty or unparsable
-    variant -- get ``None``: no filtering, exactly today's behavior. That is
-    the safe default: the filter removes CI signal, and repos that run
-    native GitLab CI as their only check must keep it (APPSRE-15890). The
-    GitLab CI migration Phase 3 cutover widens an entry (e.g.
-    ``13582=external;merge_request_event``) instead of changing code.
+    Worst-status aggregation within the external rows is unchanged: a
+    FAILED verdict still blocks its SHA (APPSRE-15816). Repos without
+    ``multi_merge`` never call this filter, so repos that run native
+    GitLab CI as their only check keep gating on it unchanged.
     """
-    value = get_feature_variant(
-        AUTHORITATIVE_PIPELINE_SOURCES_TOGGLE, default_variant=""
-    )
-    for entry in value.split(","):
-        pid, _, sources = entry.partition("=")
-        if pid.strip() == str(project_id):
-            parsed = frozenset(s.strip() for s in sources.split(";") if s.strip())
-            if not parsed:
-                logging.warning(
-                    f"Invalid {AUTHORITATIVE_PIPELINE_SOURCES_TOGGLE} entry "
-                    f"'{entry}' for project {project_id}; not filtering."
-                )
-                return None
-            return parsed
-    return None
-
-
-def filter_authoritative_pipelines(
-    pipelines: list[Any],
-    project_id: int | str,
-) -> list[Any]:
-    """Keep only pipelines from the project's authoritative CI sources.
-
-    Returns the list unchanged when the project has no authoritative set
-    configured (the default). When configured, non-authoritative rows --
-    native GitLab CI next to Jenkins (merge-request and merge-ref
-    pipelines), empty push shells, manual or scheduled runs -- must not
-    gate merges, hold rebase slots, count toward pipeline-error streaks,
-    or cancel OMM groups via post-merge CI. Worst-status aggregation
-    within the authoritative set is unchanged: a FAILED from any
-    authoritative source at a SHA still blocks (APPSRE-15816).
-
-    The 2026-12-07 red merge (APPSRE-15872) was authorized by a
-    non-authoritative green: the GitLab CI pipeline on the MR's merge ref
-    reported SUCCESS at a SHA Jenkins never checked (Jenkins reports on
-    the fork's branch SHAs), so the per-SHA rules could never pair the
-    green with the real failures. Source scoping is what prevents that
-    class (APPSRE-15890).
-    """
-    sources = get_authoritative_pipeline_sources(project_id)
-    if sources is None:
-        return pipelines
-    return [p for p in pipelines if getattr(p, "source", None) in sources]
+    return [p for p in pipelines if getattr(p, "source", None) == "external"]
 
 
 def init_skip_ci_metrics(project_id: int | str) -> None:

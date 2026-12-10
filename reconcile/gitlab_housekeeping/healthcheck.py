@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING
 import gitlab
 from gitlab.const import PipelineStatus
 
-from reconcile.gitlab_housekeeping.helpers import filter_authoritative_pipelines
 from reconcile.gitlab_housekeeping.labels import is_good_to_merge
 from reconcile.utils.datetime_util import from_utc_iso_format
 from reconcile.utils.gitlab_api import MRStatus
@@ -143,14 +142,9 @@ def run_error_healthcheck(
         if not pipelines:
             continue
 
-        # The cache stays raw: the merge loop re-filters through its own
-        # _usable_pipelines. The streak itself counts only authoritative CI
-        # when the repo opts in (APPSRE-15890): a failed shadow pipeline
-        # must not push an MR toward pipeline-error while Jenkins is
-        # authoritative, and a green shadow must not mask a real failure.
         terminal_pipelines = [
             p
-            for p in filter_authoritative_pipelines(pipelines, mr.target_project_id)
+            for p in pipelines
             if p.status
             in {
                 PipelineStatus.SUCCESS,

@@ -13,7 +13,7 @@ from reconcile.gitlab_housekeeping.helpers import (
     SQUASH_OPTION_ALWAYS,
     calculate_time_since_approval,
     clean_pipelines,
-    filter_authoritative_pipelines,
+    filter_external_ci_pipelines,
     get_timed_out_pipelines,
     is_rebased,
     merged_merge_requests,
@@ -572,7 +572,8 @@ def form_omm_group(
             for p in pipelines
             if not (p.status == PipelineStatus.SKIPPED or p.source == "push")
         ]
-        visible = filter_authoritative_pipelines(visible, mr.target_project_id)
+        # OMM admission judges Jenkins verdicts only (APPSRE-15890).
+        visible = filter_external_ci_pipelines(visible)
         visible = _without_skip_ci_bot_pipelines(gl, mr, visible)
         if not visible:
             continue
@@ -666,15 +667,9 @@ def _check_post_merge_ci(gl: GitLabApi, lead: ProjectMergeRequest) -> bool:
         ref=lead.target_branch,
         order_by="id",
         sort="desc",
-        # A small page, not just the newest row: with source filtering the
-        # newest row may be non-authoritative, and the newest authoritative
-        # row must still be examined (APPSRE-15890).
-        per_page=5,
+        per_page=1,
         get_all=False,
     )
-    # Native GitLab pipelines on the target branch must not cancel the group
-    # while Jenkins owns the check (APPSRE-15890).
-    pipelines = filter_authoritative_pipelines(pipelines, gl.project.id)
     for pipeline in pipelines:
         if from_utc_iso_format(pipeline.created_at) < merged_at:
             break
@@ -799,16 +794,15 @@ def _process_omm_member(
     # Filter pipelines that carry no CI signal:
     # - SKIPPED: placeholder from skip_ci rebase
     # - PUSH: empty 0-job shells from skip_ci rebase (real CI is source=external)
-    # - non-authoritative sources when the repo opts in: native GitLab CI
-    #   (merge-request / merge-ref pipelines) must not gate while Jenkins
-    #   owns the check (APPSRE-15890)
+    # - native GitLab CI rows: OMM is the Jenkins-only optimistic model, so
+    #   the member gate judges Jenkins verdicts only (APPSRE-15890)
     # - bot commits written while omm-pending was on: post-19.2 skip-ci Jenkins
     pipelines = [
         p
         for p in pipelines
         if not (p.status == PipelineStatus.SKIPPED or p.source == "push")
     ]
-    pipelines = filter_authoritative_pipelines(pipelines, mr.target_project_id)
+    pipelines = filter_external_ci_pipelines(pipelines)
     pipelines = _without_skip_ci_bot_pipelines(gl, mr, pipelines)
 
     fresh_mr = gl.get_merge_request(mr.iid)
