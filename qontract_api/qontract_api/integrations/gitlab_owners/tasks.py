@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import TYPE_CHECKING, Any
 
 from qontract_utils.events import Event
@@ -55,7 +56,7 @@ def _build_service() -> GitlabOwnersService:
 
 
 @celery_app.task(bind=True, name="gitlab-owners.reconcile", acks_late=True)
-@deduplicated_task(lock_key_fn=generate_lock_key, timeout=600)
+@deduplicated_task(lock_key_fn=generate_lock_key, timeout=1800)
 def reconcile_gitlab_owners_task(
     self: Any,
     instances: list[GitlabOwnersInstanceConfig],
@@ -64,6 +65,7 @@ def reconcile_gitlab_owners_task(
 ) -> GitlabOwnersTaskResult:
     """Reconcile GitLab OWNERS approvals (background task)."""
     request_id = self.request.id
+    start_time = time.monotonic()
     event_manager = None
 
     try:
@@ -80,12 +82,14 @@ def reconcile_gitlab_owners_task(
             errors=[f"Unexpected error: {err}"],
         )
 
+    duration_seconds = time.monotonic() - start_time
     logger.info(
         f"Task {request_id} completed",
         status=result.status,
         total_actions=len(result.actions),
         applied_count=result.applied_count,
         errors=result.errors,
+        duration_seconds=round(duration_seconds, 2),
     )
 
     if not dry_run and event_manager:
