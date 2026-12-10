@@ -185,7 +185,12 @@ def test_refresh_client_auth_collapses_multiline_exception_message(
         "</body></html>\n"
     )
 
-    with caplog.at_level(logging.ERROR):
+    # the kube-login failure is logged as a single line and then
+    # re-raised so the auth retry loop can record and report it
+    with (
+        caplog.at_level(logging.ERROR),
+        pytest.raises(Exception, match="504 Gateway Time-out"),
+    ):
         client._refresh_client_auth()
 
     assert len(caplog.records) == 1
