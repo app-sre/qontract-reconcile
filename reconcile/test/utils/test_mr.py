@@ -431,6 +431,11 @@ def test_promote_qontract_labels_from_sqs_author(
 
     mr = init_from_sqs_message(message)
 
+    assert mr.sqs_data == {
+        **message,
+        "pr_type": pr_type,
+        "github_user_id": github_user_id,
+    }
     with patch("reconcile.utils.mr.promote_qontract.get_users", return_value=[]):
         assert mr.gitlab_data(target_branch="master")["labels"] == expected_labels
 
