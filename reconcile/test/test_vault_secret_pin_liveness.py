@@ -493,6 +493,7 @@ class TestNotifyResolved:
         vpl.notify_resolved(
             digests=[],
             all_apps={"app1", "app2"},
+            forbidden_apps=set(),
             state=state,
             slack=slack,
         )
@@ -512,6 +513,7 @@ class TestNotifyResolved:
         vpl.notify_resolved(
             digests=[digest],
             all_apps={"app1"},
+            forbidden_apps=set(),
             state=state,
             slack=slack,
         )
@@ -522,9 +524,37 @@ class TestNotifyResolved:
     def test_unknown_app_not_resolved(self, slack: Any) -> None:
         state = FakeState()
 
-        vpl.notify_resolved(digests=[], all_apps={"app1"}, state=state, slack=slack)
+        vpl.notify_resolved(
+            digests=[],
+            all_apps={"app1"},
+            forbidden_apps=set(),
+            state=state,
+            slack=slack,
+        )
 
         slack.chat_post_message.assert_not_called()
+
+    def test_forbidden_app_not_reported_resolved(self, slack: Any) -> None:
+        state = FakeState({
+            "liveness/app1": {
+                "fingerprint": "fp",
+                "notified_at": "2026-12-01T11:00:00Z",
+                "individually_notified": "true",
+            }
+        })
+
+        vpl.notify_resolved(
+            digests=[],  # forbidden refs drop out of the digests
+            all_apps={"app1"},
+            forbidden_apps={"app1"},
+            state=state,
+            slack=slack,
+        )
+
+        # liveness could not be verified: no resolved message, state kept
+        slack.chat_post_message.assert_not_called()
+        assert not state.removed
+        assert state.exists("liveness/app1")
 
 
 class TestEnrichDigestWithOwners:

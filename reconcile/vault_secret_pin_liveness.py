@@ -472,6 +472,7 @@ def notify_apps(
 def notify_resolved(
     digests: list[AppDigest],
     all_apps: set[str],
+    forbidden_apps: set[str],
     state: IntegrationState | None,
     slack: SlackApi | None,
 ) -> None:
@@ -480,11 +481,14 @@ def notify_resolved(
     Only apps that we notified about before (state exists) are resolved,
     so this can not spam on its own: the state key is removed after the
     resolved message is delivered.
+
+    Apps with a forbidden ref are skipped: we can not verify their
+    secrets, so we neither report them resolved nor drop their state.
     """
     if state is None:
         return
     still_missing_apps = {d.app_name for d in digests}
-    for app_name in sorted(all_apps - still_missing_apps):
+    for app_name in sorted(all_apps - still_missing_apps - forbidden_apps):
         key = _state_key(app_name)
         if not state.exists(key):
             continue
@@ -531,6 +535,12 @@ def run(
     forbidden = sorted(
         str(ref) for ref, status in statuses.items() if status == RefStatus.FORBIDDEN
     )
+    forbidden_apps = {
+        location.app_name
+        for ref, status in statuses.items()
+        if status == RefStatus.FORBIDDEN
+        for location in refs[ref]
+    }
     if forbidden:
         logging.error(
             f"permission denied reading {len(forbidden)} referenced secret(s): "
@@ -560,6 +570,7 @@ def run(
     notify_resolved(
         digests=digests,
         all_apps={ns.app.name for ns in namespaces},
+        forbidden_apps=forbidden_apps,
         state=state,
         slack=slack,
     )
