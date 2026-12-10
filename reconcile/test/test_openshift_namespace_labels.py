@@ -365,9 +365,10 @@ class TestGetManaged(TestCase):
 
     def test_get_managed(self) -> None:
         m = openshift_namespace_labels
+        desired: dict[str, str | None] = dict(k1v1)
         inv = m.LabelInventory()
-        inv.set(cluster=c1, namespace="ns-with-state", type=m.DESIRED, labels=k1v1)
-        inv.set(cluster=c1, namespace="ns-no-state", type=m.DESIRED, labels=k1v1)
+        inv.set(cluster=c1, namespace="ns-with-state", type=m.DESIRED, labels=desired)
+        inv.set(cluster=c1, namespace="ns-no-state", type=m.DESIRED, labels=desired)
         inv.set(cluster=c2, namespace="ns-not-desired", type=m.CURRENT, labels={})
 
         state = Mock()
