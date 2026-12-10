@@ -172,7 +172,25 @@ def test__get_unleash_api_client_prefetched_features(
     )
 
 
-@pytest.mark.parametrize("content", ["", "not json"], ids=["empty", "invalid-json"])
+@pytest.mark.parametrize(
+    "content",
+    [
+        "",
+        "not json",
+        '{"error": "Unauthorized"}',
+        '{"version": 2}',
+        '["feature-a"]',
+        '{"features": "not-a-list"}',
+    ],
+    ids=[
+        "empty",
+        "invalid-json",
+        "api-error-response",
+        "missing-features",
+        "not-an-object",
+        "features-not-a-list",
+    ],
+)
 def test__get_unleash_api_client_prefetched_features_fallback(
     mock_unleash_client: MagicMock,
     monkeypatch: pytest.MonkeyPatch,

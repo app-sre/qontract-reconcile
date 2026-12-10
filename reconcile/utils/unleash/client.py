@@ -67,8 +67,13 @@ def _load_prefetched_features() -> str | None:
     try:
         with open(path, encoding="locale") as f:
             features = f.read()
-        json.loads(features)
-    except (OSError, ValueError) as e:
+        parsed = json.loads(features)
+        # a structurally invalid payload (e.g. an API error response like
+        # {"error": "Unauthorized"}) must not select the offline mode, or
+        # the client would never fetch a valid registry.
+        if not isinstance(parsed, dict) or not isinstance(parsed["features"], list):
+            raise TypeError("not a unleash feature registry")
+    except (OSError, ValueError, KeyError, TypeError) as e:
         logging.warning(
             f"failed to load prefetched unleash features from {path}, "
             f"falling back to fetching from the unleash API: {e}"
