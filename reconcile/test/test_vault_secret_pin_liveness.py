@@ -383,6 +383,41 @@ class TestNotifyApps:
             "liveness/app3",
         }
 
+    def test_overflow_apps_get_priority_on_the_next_run(self, slack: Any) -> None:
+        digests = [
+            make_digest(app_name="app-a", misses=[("a/secret", 1, "c1", "ns1")]),
+            make_digest(app_name="app-b", misses=[("b/secret", 1, "c1", "ns2")]),
+        ]
+        state = FakeState()
+        kwargs = {
+            "state": state,
+            "slack": slack,
+            "remind_after": timedelta(days=7),
+            "max_notifications": 1,
+            "max_secrets_per_message": 15,
+        }
+
+        # run 1: app-a wins the single digest slot, app-b overflows
+        vpl.notify_apps(digests=digests, now=NOW, **kwargs)
+        assert slack.chat_post_message.call_count == 2  # digest + summary
+        assert "app-b" in slack.chat_post_message.call_args_list[-1].args[0]
+        assert "app-a" not in slack.chat_post_message.call_args_list[-1].args[0]
+        assert state.get("liveness/app-a")["individually_notified"] == "true"
+        assert state.get("liveness/app-b")["individually_notified"] == "false"
+
+        slack.chat_post_message.reset_mock()
+
+        # run 2: same misses, unchanged fingerprints, within the
+        # remind-after interval - app-b is owed its individual digest
+        # and gets it despite the unchanged miss set, app-a stays silent
+        vpl.notify_apps(digests=digests, now=NOW + timedelta(hours=1), **kwargs)
+        assert slack.chat_post_message.call_count == 1
+        assert "app-b" in slack.chat_post_message.call_args_list[0].args[0]
+        assert "app-a" not in slack.chat_post_message.call_args_list[0].args[0]
+        # app-a's state was not rewritten
+        assert state.get("liveness/app-a")["notified_at"] == "2026-12-02T12:00:00Z"
+        assert state.get("liveness/app-b")["individually_notified"] == "true"
+
     def test_overflow_state_recorded_only_after_summary_delivery(
         self, slack: Any
     ) -> None:

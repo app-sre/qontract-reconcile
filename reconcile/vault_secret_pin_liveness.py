@@ -19,8 +19,9 @@ Notification design:
   when the app's miss set is new or changed, or as a re-reminder after
   a configurable interval. Unchanged miss sets stay silent in between
 * flood protection: at most ``--max-notifications`` app digests per run,
-  overflow apps are consolidated into a single summary message, and each
-  digest lists at most ``--max-secrets-per-message`` secrets
+  overflow apps are consolidated into a single summary message and get
+  priority for an individual digest on the next run; each digest lists
+  at most ``--max-secrets-per-message`` secrets
 * notifications are only recorded as sent after Slack confirmed delivery
   (``wait=True``), so a failed send is retried on the next run
 
@@ -242,8 +243,15 @@ def _should_notify(
     Notify on the first occurrence, on every change of the miss set and
     as a re-reminder once the miss set stayed unchanged for
     ``remind_after``. Unchanged miss sets stay silent in between.
+
+    Apps that only ever landed in an overflow summary are not subject
+    to the remind-after hysteresis: they never got their individual
+    digest, so that digest is owed on the next run, unchanged miss set
+    or not.
     """
     if state_value is None:
+        return True
+    if not _was_individually_notified(state_value):
         return True
     if state_value.get("fingerprint") != fingerprint:
         return True
@@ -255,15 +263,27 @@ def _should_notify(
     return now - notified_at >= remind_after
 
 
+def _was_individually_notified(state_value: Mapping[str, Any]) -> bool:
+    """Whether the recorded state represents a delivered individual digest.
+
+    State written before this distinction exists has no
+    ``individually_notified`` key: treat it as notified.
+    """
+    return str(state_value.get("individually_notified", "true")).lower() == "true"
+
+
 def _state_key(app_name: str) -> str:
     # '/' is not a valid character for state keys
     return f"liveness/{app_name.replace('/', '_')}"
 
 
-def _state_value(fingerprint: str, now: datetime) -> dict[str, str]:
+def _state_value(
+    fingerprint: str, now: datetime, individually_notified: bool
+) -> dict[str, str]:
     return {
         "fingerprint": fingerprint,
         "notified_at": to_utc_seconds_iso_format(now),
+        "individually_notified": "true" if individually_notified else "false",
     }
 
 
@@ -363,9 +383,8 @@ def overflow_message(overflow: list[tuple[str, int]]) -> str:
     for app_name, count in overflow:
         lines.append(f"- `{app_name}`: {count} missing secret(s)")
     lines.append(
-        "These apps will be notified individually once the total number "
-        "of affected apps drops below the limit, or re-summarized after "
-        "the reminder interval."
+        "These apps are prioritized for an individual digest on the next "
+        "run, even if their missing-secrets set is unchanged."
     )
     return "\n".join(lines)
 
@@ -379,17 +398,32 @@ def notify_apps(
     max_notifications: int,
     max_secrets_per_message: int,
 ) -> None:
-    """Send digest notifications with hysteresis and flood protection."""
+    """Send digest notifications with hysteresis and flood protection.
+
+    Apps that only ever received an overflow summary are served first,
+    so the notification limit queues apps instead of permanently
+    shadowing the alphabetically unlucky ones.
+    """
+    # (queue position, app name) - previously overflowed apps sort
+    # before apps that were never notified or already have a digest
+    entries: list[tuple[int, AppDigest, Mapping[str, Any] | None]] = []
+    for digest in digests:
+        state_value = None
+        if state is not None:
+            state_value = state.get(_state_key(digest.app_name), None)
+        queue_pos = (
+            0
+            if state_value is not None and not _was_individually_notified(state_value)
+            else 1
+        )
+        entries.append((queue_pos, digest, state_value))
+
     notified = 0
     overflow: list[tuple[str, int, str]] = []
 
-    for digest in sorted(digests, key=lambda d: d.app_name):
+    for _, digest, state_value in sorted(entries, key=lambda e: (e[0], e[1].app_name)):
         key = _state_key(digest.app_name)
         fingerprint = _fingerprint(digest.missing)
-
-        state_value = None
-        if state is not None:
-            state_value = state.get(key, None)
 
         if not _should_notify(state_value, fingerprint, now, remind_after):
             logging.debug(
@@ -412,7 +446,7 @@ def notify_apps(
         if state is not None:
             state.add(
                 key,
-                _state_value(fingerprint, now),
+                _state_value(fingerprint, now, individually_notified=True),
                 force=True,
             )
         notified += 1
@@ -430,7 +464,7 @@ def notify_apps(
             for app_name, _, fingerprint in overflow:
                 state.add(
                     _state_key(app_name),
-                    _state_value(fingerprint, now),
+                    _state_value(fingerprint, now, individually_notified=False),
                     force=True,
                 )
 
