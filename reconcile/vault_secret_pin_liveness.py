@@ -65,7 +65,6 @@ from reconcile.utils.state import init_state
 from reconcile.utils.vault import (
     SecretAccessForbiddenError,
     SecretNotFoundError,
-    SecretVersionIsNoneError,
     SecretVersionNotFoundError,
     VaultClient,
 )
@@ -206,13 +205,18 @@ def extract_secret_refs(
 
 
 def check_ref(ref: SecretRef, vault_client: VaultClient) -> RefStatus:
-    """Check whether a referenced secret version is available in vault."""
+    """Check whether a referenced secret version is available in vault.
+
+    Unpinned references are invalid without a vault read: the vault
+    client reads the latest version for a missing version pin, which
+    would hide the missing pin behind a passing check.
+    """
+    if ref.version is None:
+        return RefStatus.INVALID
     try:
         vault_client.read_all({"path": ref.path, "version": ref.version})
     except SecretVersionNotFoundError, SecretNotFoundError:
         return RefStatus.MISSING
-    except SecretVersionIsNoneError:
-        return RefStatus.INVALID
     except SecretAccessForbiddenError:
         return RefStatus.FORBIDDEN
     return RefStatus.ALIVE

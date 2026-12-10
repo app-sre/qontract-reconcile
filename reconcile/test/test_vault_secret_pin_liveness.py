@@ -14,7 +14,6 @@ from reconcile.gql_definitions.vault_secret_pin_liveness.namespaces import (
 from reconcile.utils.vault import (
     SecretAccessForbiddenError,
     SecretNotFoundError,
-    SecretVersionIsNoneError,
     SecretVersionNotFoundError,
 )
 
@@ -162,7 +161,6 @@ def test_extract_secret_refs_skips_deleted_namespaces() -> None:
     [
         (SecretVersionNotFoundError("gone"), vpl.RefStatus.MISSING),
         (SecretNotFoundError("gone"), vpl.RefStatus.MISSING),
-        (SecretVersionIsNoneError("no version"), vpl.RefStatus.INVALID),
         (SecretAccessForbiddenError("denied"), vpl.RefStatus.FORBIDDEN),
         (None, vpl.RefStatus.ALIVE),
     ],
@@ -176,6 +174,20 @@ def test_check_ref(exc: Exception | None, expected: vpl.RefStatus) -> None:
     assert (
         vpl.check_ref(vpl.SecretRef(path="p", version=1), FakeVaultClient())  # type: ignore[arg-type]
         == expected
+    )
+
+
+def test_check_ref_unpinned_is_invalid_without_vault_read() -> None:
+    class FakeVaultClient:
+        def read_all(self, secret: Any) -> None:
+            raise AssertionError("unpinned refs must not be read from vault")
+
+    assert (
+        vpl.check_ref(
+            vpl.SecretRef(path="p", version=None),
+            FakeVaultClient(),  # type: ignore[arg-type]
+        )
+        == vpl.RefStatus.INVALID
     )
 
 
