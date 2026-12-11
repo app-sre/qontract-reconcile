@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import threading
@@ -5,6 +6,7 @@ from typing import Any
 
 from UnleashClient import UnleashClient
 from UnleashClient.cache import BaseCache
+from UnleashClient.constants import FEATURES_URL
 
 client: UnleashClient | None = None
 client_lock = threading.Lock()
@@ -48,6 +50,38 @@ class EnableClusterStrategy:
         return False
 
 
+def _load_prefetched_features() -> str | None:
+    """Load a build-prefetched Unleash feature registry.
+
+    MR checks export UNLEASH_FEATURES_FILE, pointing to a file inside the
+    container that holds the raw response of the Unleash /client/features
+    endpoint, fetched once per build. This allows the client to evaluate
+    toggles without fetching the registry from the Unleash API.
+
+    Returns None when the file is not set, unreadable or invalid, so that
+    callers fall back to fetching the registry themselves.
+    """
+    path = os.environ.get("UNLEASH_FEATURES_FILE")
+    if not path:
+        return None
+    try:
+        with open(path, encoding="locale") as f:
+            features = f.read()
+        parsed = json.loads(features)
+        # a structurally invalid payload (e.g. an API error response like
+        # {"error": "Unauthorized"}) must not select the offline mode, or
+        # the client would never fetch a valid registry.
+        if not isinstance(parsed, dict) or not isinstance(parsed["features"], list):
+            raise TypeError("not a unleash feature registry")
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        logging.warning(
+            f"failed to load prefetched unleash features from {path}, "
+            f"falling back to fetching from the unleash API: {e}"
+        )
+        return None
+    return features
+
+
 def _get_unleash_api_client(api_url: str, auth_head: str) -> UnleashClient:
     global client  # ruff: ignore[global-statement]
     with client_lock:
@@ -55,17 +89,28 @@ def _get_unleash_api_client(api_url: str, auth_head: str) -> UnleashClient:
             logging.getLogger("apscheduler").setLevel(logging.ERROR)
             logging.getLogger("UnleashClient").setLevel(logging.ERROR)
             headers = {"Authorization": auth_head}
+            prefetched_features = _load_prefetched_features()
+            cache = CacheDict()
             client = UnleashClient(
                 url=api_url,
                 app_name="qontract-reconcile",
                 custom_headers=headers,
-                cache=CacheDict(),
+                cache=cache,
                 custom_strategies={
                     "enableCluster": EnableClusterStrategy(),
                     "disableCluster": DisableClusterStrategy(),
                 },
+                disable_metrics=prefetched_features is not None,
+                disable_registration=prefetched_features is not None,
             )
-            client.initialize_client()
+            if prefetched_features is not None:
+                # seed the client cache with the prefetched registry. the
+                # offline connector started by initialize_client() below loads
+                # the features from the cache into the evaluation engine.
+                cache.set(FEATURES_URL, prefetched_features)
+                client.initialize_client(fetch_toggles=False)
+            else:
+                client.initialize_client()
     return client
 
 

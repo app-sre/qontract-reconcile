@@ -105,6 +105,38 @@ def test_gqlapi_throws_gqlapierrorforbiddenschema_exception(
         gql_api.query.__wrapped__(gql_api, TEST_QUERY)  # type: ignore[attr-defined]
 
 
+def test_gqlapi_skips_integrations_query_without_schema_validation(
+    mocker: MockerFixture,
+) -> None:
+    """the integrations query is only needed for schema validation and must
+    not be sent when validation is disabled (e.g. MR checks)."""
+    patched_client = mocker.patch("reconcile.utils.gql.Client.execute", autospec=True)
+
+    gql_api = GqlApi("test_url", "test_token", "INTEGRATION", validate_schemas=False)
+
+    patched_client.assert_not_called()
+    assert gql_api._valid_schemas == []
+
+
+def test_gqlapi_queries_integrations_with_schema_validation(
+    mocker: MockerFixture,
+) -> None:
+    patched_client = mocker.patch("reconcile.utils.gql.Client.execute", autospec=True)
+    patched_client.return_value.formatted = {
+        "data": {
+            "integrations": [
+                {"name": "INTEGRATION", "schemas": ["TEST_SCHEMA"]},
+            ]
+        },
+        "extensions": {"schemas": []},
+    }
+
+    gql_api = GqlApi("test_url", "test_token", "INTEGRATION", validate_schemas=True)
+
+    assert patched_client.call_count == 1
+    assert gql_api._valid_schemas == ["TEST_SCHEMA"]
+
+
 # --- gql library integration tests (no mocking) ---
 
 SIMPLE_QUERY = "{ __typename }"

@@ -111,7 +111,10 @@ class GqlApi:
                 "Cannot validate schemas if integration name is not supplied"
             )
 
-        if int_name:
+        # the integrations query is only needed for schema validation. it
+        # fetches all integrations and can be skipped when validation is
+        # disabled (e.g. MR checks), where it is pure startup overhead.
+        if validate_schemas and int_name:
             integrations = self.query(INTEGRATIONS_QUERY, skip_validation=True)
 
             for integration in integrations["integrations"] if integrations else []:
@@ -119,7 +122,7 @@ class GqlApi:
                     self._valid_schemas = integration["schemas"]
                     break
 
-            if validate_schemas and not self._valid_schemas:
+            if not self._valid_schemas:
                 raise GqlApiIntegrationNotFoundError(int_name)
 
     @staticmethod
