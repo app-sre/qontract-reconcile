@@ -115,6 +115,7 @@ objects:
               ports:
                 - containerPort: ${{QAPI_APP_PORT}}
               lifecycle:
+                # The native sleep handler needs Kubernetes 1.30+ (OpenShift 4.17+).
                 preStop:
                   sleep:
                     seconds: 5
