@@ -45,6 +45,7 @@ from reconcile.gitlab_housekeeping.helpers import (
     calculate_time_since_approval,
     clean_pipelines,
     filter_external_ci_pipelines,
+    filter_out_native_ci_pipelines,
     get_timed_out_pipelines,
     init_optimistic_merge_rejection_metrics,
     init_skip_ci_metrics,
@@ -1729,9 +1730,9 @@ def test_pipeline_error_label_applied_when_native_rows_mask_jenkins_streak(
     """The 2026-12-10 MR shape: native GitLab CI rows (green, or skipped
     by an OMM skip-ci rebase, on merge-ref SHAs Jenkins never reports
     on) hold the newest window positions while every Jenkins verdict
-    row failed. On OMM-active repos the streak is judged on external
-    rows only, so the label still applies (APPSRE-15890); the cache
-    keeps raw rows for consumers that re-filter."""
+    row failed. On OMM-active repos the native shadow rows are dropped
+    from the streak, so the label still applies (APPSRE-15890); the
+    cache keeps raw rows for consumers that re-filter."""
     mr = _make_healthcheck_mr(labels=["lgtm"])
     mocked_gl = create_autospec(GitLabApi)
     mocked_gl.project = project
@@ -1792,6 +1793,41 @@ def test_pipeline_error_native_rows_still_mask_streak_without_multi_merge(
     )
 
     mocked_gl.add_label_to_merge_request.assert_not_called()
+    mocked_gl.remove_label.assert_not_called()
+
+
+def test_pipeline_error_label_applied_when_verdicts_only_on_push_rows(
+    project: Project,
+) -> None:
+    """The !223128 stuck-external shape: the gitlab plugin leaves the
+    external row in running while the real Jenkins verdict lands on the
+    push row. SHAs whose only verdict exists on a push row must count:
+    an external-only filter would defer forever and a persistently red
+    MR would never be parked."""
+    mr = _make_healthcheck_mr(labels=["lgtm"])
+    mocked_gl = create_autospec(GitLabApi)
+    mocked_gl.project = project
+    mocked_gl.get_merge_request_pipelines.return_value = [
+        _pipeline(PipelineStatus.RUNNING, "branch-2", source="external"),
+        _pipeline(PipelineStatus.FAILED, "branch-2", source="push"),
+        _pipeline(PipelineStatus.SUCCESS, "mergeref-2", source="merge_request_event"),
+        _pipeline(PipelineStatus.RUNNING, "branch-1", source="external"),
+        _pipeline(PipelineStatus.FAILED, "branch-1", source="push"),
+        _pipeline(PipelineStatus.SKIPPED, "mergeref-1", source="merge_request_event"),
+        _pipeline(PipelineStatus.RUNNING, "branch-0", source="external"),
+        _pipeline(PipelineStatus.FAILED, "branch-0", source="push"),
+    ]
+
+    run_error_healthcheck(
+        dry_run=False,
+        gl=mocked_gl,
+        project_merge_requests=[mr],
+        consecutive_failure_limit=3,
+        pipeline_cache={},
+        multi_merge=True,
+    )
+
+    mocked_gl.add_label_to_merge_request.assert_called_once_with(mr, "pipeline-error")
     mocked_gl.remove_label.assert_not_called()
 
 
@@ -6657,6 +6693,22 @@ def test_filter_external_ci_pipelines_keeps_jenkins_verdicts() -> None:
     kept = filter_external_ci_pipelines(pipelines)
 
     assert [p.sha for p in kept] == ["sha-ext"]
+
+
+def test_filter_out_native_ci_pipelines_keeps_every_other_row() -> None:
+    """The healthcheck complement of the external-only gate filter:
+    only the native shadow rows are dropped -- push and web rows keep
+    counting, because a real Jenkins verdict can land on a push row."""
+    pipelines = [
+        _pipeline(PipelineStatus.SUCCESS, "sha-native", source="merge_request_event"),
+        _pipeline(PipelineStatus.FAILED, "sha-ext", source="external"),
+        _pipeline(PipelineStatus.SUCCESS, "sha-push", source="push"),
+        _pipeline(PipelineStatus.SUCCESS, "sha-web", source="web"),
+    ]
+
+    kept = filter_out_native_ci_pipelines(pipelines)
+
+    assert [p.sha for p in kept] == ["sha-ext", "sha-push", "sha-web"]
 
 
 def _incident_pipelines() -> list[Mock]:

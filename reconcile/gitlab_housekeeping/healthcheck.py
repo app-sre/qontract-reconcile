@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 import gitlab
 from gitlab.const import PipelineStatus
 
-from reconcile.gitlab_housekeeping.helpers import filter_external_ci_pipelines
+from reconcile.gitlab_housekeeping.helpers import filter_out_native_ci_pipelines
 from reconcile.gitlab_housekeeping.labels import is_good_to_merge
 from reconcile.utils.datetime_util import from_utc_iso_format
 from reconcile.utils.gitlab_api import MRStatus
@@ -68,7 +68,7 @@ def _apply_pipeline_error_state(
     """Add or remove the pipeline-error label based on the failure streak.
 
     No-op when the window carries no judgeable row — an OMM-active repo
-    with no Jenkins verdict (no external rows, or none terminal yet):
+    with no Jenkins-side row (external or push, or none terminal yet):
     judgment is deferred, the label is neither added nor removed.
     """
     terminal_pipelines = [
@@ -123,14 +123,17 @@ def run_error_healthcheck(
     merge-error if any new notes have been posted since the label was applied.
 
     On OMM-active repos (``multi_merge``) the pipeline-error streak is
-    judged on Jenkins verdicts (source=external) only, the same rule
-    as the merge gates: native GitLab CI rows report on merge-ref SHAs
-    Jenkins never runs on, so green or skipped native rows must not
-    mask a Jenkins failure and keep a persistently red MR cycling
-    outside the pipeline-error circuit (APPSRE-15890). When the window
-    carries no judgeable Jenkins row the streak defers; the
-    ``merge-error`` note check runs for every queue-eligible MR
-    regardless of the pipeline window.
+    judged without the native GitLab CI shadow rows
+    (source=merge_request_event), the companion rule to the merge gates
+    (which keep only external rows, APPSRE-15890): native rows report on
+    merge-ref SHAs Jenkins never runs on, so green or skipped shadow
+    rows must not mask a Jenkins failure and keep a persistently red MR
+    cycling outside the pipeline-error circuit. Unlike the gates, the
+    streak also counts push rows: Jenkins verdicts land on both row
+    kinds, and sometimes only on a push row while the sibling external
+    row stays pending/running. When no non-native row is judgeable the
+    streak defers; the ``merge-error`` note check runs for every
+    queue-eligible MR regardless of the pipeline window.
     """
     for mr in project_merge_requests:
         if mr.draft:
@@ -213,7 +216,7 @@ def run_error_healthcheck(
             gl,
             mr,
             streak_pipelines=(
-                filter_external_ci_pipelines(pipelines) if multi_merge else pipelines
+                filter_out_native_ci_pipelines(pipelines) if multi_merge else pipelines
             ),
             consecutive_failure_limit=consecutive_failure_limit,
         )
