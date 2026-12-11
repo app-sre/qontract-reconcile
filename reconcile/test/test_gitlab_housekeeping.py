@@ -1831,6 +1831,66 @@ def test_pipeline_error_label_applied_when_verdicts_only_on_push_rows(
     mocked_gl.remove_label.assert_not_called()
 
 
+def test_pipeline_error_empty_push_shells_do_not_mask_streak(
+    project: Project,
+) -> None:
+    """An empty push pipeline (skipped shell from a CI-suppressed push
+    or bot rebase) carries no verdict; its SHA must neither fail the
+    streak nor take a window slot. With the shell ignored, three
+    standing Jenkins failures apply the label (PR review round 2)."""
+    mr = _make_healthcheck_mr(labels=["lgtm"])
+    mocked_gl = create_autospec(GitLabApi)
+    mocked_gl.project = project
+    mocked_gl.get_merge_request_pipelines.return_value = [
+        _pipeline(PipelineStatus.SKIPPED, "branch-4", source="push"),
+        _pipeline(PipelineStatus.SUCCESS, "mergeref-2", source="merge_request_event"),
+        _pipeline(PipelineStatus.FAILED, "branch-2", source="push"),
+        _pipeline(PipelineStatus.FAILED, "branch-1", source="external"),
+        _pipeline(PipelineStatus.FAILED, "branch-0", source="external"),
+    ]
+
+    run_error_healthcheck(
+        dry_run=False,
+        gl=mocked_gl,
+        project_merge_requests=[mr],
+        consecutive_failure_limit=3,
+        pipeline_cache={},
+        multi_merge=True,
+    )
+
+    mocked_gl.add_label_to_merge_request.assert_called_once_with(mr, "pipeline-error")
+    mocked_gl.remove_label.assert_not_called()
+
+
+def test_pipeline_error_deferred_when_only_empty_push_shells(
+    project: Project,
+) -> None:
+    """A window of only empty push shells and native rows carries no
+    verdict: defer. The pre-fix code called such a window healthy and
+    cleared a standing pipeline-error label."""
+    mr = _make_healthcheck_mr(labels=["lgtm", "pipeline-error"])
+    mocked_gl = create_autospec(GitLabApi)
+    mocked_gl.project = project
+    mocked_gl.get_merge_request_pipelines.return_value = [
+        _pipeline(PipelineStatus.SKIPPED, "branch-2", source="push"),
+        _pipeline(PipelineStatus.SUCCESS, "mergeref-2", source="merge_request_event"),
+        _pipeline(PipelineStatus.SKIPPED, "branch-1", source="push"),
+        _pipeline(PipelineStatus.SKIPPED, "branch-0", source="push"),
+    ]
+
+    run_error_healthcheck(
+        dry_run=False,
+        gl=mocked_gl,
+        project_merge_requests=[mr],
+        consecutive_failure_limit=3,
+        pipeline_cache={},
+        multi_merge=True,
+    )
+
+    mocked_gl.add_label_to_merge_request.assert_not_called()
+    mocked_gl.remove_label.assert_not_called()
+
+
 def test_pipeline_error_removed_on_jenkins_recovery_omm_active(
     project: Project,
 ) -> None:
