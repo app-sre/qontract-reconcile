@@ -113,12 +113,14 @@ SKIP_CI_FILTER_UNAVAILABLE_STAGES = ("label_events", "bot_email", "commit")
 def filter_external_ci_pipelines(pipelines: list[Any]) -> list[Any]:
     """Keep only Jenkins-verdict rows (source=external).
 
-    Merge gates of OMM-active repos call this: a green native GitLab CI
-    pipeline (e.g. on the MR's merge ref, a SHA Jenkins never reports on)
-    must not authorize a merge Jenkins would reject (APPSRE-15890, the
-    2026-12-07 red merge). Worst status among the kept rows is unchanged
-    (APPSRE-15816). Repos without ``multi_merge`` never call this, so
-    native-CI-only repos keep gating on their own verdicts.
+    The merge gates and the pipeline-error healthcheck streak of
+    OMM-active repos judge filtered rows: a green native GitLab CI
+    pipeline (e.g. on the MR's merge ref, a SHA Jenkins never reports
+    on) must not authorize a merge Jenkins would reject nor keep a
+    persistently red MR outside the pipeline-error circuit (APPSRE-15890,
+    the 2026-12-07 red merge). Worst status among the kept rows is
+    unchanged (APPSRE-15816). Repos without ``multi_merge`` never call
+    this, so native-CI-only repos keep gating on their own verdicts.
     """
     return [p for p in pipelines if getattr(p, "source", None) == "external"]
 
