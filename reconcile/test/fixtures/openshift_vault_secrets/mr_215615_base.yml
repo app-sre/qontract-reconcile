@@ -7,3 +7,8 @@ openshiftResources:
 - provider: vault-secret
   path: insights/secrets/insights-prod/playbook-dispatcher-prod/auth-psk-config-manager
   version: 1
+# Synthetic retained control: keeps the namespace eligible for the
+# vault-secret provider while replaying the incident deletion.
+- provider: vault-secret
+  path: insights/secrets/insights-prod/playbook-dispatcher-prod/retained-sibling-control
+  version: 1

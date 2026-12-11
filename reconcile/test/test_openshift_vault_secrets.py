@@ -9,6 +9,7 @@ import pytest
 import yaml
 
 from reconcile import openshift_base as ob
+from reconcile import openshift_resources_base as orb
 from reconcile import openshift_vault_secrets as sut
 from reconcile.utils.oc import FieldIsImmutableError
 from reconcile.utils.openshift_resource import OpenshiftResource, ResourceInventory
@@ -19,6 +20,12 @@ if TYPE_CHECKING:
 MR_215615_BASE_SHA = "f61443f7bc33331624205356f2e7ddf98bf2b754"
 MR_215615_HEAD_SHA = "ebcc96f4ad7a0e0af5a810e1dad6ec2aabe17412"
 MR_215615_FIXTURES = Path(__file__).parent / "fixtures/openshift_vault_secrets"
+MR_215615_REMOVED_PATH = (
+    "insights/secrets/insights-prod/playbook-dispatcher-prod/auth-psk-config-manager"
+)
+MR_215615_RETAINED_CONTROL_PATH = (
+    "insights/secrets/insights-prod/playbook-dispatcher-prod/retained-sibling-control"
+)
 SECRET_NAME = "referenced-secret"
 
 
@@ -37,7 +44,7 @@ def _pod(name: str, secret_name: str, phase: str | None = None) -> dict[str, Any
     return pod
 
 
-def _managed_secret(name: str) -> OpenshiftResource:
+def _desired_secret(name: str) -> OpenshiftResource:
     return OpenshiftResource(
         body={
             "apiVersion": "v1",
@@ -47,7 +54,11 @@ def _managed_secret(name: str) -> OpenshiftResource:
         integration=sut.QONTRACT_INTEGRATION,
         integration_version=sut.QONTRACT_INTEGRATION_VERSION,
         validate_k8s_object=False,
-    ).annotate(canonicalize=False)
+    )
+
+
+def _managed_secret(name: str) -> OpenshiftResource:
+    return _desired_secret(name).annotate(canonicalize=False)
 
 
 def _set_pods(oc: MagicMock, pods: list[dict[str, Any]]) -> None:
@@ -658,11 +669,11 @@ def test_advisory_does_not_change_reconciliation_outcome(
 
 
 @pytest.mark.parametrize("dry_run", [True, False])
-def test_mr_215615_base_to_head_replay_emits_advisory_without_blocking(
+def test_mr_215615_deletion_boundary_replay_emits_advisory_without_blocking(
     caplog: pytest.LogCaptureFixture,
     dry_run: bool,
 ) -> None:
-    """Replay MR 215615 through the real advisory and deletion boundary."""
+    """Replay the MR 215615 delta directly at the deletion boundary."""
     caplog.set_level(logging.INFO)
     base = yaml.safe_load((MR_215615_FIXTURES / "mr_215615_base.yml").read_text())
     head = yaml.safe_load((MR_215615_FIXTURES / "mr_215615_head.yml").read_text())
@@ -676,12 +687,9 @@ def test_mr_215615_base_to_head_replay_emits_advisory_without_blocking(
         for item in head["openshiftResources"]
         if item["provider"] == "vault-secret"
     }
-    expected_path = (
-        "insights/secrets/insights-prod/playbook-dispatcher-prod/"
-        "auth-psk-config-manager"
-    )
-    assert set(base_secrets) - head_paths == {expected_path}
-    secret_name = expected_path.rsplit("/", maxsplit=1)[-1]
+    assert set(base_secrets) - head_paths == {MR_215615_REMOVED_PATH}
+    assert head_paths == {MR_215615_RETAINED_CONTROL_PATH}
+    secret_name = MR_215615_REMOVED_PATH.rsplit("/", maxsplit=1)[-1]
     current = _managed_secret(secret_name)
 
     baseline_oc = MagicMock()
@@ -731,12 +739,121 @@ def test_mr_215615_base_to_head_replay_emits_advisory_without_blocking(
     assert "Pod/playbook-dispatcher-api-abc123" in caplog.text
     assert "deletion will continue" in caplog.text
     logging.info(
-        "MR 215615 advisory replay: base=%s head=%s removed=%s "
+        "MR 215615 deletion-boundary replay: base=%s head=%s removed=%s "
         "behavior=warn-and-delete",
         MR_215615_BASE_SHA,
         MR_215615_HEAD_SHA,
-        expected_path,
+        MR_215615_REMOVED_PATH,
     )
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_mr_215615_selector_and_realization_reaches_advisory(
+    caplog: pytest.LogCaptureFixture,
+    mocker: MockerFixture,
+    dry_run: bool,
+) -> None:
+    """Replay the MR 215615 delta through provider selection and realization."""
+    caplog.set_level(logging.INFO)
+    base = yaml.safe_load((MR_215615_FIXTURES / "mr_215615_base.yml").read_text())
+    head = yaml.safe_load((MR_215615_FIXTURES / "mr_215615_head.yml").read_text())
+    base_resources = {
+        item["path"]: item
+        for item in base["openshiftResources"]
+        if item["provider"] == "vault-secret"
+    }
+    head_resources = {
+        item["path"]: item
+        for item in head["openshiftResources"]
+        if item["provider"] == "vault-secret"
+    }
+    assert set(base_resources) - set(head_resources) == {MR_215615_REMOVED_PATH}
+    assert set(head_resources) == {MR_215615_RETAINED_CONTROL_PATH}
+
+    cluster = base["cluster"]
+    namespace = base["name"]
+    removed_secret_name = MR_215615_REMOVED_PATH.rsplit("/", maxsplit=1)[-1]
+    inventory = ResourceInventory()
+    inventory.initialize_resource_type(cluster, namespace, "Secret")
+    for path in base_resources:
+        name = path.rsplit("/", maxsplit=1)[-1]
+        inventory.add_current(
+            cluster,
+            namespace,
+            "Secret",
+            name,
+            _desired_secret(name).annotate(),
+        )
+    for path in head_resources:
+        name = path.rsplit("/", maxsplit=1)[-1]
+        inventory.add_desired(
+            cluster,
+            namespace,
+            "Secret",
+            name,
+            _desired_secret(name),
+        )
+
+    gql_api = MagicMock()
+    gql_api.query.return_value = {
+        "namespaces": [
+            {
+                "name": namespace,
+                "cluster": {"name": cluster},
+                "clusterAdmin": False,
+                "delete": False,
+                "managedResourceTypes": [],
+                "managedResourceTypeOverrides": [],
+                "managedResourceNames": [],
+                "sharedResources": [],
+                "openshiftResources": list(head_resources.values()),
+            }
+        ]
+    }
+    mocker.patch.object(orb.gql, "get_api", return_value=gql_api)
+    settings = MagicMock(repo_url="https://git.example.com/app-interface", vault=False)
+    mocker.patch.object(
+        orb,
+        "get_openshift_resources_settings",
+        return_value=settings,
+    )
+    mocker.patch.object(orb, "create_secret_reader", return_value=MagicMock())
+    oc = MagicMock()
+    _set_pods(
+        oc,
+        [_pod("playbook-dispatcher-api-abc123", removed_secret_name)],
+    )
+    oc_map = MagicMock()
+    oc_map.get_cluster.return_value = oc
+    fetch_data = mocker.patch.object(
+        orb,
+        "fetch_data",
+        return_value=(oc_map, inventory),
+    )
+    mocker.patch.object(ob, "publish_metrics")
+    realize_data = mocker.spy(ob, "realize_data")
+
+    sut.run(dry_run=dry_run, thread_pool_size=1)
+
+    selected_namespaces = fetch_data.call_args.args[0]
+    assert len(selected_namespaces) == 1
+    assert selected_namespaces[0]["name"] == namespace
+    assert selected_namespaces[0]["cluster"]["name"] == cluster
+    assert selected_namespaces[0]["openshiftResources"] == [
+        head_resources[MR_215615_RETAINED_CONTROL_PATH]
+    ]
+    assert fetch_data.call_args.kwargs["overrides"] == ["Secret"]
+    assert [action["name"] for action in realize_data.spy_return] == [
+        removed_secret_name
+    ]
+    oc.get.assert_called_once_with(namespace, "Pod")
+    if dry_run:
+        oc.delete.assert_not_called()
+    else:
+        oc.delete.assert_called_once_with(namespace, "Secret", removed_secret_name)
+    assert "Secret auth-psk-config-manager is referenced" in caplog.text
+    assert "Pod/playbook-dispatcher-api-abc123" in caplog.text
+    assert "deletion will continue" in caplog.text
 
 
 def test_run_enables_gate_only_for_openshift_vault_secrets(
