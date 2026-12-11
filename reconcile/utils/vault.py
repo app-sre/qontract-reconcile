@@ -61,12 +61,6 @@ def _is_deleted(deletion_time: Any) -> bool:
     return bool(deletion_time) and deletion_time != _VAULT_ZERO_DELETION_TIME
 
 
-# Sentinel for "the latest version" when reporting a failed read. Vault's
-# error path only knows numeric versions; this constant distinguishes a
-# latest-version read from a pinned one in the diagnostic details.
-SECRET_VERSION_LATEST = "LATEST"
-
-
 class VaultClient:
     """Read and write Vault secrets, caching reads pinned to a KV v2 version."""
 
@@ -271,7 +265,7 @@ class VaultClient:
             )
         except InvalidPath:
             details = self.__v2_version_not_found_details(
-                mount_point, read_path, version or SECRET_VERSION_LATEST
+                mount_point, read_path, version
             )
             msg = (
                 f"version '{version}' not found for secret with path '{path}'.{details}"
@@ -288,7 +282,7 @@ class VaultClient:
         return data, secret_version
 
     def __v2_version_not_found_details(
-        self, mount_point: str, read_path: str, version: str | int
+        self, mount_point: str, read_path: str, version: int
     ) -> str:
         """Best-effort diagnostic details for a version-not-found error.
 
@@ -299,8 +293,8 @@ class VaultClient:
         version, a version that never existed and a secret whose
         metadata is gone entirely.
 
-        The version may arrive as an int from GQL or as the
-        SECRET_VERSION_LATEST sentinel for latest reads.
+        The version arrives as 0 for latest reads and as a positive
+        int for pinned reads.
 
         This is diagnostic-only enrichment: any failure while reading
         or parsing the metadata degrades to a note about it, so it can
@@ -324,12 +318,12 @@ class VaultClient:
             return f" the secret's metadata could not be parsed: {e!s}"
 
     @staticmethod
-    def __format_v2_metadata_details(version: str | int, metadata: Any) -> str:
+    def __format_v2_metadata_details(version: int, metadata: Any) -> str:
         data = (metadata or {}).get("data") or {}
         versions: dict[str, Any] = data.get("versions") or {}
 
         state = "exists but was not returned"
-        if version != SECRET_VERSION_LATEST:
+        if version != 0:
             requested = versions.get(str(version))
             if requested is None:
                 state = "does not exist"

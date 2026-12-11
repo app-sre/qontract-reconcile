@@ -399,7 +399,7 @@ def test_version_not_found_latest_reports_metadata_without_version_state() -> No
 
     msg = read_all_v2(client, None)
 
-    assert "requested version LATEST exists but was not returned." in msg
+    assert "requested version 0 exists but was not returned." in msg
     assert "current version 1." in msg
 
 
