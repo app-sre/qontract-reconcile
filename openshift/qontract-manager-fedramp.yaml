@@ -58,15 +58,15 @@ objects:
               secretKeyRef:
                 key: slack.triggers_url
                 name: app-interface
+          - name: SLACK_CHANNEL
+            value: ${SLACK_CHANNEL}
+          - name: SLACK_ICON_EMOJI
+            value: ${SLACK_ICON_EMOJI}
           - name: SLACK_ERRORS_ONLY_WEBHOOK_URL
             valueFrom:
               secretKeyRef:
                 key: slack.errors_only_webhook_url
                 name: app-interface
-          - name: SLACK_CHANNEL
-            value: ${SLACK_CHANNEL}
-          - name: SLACK_ICON_EMOJI
-            value: ${SLACK_ICON_EMOJI}
           - name: SLACK_RECONCILE_ERR_CHANNEL_NAME
             value: ${SLACK_RECONCILE_ERR_CHANNEL_NAME}
           - name: GOOGLE_CHAT_WEBHOOK_URL
@@ -83,11 +83,6 @@ objects:
             valueFrom:
               fieldRef:
                 fieldPath: metadata.name
-          - name: LOG_GROUP_NAME
-            valueFrom:
-              secretKeyRef:
-                name: ${CLOUDWATCH_SECRET}
-                key: log_group_name
           command: ["/bin/sh", "-c"]
           args:
           - |
@@ -153,12 +148,6 @@ objects:
                 username sd-app-sre-bot
                 flush_interval 10s
                 message "\`\`\`[integrations-manager] %s\`\`\`"
-              </store>
-              <store>
-                @type cloudwatch_logs
-                log_group_name ${LOG_GROUP_NAME}
-                log_stream_name integrations-manager
-                auto_create_stream true
               </store>
               # only ship errors to Google Chat
               <store>
@@ -239,8 +228,6 @@ objects:
           env:
           - name: PREFIX_LOG_LEVEL
             value: "true"
-          - name: PREFIX_LOG_LEVEL
-            value: "true"
           - name: DRY_RUN
             value: ${DRY_RUN}
           - name: MANAGER_DRY_RUN
@@ -305,8 +292,6 @@ objects:
             value: "${FLUENTD_IMAGE_DIGEST}"
           - name: FLUENTD_IMAGE_PULL_POLICY
             value: "${FLUENTD_IMAGE_PULL_POLICY}"
-          - name: CLOUDWATCH_SECRET
-            value: "${CLOUDWATCH_SECRET}"
           - name: INTERNAL_CERTIFICATES_IMAGE
             value: "${INTERNAL_CERTIFICATES_IMAGE}"
           - name: INTERNAL_CERTIFICATES_IMAGE_TAG
@@ -331,22 +316,6 @@ objects:
         - name: fluentd
           image: ${FLUENTD_IMAGE}:${FLUENTD_IMAGE_TAG}@${FLUENTD_IMAGE_DIGEST}
           imagePullPolicy: ${FLUENTD_IMAGE_PULL_POLICY}
-          env:
-          - name: AWS_REGION
-            valueFrom:
-              secretKeyRef:
-                name: ${CLOUDWATCH_SECRET}
-                key: aws_region
-          - name: AWS_ACCESS_KEY_ID
-            valueFrom:
-              secretKeyRef:
-                name: ${CLOUDWATCH_SECRET}
-                key: aws_access_key_id
-          - name: AWS_SECRET_ACCESS_KEY
-            valueFrom:
-              secretKeyRef:
-                name: ${CLOUDWATCH_SECRET}
-                key: aws_secret_access_key
           resources:
             limits:
               memory: ${INTEGRATIONS_MANAGER_FLUENTD_MEMORY_LIMIT}
@@ -358,8 +327,6 @@ objects:
             mountPath: /fluentd/log/
           - name: fluentd-config
             mountPath: /fluentd/etc/
-          - name: buffer
-            mountPath: /fluentd/buffer
           - name: buffer
             mountPath: /fluentd/buffer
         volumes:
@@ -378,8 +345,6 @@ objects:
           emptyDir: {}
         - name: tmp-dir
           emptyDir: { }
-        - name: buffer
-          emptyDir: {}
         - name: buffer
           emptyDir: {}
 parameters:
@@ -442,8 +407,6 @@ parameters:
   value: ":bust_in_silhouette:"
 - name: GITHUB_API
   value: 'http://github-mirror.github-mirror-stage.svc.cluster.local'
-- name: CLOUDWATCH_SECRET
-  value: app-interface-cloudwatch
 - name: SENTRY_DSN
   value: ""
 - name: SLOW_OC_RECONCILE_THRESHOLD

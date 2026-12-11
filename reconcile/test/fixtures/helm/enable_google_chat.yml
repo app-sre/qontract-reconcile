@@ -57,11 +57,6 @@ objects:
             valueFrom:
               fieldRef:
                 fieldPath: metadata.name
-          - name: LOG_GROUP_NAME
-            valueFrom:
-              secretKeyRef:
-                name: ${CLOUDWATCH_SECRET}
-                key: log_group_name
           command: ["/bin/sh", "-c"]
           args:
           - |
@@ -112,12 +107,6 @@ objects:
 
             <match integration>
               @type copy
-              <store>
-                @type cloudwatch_logs
-                log_group_name ${LOG_GROUP_NAME}
-                log_stream_name integ
-                auto_create_stream true
-              </store>
               # only ship errors to Google Chat
               <store>
                 @type rewrite_tag_filter
@@ -222,22 +211,6 @@ objects:
         - name: fluentd
           image: ${FLUENTD_IMAGE}:${FLUENTD_IMAGE_TAG}@${FLUENTD_IMAGE_DIGEST}
           imagePullPolicy: ${FLUENTD_IMAGE_PULL_POLICY}
-          env:
-          - name: AWS_REGION
-            valueFrom:
-              secretKeyRef:
-                name: ${CLOUDWATCH_SECRET}
-                key: aws_region
-          - name: AWS_ACCESS_KEY_ID
-            valueFrom:
-              secretKeyRef:
-                name: ${CLOUDWATCH_SECRET}
-                key: aws_access_key_id
-          - name: AWS_SECRET_ACCESS_KEY
-            valueFrom:
-              secretKeyRef:
-                name: ${CLOUDWATCH_SECRET}
-                key: aws_secret_access_key
           resources:
             requests:
               memory: 30Mi
@@ -340,8 +313,6 @@ parameters:
   value: ":bust_in_silhouette:"
 - name: GITHUB_API
   value: 'http://github-mirror.github-mirror-stage.svc.cluster.local'
-- name: CLOUDWATCH_SECRET
-  value: app-interface-cloudwatch
 - name: SENTRY_DSN
   value: ""
 - name: SLOW_OC_RECONCILE_THRESHOLD
