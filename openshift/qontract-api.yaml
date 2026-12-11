@@ -159,6 +159,7 @@ objects:
                 - --log-level=info
                 - --disable-telemetry
                 - --addr=127.0.0.1:8181
+                - --diagnostic-addr=0.0.0.0:8282
                 - --set=decision_logs.console=true
                 - --watch
                 - /authz
@@ -166,39 +167,32 @@ objects:
               ports:
                 - name: opa
                   containerPort: 8181
-              # httpGet/tcpSocket probes can't reach a loopback-only port from
-              # the kubelet (outside the pod's network namespace), so probes
-              # exec curl from inside the container instead.
+                - name: opa-diag
+                  containerPort: 8282
+              # The policy API stays loopback-only (127.0.0.1:8181). The kubelet
+              # can't reach that from outside the pod's network namespace, so
+              # probes use OPA's read-only diagnostic listener instead, which
+              # serves only /health and /metrics. Avoid exec probes here: on
+              # FIPS-enabled nodes, some runc builds can't exec into containers
+              # whose image lacks a compatible OpenSSL 3, so the probe errors.
               livenessProbe:
-                exec:
-                  command:
-                    - curl
-                    - -sf
-                    - --max-time
-                    - "4"
-                    - http://127.0.0.1:8181/health
+                httpGet:
+                  path: /health
+                  port: 8282
                 initialDelaySeconds: 5
                 periodSeconds: 60
                 timeoutSeconds: 5
               readinessProbe:
-                exec:
-                  command:
-                    - curl
-                    - -sf
-                    - --max-time
-                    - "4"
-                    - http://127.0.0.1:8181/health?bundle=true
+                httpGet:
+                  path: /health?bundle=true
+                  port: 8282
                 initialDelaySeconds: 5
                 periodSeconds: 10
                 timeoutSeconds: 5
               startupProbe:
-                exec:
-                  command:
-                    - curl
-                    - -sf
-                    - --max-time
-                    - "4"
-                    - http://127.0.0.1:8181/health
+                httpGet:
+                  path: /health
+                  port: 8282
                 initialDelaySeconds: 1
                 periodSeconds: 5
                 timeoutSeconds: 5
