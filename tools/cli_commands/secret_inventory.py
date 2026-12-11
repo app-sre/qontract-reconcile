@@ -113,6 +113,9 @@ class ConsumerRef:
     pickup_mode: str
     pickup_mode_source: str
     declared_metadata: dict[str, Any]
+    service_phase: str = "unknown"
+    service_owners: tuple[str, ...] = ()
+    escalation_policy: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -134,6 +137,31 @@ class SecretRecord:
     is_shared_secret: bool
     is_opaque_unclassified: bool
     gaps: tuple[str, ...]
+
+    @property
+    def service_phases(self) -> tuple[str, ...]:
+        return tuple(
+            sorted({
+                c.service_phase
+                for c in self.consumers
+                if c.service_phase and c.service_phase != "unknown"
+            })
+        )
+
+    @property
+    def clusters(self) -> tuple[str, ...]:
+        return tuple(sorted({c.cluster for c in self.consumers if c.cluster}))
+
+    @property
+    def env_scope(self) -> str:
+        phases = self.service_phases
+        if not phases:
+            return "unknown"
+        if phases == ("prod",):
+            return "prod-only"
+        if "prod" in phases:
+            return "prod+non-prod"
+        return "non-prod"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -669,8 +697,19 @@ def build_inventory(
         ns_name = ns.name
         cluster_name = ns.cluster.name
         env_name = ns.environment.name
+        service_phase = (
+            ns.environment.service_phase or ""
+        ).strip().lower() or "unknown"
         app_name = ns.app.name or "unknown"
         app_code = ns.app.app_code
+        service_owners = tuple(
+            sorted({
+                f"{o.name} ({o.email})" if o.name and o.email else (o.name or o.email)
+                for o in (ns.app.service_owners or ())
+                if o.name or o.email
+            })
+        )
+        escalation_policy = ns.app.escalation_policy.name or None
 
         if ns.managed_external_resources and ns.external_resources:
             ns_dict = ns.model_dump(by_alias=True)
@@ -718,6 +757,9 @@ def build_inventory(
             c_app: str = app_name,
             c_app_code: str | None = app_code,
             c_env: str | None = env_name,
+            c_service_phase: str = service_phase,
+            c_service_owners: tuple[str, ...] = service_owners,
+            c_escalation_policy: str | None = escalation_policy,
         ) -> None:
             if not isinstance(
                 res,
@@ -748,6 +790,9 @@ def build_inventory(
                     pickup_mode=pickup_mode,
                     pickup_mode_source=pickup_src,
                     declared_metadata=declared_meta,
+                    service_phase=c_service_phase,
+                    service_owners=c_service_owners,
+                    escalation_policy=c_escalation_policy,
                 )
             )
 
@@ -913,11 +958,13 @@ def to_cli_rows(
         rows.append({
             "vault_path": r.vault_path,
             "kv_version": r.kv_version,
+            "env_scope": r.env_scope,
             "owners": _summarize_list(list(r.owners), max_consumers),
             "owner_source": r.owner_source,
             "producer": r.producer,
             "credential_type": r.credential_type,
             "consumer_app_count": str(len(consumer_apps)),
+            "cluster_count": str(len(r.clusters)),
             "consumer_apps": _summarize_list(consumer_apps, max_consumers),
             "pickup_modes": ", ".join(pickup_modes),
             "gaps": ", ".join(r.gaps) if r.gaps else "none",
@@ -928,11 +975,13 @@ def to_cli_rows(
 CLI_COLUMNS = [
     "vault_path",
     "kv_version",
+    "env_scope",
     "owners",
     "owner_source",
     "producer",
     "credential_type",
     "consumer_app_count",
+    "cluster_count",
     "consumer_apps",
     "pickup_modes",
     "gaps",
@@ -958,12 +1007,34 @@ def _render_markdown_table(
     )
 
 
+def _render_json_table(
+    fields: Sequence[tuple[str, str]],
+    items: Sequence[Mapping[str, Any]],
+    *,
+    filterable: bool = False,
+) -> str:
+    """Render a GitLab Flavored Markdown interactive json:table block."""
+    payload: dict[str, Any] = {
+        "fields": [
+            {"key": key, "label": label, "sortable": True} for key, label in fields
+        ],
+        "items": list(items),
+    }
+    if filterable:
+        payload["filter"] = True
+    return f"```json:table\n{json.dumps(payload, indent=2)}\n```"
+
+
 def render_markdown_report(
     records: list[SecretRecord], *, vault_instance: str | None = None
 ) -> str:
     """Render a deterministic Markdown inventory report suitable for internal output repos."""
     total_paths = len(records)
     total_refs = sum(len(r.consumers) for r in records)
+    all_clusters = {c.cluster for r in records for c in r.consumers if c.cluster}
+    prod_only_count = sum(1 for r in records if r.env_scope == "prod-only")
+    prod_and_non_prod_count = sum(1 for r in records if r.env_scope == "prod+non-prod")
+    non_prod_only_count = sum(1 for r in records if r.env_scope == "non-prod")
     shared_count = sum(1 for r in records if r.is_shared_secret)
     opaque_count = sum(1 for r in records if r.is_opaque_unclassified)
     kv2_count = sum(1 for r in records if r.kv_version == "kv-v2")
@@ -975,12 +1046,31 @@ def render_markdown_report(
     def _pct(part: int, whole: int) -> str:
         return f"{(part / whole * 100):.1f}%" if whole else "0.0%"
 
+    def _pct_num(part: int, whole: int) -> float:
+        return round(part / whole * 100, 1) if whole else 0.0
+
     scope_label = vault_instance or "all configured Vault instances"
     coverage_table = _render_markdown_table(
         ["Metric", "Count", "Share"],
         [
             ["Unique Vault paths", total_paths, _pct(total_paths, total_paths)],
             ["Total consumer references", total_refs, "-"],
+            ["Distinct clusters affected", len(all_clusters), "-"],
+            [
+                "Production-only secrets (`servicePhase=prod`)",
+                prod_only_count,
+                _pct(prod_only_count, total_paths),
+            ],
+            [
+                "Shared across prod and non-prod (`prod+non-prod`)",
+                prod_and_non_prod_count,
+                _pct(prod_and_non_prod_count, total_paths),
+            ],
+            [
+                "Non-production only secrets (`stage`/`dev`)",
+                non_prod_only_count,
+                _pct(non_prod_only_count, total_paths),
+            ],
             [
                 "Shared secrets (`sharedResources` or >1 app)",
                 shared_count,
@@ -1004,38 +1094,175 @@ def render_markdown_report(
         ],
         colalign=("left", "right", "right"),
     )
-    ownership_table = _render_markdown_table(
-        ["Owner Source", "Paths", "Share"],
+
+    by_env_scope: dict[str, list[SecretRecord]] = defaultdict(list)
+    for r in records:
+        by_env_scope[r.env_scope].append(r)
+
+    env_scope_items: list[dict[str, Any]] = []
+    for env_scope in ("prod-only", "prod+non-prod", "non-prod", "unknown"):
+        es_records = by_env_scope.get(env_scope)
+        if not es_records:
+            continue
+        es_cnt = len(es_records)
+        es_clusters = len({
+            c.cluster for r in es_records for c in r.consumers if c.cluster
+        })
+        es_apps = len({c.app for r in es_records for c in r.consumers if c.app})
+        es_kv1 = sum(1 for r in es_records if r.kv_version == "kv-v1")
+        es_opaque = sum(1 for r in es_records if r.is_opaque_unclassified)
+        es_unknown_pickup = sum(
+            1 for r in es_records if "unknown-consumer-pickup-mode" in r.gaps
+        )
+        env_scope_items.append({
+            "env_scope": env_scope,
+            "paths": es_cnt,
+            "share_pct": _pct_num(es_cnt, total_paths),
+            "clusters": es_clusters,
+            "apps": es_apps,
+            "kv1": es_kv1,
+            "opaque": es_opaque,
+            "opaque_pct": _pct_num(es_opaque, es_cnt),
+            "unknown_pickup": es_unknown_pickup,
+        })
+    env_scope_table = _render_json_table(
         [
-            [f"`{source}`", count, _pct(count, total_paths)]
+            ("env_scope", "Env Scope"),
+            ("paths", "Paths"),
+            ("share_pct", "Share (%)"),
+            ("clusters", "Clusters"),
+            ("apps", "Apps"),
+            ("kv1", "KV v1"),
+            ("opaque", "Opaque"),
+            ("opaque_pct", "Opaque (%)"),
+            ("unknown_pickup", "Unknown Pickup"),
+        ],
+        env_scope_items,
+    )
+
+    ownership_table = _render_json_table(
+        [
+            ("owner_source", "Owner Source"),
+            ("paths", "Paths"),
+            ("share_pct", "Share (%)"),
+        ],
+        [
+            {
+                "owner_source": source,
+                "paths": count,
+                "share_pct": _pct_num(count, total_paths),
+            }
             for source, count in sorted(owner_sources.items())
         ],
-        colalign=("left", "right", "right"),
     )
 
     by_mount: dict[str, list[SecretRecord]] = defaultdict(list)
     for r in records:
         by_mount[r.mount].append(r)
 
-    mount_rows: list[list[Any]] = []
+    mount_items: list[dict[str, Any]] = []
     for mount, cnt in sorted(mount_counts.items(), key=lambda x: (-x[1], x[0])):
         ms = by_mount[mount]
         kv = ms[0].kv_version
         rbac_cnt = sum(1 for r in ms if r.owner_source == "vault-rbac-write")
         er_cnt = sum(1 for r in ms if r.owner_source == "graphql-er-spec")
         op_cnt = sum(1 for r in ms if r.is_opaque_unclassified)
-        mount_rows.append([
-            f"`{mount}`",
-            kv,
-            cnt,
-            rbac_cnt,
-            er_cnt,
-            f"{op_cnt} ({_pct(op_cnt, cnt)})",
-        ])
-    mount_table = _render_markdown_table(
-        ["Mount", "KV", "Paths", "Vault RBAC", "ER Spec", "Opaque"],
-        mount_rows,
-        colalign=("left", "center", "right", "right", "right", "right"),
+        mount_items.append({
+            "mount": mount,
+            "kv_version": kv,
+            "paths": cnt,
+            "vault_rbac": rbac_cnt,
+            "er_spec": er_cnt,
+            "opaque": op_cnt,
+            "opaque_pct": _pct_num(op_cnt, cnt),
+        })
+    mount_table = _render_json_table(
+        [
+            ("mount", "Mount"),
+            ("kv_version", "KV"),
+            ("paths", "Paths"),
+            ("vault_rbac", "Vault RBAC"),
+            ("er_spec", "ER Spec"),
+            ("opaque", "Opaque"),
+            ("opaque_pct", "Opaque (%)"),
+        ],
+        mount_items,
+        filterable=True,
+    )
+
+    app_codes: dict[str, set[str]] = defaultdict(set)
+    app_service_owners: dict[str, set[str]] = defaultdict(set)
+    app_escalation_policies: dict[str, set[str]] = defaultdict(set)
+    app_paths: dict[str, set[str]] = defaultdict(set)
+    app_prod_paths: dict[str, set[str]] = defaultdict(set)
+    app_clusters: dict[str, set[str]] = defaultdict(set)
+    app_shared_paths: dict[str, set[str]] = defaultdict(set)
+    app_kv1_paths: dict[str, set[str]] = defaultdict(set)
+    app_opaque_paths: dict[str, set[str]] = defaultdict(set)
+
+    for r in records:
+        for c in r.consumers:
+            app_paths[c.app].add(r.vault_path)
+            if c.app_code:
+                app_codes[c.app].add(c.app_code)
+            app_service_owners[c.app].update(c.service_owners)
+            if c.escalation_policy:
+                app_escalation_policies[c.app].add(c.escalation_policy)
+            if c.service_phase == "prod":
+                app_prod_paths[c.app].add(r.vault_path)
+            if c.cluster:
+                app_clusters[c.app].add(c.cluster)
+            if r.is_shared_secret:
+                app_shared_paths[c.app].add(r.vault_path)
+            if r.kv_version == "kv-v1":
+                app_kv1_paths[c.app].add(r.vault_path)
+            if r.is_opaque_unclassified:
+                app_opaque_paths[c.app].add(r.vault_path)
+
+    service_items: list[dict[str, Any]] = []
+    for app in sorted(
+        app_paths,
+        key=lambda a: (-len(app_prod_paths[a]), -len(app_paths[a]), a),
+    ):
+        a_total = len(app_paths[app])
+        a_opaque = len(app_opaque_paths[app])
+        service_items.append({
+            "app": app,
+            "app_code": ", ".join(sorted(app_codes[app])) if app_codes[app] else "-",
+            "service_owners": (
+                ", ".join(sorted(app_service_owners[app]))
+                if app_service_owners[app]
+                else "-"
+            ),
+            "escalation_policy": (
+                ", ".join(sorted(app_escalation_policies[app]))
+                if app_escalation_policies[app]
+                else "-"
+            ),
+            "paths": a_total,
+            "prod_paths": len(app_prod_paths[app]),
+            "clusters": len(app_clusters[app]),
+            "shared": len(app_shared_paths[app]),
+            "kv1": len(app_kv1_paths[app]),
+            "opaque": a_opaque,
+            "opaque_pct": _pct_num(a_opaque, a_total),
+        })
+    service_table = _render_json_table(
+        [
+            ("app", "App"),
+            ("app_code", "AppCode"),
+            ("service_owners", "Service Owner(s)"),
+            ("escalation_policy", "Escalation Policy"),
+            ("paths", "Paths"),
+            ("prod_paths", "Prod Paths"),
+            ("clusters", "Clusters"),
+            ("shared", "Shared"),
+            ("kv1", "KV v1"),
+            ("opaque", "Opaque"),
+            ("opaque_pct", "Opaque (%)"),
+        ],
+        service_items,
+        filterable=True,
     )
 
     sections = [
@@ -1049,6 +1276,10 @@ def render_markdown_report(
         "",
         coverage_table,
         "",
+        "## Coverage by Environment Scope",
+        "",
+        env_scope_table,
+        "",
         "## Ownership Derivation",
         "",
         ownership_table,
@@ -1056,6 +1287,10 @@ def render_markdown_report(
         "## Coverage by Vault Mount",
         "",
         mount_table,
+        "",
+        "## Service / AppCode Scorecard",
+        "",
+        service_table,
     ]
 
     multi_app_shared = sorted(
@@ -1064,30 +1299,39 @@ def render_markdown_report(
             for r in records
             if len({c.app for c in r.consumers}) > 1
         ),
-        key=lambda item: (-item[1], -len(item[0].consumers), item[0].vault_path),
+        key=lambda item: (
+            -item[1],
+            -len(item[0].clusters),
+            -len(item[0].consumers),
+            item[0].vault_path,
+        ),
     )[:20]
     if multi_app_shared:
-        shared_table = _render_markdown_table(
+        shared_table = _render_json_table(
             [
-                "Vault Path",
-                "KV",
-                "Owner(s)",
-                "Consuming Apps",
-                "Total Refs",
-                "Cred Type",
+                ("vault_path", "Vault Path"),
+                ("kv_version", "KV"),
+                ("env_scope", "Env Scope"),
+                ("owners", "Owner(s)"),
+                ("consuming_apps", "Consuming Apps"),
+                ("clusters", "Clusters"),
+                ("total_refs", "Total Refs"),
+                ("credential_type", "Cred Type"),
             ],
             [
-                [
-                    f"`{r.vault_path}`",
-                    r.kv_version,
-                    ", ".join(r.owners),
-                    app_count,
-                    len(r.consumers),
-                    f"`{r.credential_type}`",
-                ]
+                {
+                    "vault_path": r.vault_path,
+                    "kv_version": r.kv_version,
+                    "env_scope": r.env_scope,
+                    "owners": ", ".join(r.owners),
+                    "consuming_apps": app_count,
+                    "clusters": len(r.clusters),
+                    "total_refs": len(r.consumers),
+                    "credential_type": r.credential_type,
+                }
                 for r, app_count in multi_app_shared
             ],
-            colalign=("left", "center", "left", "right", "right", "left"),
+            filterable=True,
         )
         sections.extend([
             "",
@@ -1096,31 +1340,35 @@ def render_markdown_report(
             shared_table,
         ])
 
-    paths_table = _render_markdown_table(
+    paths_table = _render_json_table(
         [
-            "Vault Path",
-            "KV",
-            "Owner(s)",
-            "Owner Source",
-            "Producer",
-            "Cred Type",
-            "Consuming Apps",
-            "Gaps",
+            ("vault_path", "Vault Path"),
+            ("kv_version", "KV"),
+            ("env_scope", "Env Scope"),
+            ("owners", "Owner(s)"),
+            ("owner_source", "Owner Source"),
+            ("producer", "Producer"),
+            ("credential_type", "Cred Type"),
+            ("consuming_apps", "Consuming Apps"),
+            ("clusters", "Clusters"),
+            ("gaps", "Gaps"),
         ],
         [
-            [
-                f"`{r.vault_path}`",
-                r.kv_version,
-                ", ".join(r.owners),
-                f"`{r.owner_source}`",
-                f"`{r.producer}`",
-                f"`{r.credential_type}`",
-                len({c.app for c in r.consumers}),
-                ", ".join(r.gaps) if r.gaps else "none",
-            ]
+            {
+                "vault_path": r.vault_path,
+                "kv_version": r.kv_version,
+                "env_scope": r.env_scope,
+                "owners": ", ".join(r.owners),
+                "owner_source": r.owner_source,
+                "producer": r.producer,
+                "credential_type": r.credential_type,
+                "consuming_apps": len({c.app for c in r.consumers}),
+                "clusters": len(r.clusters),
+                "gaps": ", ".join(r.gaps) if r.gaps else "none",
+            }
             for r in records
         ],
-        colalign=("left", "center", "left", "left", "left", "left", "right", "left"),
+        filterable=True,
     )
     sections.extend([
         "",

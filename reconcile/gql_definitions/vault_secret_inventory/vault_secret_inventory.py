@@ -112,6 +112,7 @@ query VaultSecretInventory {
     }
     environment {
       name
+      servicePhase
     }
     app {
       name
@@ -358,6 +359,7 @@ class ClusterV1(ConfiguredBaseModel):
 
 class EnvironmentV1(ConfiguredBaseModel):
     name: str = Field(..., alias="name")
+    service_phase: str = Field(..., alias="servicePhase")
 
 
 class OwnerV1(ConfiguredBaseModel):
