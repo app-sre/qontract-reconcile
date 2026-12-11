@@ -3,7 +3,10 @@ from __future__ import annotations
 import logging
 import random
 import sys
-from typing import TYPE_CHECKING
+from operator import itemgetter
+from typing import TYPE_CHECKING, Any
+
+from deepdiff import DeepHash
 
 import reconcile.openshift_base as ob
 from reconcile.gql_definitions.openshift_serviceaccount_tokens.tokens import NamespaceV1
@@ -16,6 +19,7 @@ from reconcile.utils.defer import defer
 from reconcile.utils.disabled_integrations import integration_is_enabled
 from reconcile.utils.openshift_resource import OpenshiftResource as OR
 from reconcile.utils.openshift_resource import ResourceInventory
+from reconcile.utils.runtime.integration import DesiredStateShardConfig
 from reconcile.utils.semver_helper import make_semver
 from reconcile.utils.vault import VaultClient
 
@@ -26,6 +30,41 @@ if TYPE_CHECKING:
 
 QONTRACT_INTEGRATION = "openshift-serviceaccount-tokens"
 QONTRACT_INTEGRATION_VERSION = make_semver(0, 1, 0)
+
+
+def desired_state_shard_config() -> DesiredStateShardConfig:
+    return DesiredStateShardConfig(
+        shard_arg_name="cluster_name",
+        shard_arg_is_collection=True,
+        shard_path_selectors={"state.*.shard"},
+        sharded_run_review=lambda proposal: len(proposal.proposed_shards) <= 2,
+    )
+
+
+def early_exit_desired_state(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Desired state for early exit: the app interface service account
+    token definitions per cluster, derived from a single GQL query without
+    any additional requests. Used to detect early-exit eligibility and the
+    affected clusters (shards) in MR checks."""
+    if not (query_func := kwargs.get("query_func")):
+        query_func = gql.get_api().query
+
+    state_for_clusters: dict[str, list[dict[str, Any]]] = {}
+    for ns in canonicalize_namespaces(
+        get_namespaces_with_serviceaccount_tokens(query_func)
+    ):
+        cluster_state = state_for_clusters.setdefault(ns.cluster.name, [])
+        cluster_state.append(ns.model_dump(by_alias=True))
+
+    for cluster_state in state_for_clusters.values():
+        cluster_state.sort(key=itemgetter("name"))
+
+    return {
+        "state": {
+            cluster: {"shard": cluster, "hash": DeepHash(state).get(state)}
+            for cluster, state in state_for_clusters.items()
+        }
+    }
 
 
 def construct_sa_token_oc_resource(name: str, sa_token: str) -> OR:
@@ -216,11 +255,21 @@ def run(
     internal: bool | None = None,
     vault_output_path: str = "",
     defer: Callable | None = None,
+    *,
+    cluster_name: Iterable[str] | None = None,
 ) -> None:
     gql_api = gql.get_api()
-    namespaces = canonicalize_namespaces(
-        get_namespaces_with_serviceaccount_tokens(gql_api.query)
-    )
+    token_namespaces = get_namespaces_with_serviceaccount_tokens(gql_api.query)
+    # shard filter applies to the namespaces declaring tokens - the secrets
+    # land there. canonicalize_namespaces then (re-)adds cross-cluster token
+    # target namespaces, which are needed for OC reads and add no desired
+    # state of their own.
+    shard_clusters = set(cluster_name or [])
+    if shard_clusters:
+        token_namespaces = [
+            ns for ns in token_namespaces if ns.cluster.name in shard_clusters
+        ]
+    namespaces = canonicalize_namespaces(token_namespaces)
     ri, oc_map = ob.fetch_current_state(
         namespaces=[ns.model_dump(by_alias=True) for ns in namespaces],
         thread_pool_size=thread_pool_size,

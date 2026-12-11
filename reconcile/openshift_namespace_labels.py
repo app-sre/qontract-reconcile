@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import logging
 import sys
+from operator import itemgetter
 from threading import Lock
 from typing import TYPE_CHECKING, Any
 
+from deepdiff import DeepHash
 from kubernetes.client.exceptions import ApiException
 from sretoolbox.utils import threaded
 
@@ -24,6 +26,7 @@ from reconcile.utils.oc_map import (
     OCMap,
     init_oc_map_from_namespaces,
 )
+from reconcile.utils.runtime.integration import DesiredStateShardConfig
 from reconcile.utils.secret_reader import create_secret_reader
 from reconcile.utils.sharding import is_in_shard
 from reconcile.utils.state import (
@@ -289,6 +292,38 @@ def state_key(cluster: str, namespace: str) -> str:
     return f"{cluster}/{namespace}-managed-labels"
 
 
+def desired_state_shard_config() -> DesiredStateShardConfig:
+    return DesiredStateShardConfig(
+        shard_arg_name="cluster_name",
+        shard_arg_is_collection=True,
+        shard_path_selectors={"state.*.shard"},
+        sharded_run_review=lambda proposal: len(proposal.proposed_shards) <= 2,
+    )
+
+
+def early_exit_desired_state(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Desired state for early exit: the app interface label definitions
+    per cluster, derived from a single GQL query without any additional
+    requests. Used to detect early-exit eligibility and the affected
+    clusters (shards) in MR checks."""
+    state_for_clusters: dict[str, list[dict[str, Any]]] = {}
+    for ns in get_gql_namespaces_in_shard():
+        if ns.labels is None:
+            continue
+        cluster_state = state_for_clusters.setdefault(ns.cluster.name, [])
+        cluster_state.append({"namespace": ns.name, "labels": ns.labels})
+
+    for cluster_state in state_for_clusters.values():
+        cluster_state.sort(key=itemgetter("namespace"))
+
+    return {
+        "state": {
+            cluster: {"shard": cluster, "hash": DeepHash(state).get(state)}
+            for cluster, state in state_for_clusters.items()
+        }
+    }
+
+
 def get_managed(inventory: LabelInventory, state: State) -> None:
     """
     Fill the label inventory with the list of currently managed labels
@@ -427,9 +462,15 @@ def run(
     internal: bool | None = None,
     defer: Callable | None = None,
     raise_errors: bool = False,
+    *,
+    cluster_name: Sequence[str] | None = None,
 ) -> None:
     _LOG.debug("Collecting GQL data ...")
     namespaces = get_gql_namespaces_in_shard()
+
+    shard_clusters = set(cluster_name or [])
+    if shard_clusters:
+        namespaces = [ns for ns in namespaces if ns.cluster.name in shard_clusters]
 
     inventory = LabelInventory()
 

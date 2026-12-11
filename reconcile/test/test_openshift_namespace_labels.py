@@ -341,3 +341,106 @@ class TestOpenshiftNamespaceLabels(TestCase):
         self.state.add.assert_not_called()
         oc = self.oc_clients[c1]
         oc.label.assert_not_called()
+
+
+def test_early_exit_desired_state(monkeypatch: Any) -> None:
+    namespace = load_namespace("namespace.yml")
+
+    def _ns(cluster: str, name: str, labels: Any) -> Any:
+        ns = namespace.model_copy(deep=True)
+        ns.name = name
+        ns.cluster.name = cluster
+        ns.labels = labels
+        return ns
+
+    namespaces = [
+        _ns("c1", "ns1", {"l": "v"}),
+        _ns("c1", "ns-no-labels", None),
+        _ns("c2", "ns2", {"l": "v"}),
+    ]
+    monkeypatch.setattr(
+        openshift_namespace_labels, "get_gql_namespaces_in_shard", lambda: namespaces
+    )
+
+    state = openshift_namespace_labels.early_exit_desired_state()
+
+    assert set(state["state"]) == {"c1", "c2"}
+    assert state["state"]["c1"]["shard"] == "c1"
+    assert state == openshift_namespace_labels.early_exit_desired_state()
+
+
+def test_early_exit_desired_state_changes_on_label_change(
+    monkeypatch: Any,
+) -> None:
+    namespace = load_namespace("namespace.yml")
+    namespace.labels = {"l": "v"}
+    monkeypatch.setattr(
+        openshift_namespace_labels, "get_gql_namespaces_in_shard", lambda: [namespace]
+    )
+    before = openshift_namespace_labels.early_exit_desired_state()
+
+    namespace.labels = {"l": "changed"}
+    after = openshift_namespace_labels.early_exit_desired_state()
+
+    cluster = next(iter(before["state"]))
+    assert before["state"][cluster]["hash"] != after["state"][cluster]["hash"]
+
+
+def test_desired_state_shard_config() -> None:
+    config = openshift_namespace_labels.desired_state_shard_config()
+    assert config.shard_arg_name == "cluster_name"
+    assert config.shard_arg_is_collection
+    assert config.shard_path_selectors == {"state.*.shard"}
+
+
+def test_run_filters_namespaces_by_cluster(
+    monkeypatch: Any, gql_class_factory: Any
+) -> None:
+    """a shard run only passes namespaces of the affected clusters to the
+    OC map"""
+    namespace = load_namespace("namespace.yml")
+    namespace.labels = {"l": "v"}
+
+    def _ns(cluster: str, name: str) -> Any:
+        ns = namespace.model_copy(deep=True)
+        ns.name = name
+        ns.cluster.name = cluster
+        return ns
+
+    namespaces = [_ns("c1", "namespace"), _ns("c2", "namespace")]
+    monkeypatch.setattr(
+        openshift_namespace_labels, "get_gql_namespaces_in_shard", lambda: namespaces
+    )
+    monkeypatch.setattr(
+        openshift_namespace_labels,
+        "get_app_interface_vault_settings",
+        lambda: Mock(vault=False),
+    )
+    monkeypatch.setattr(
+        openshift_namespace_labels, "create_secret_reader", lambda **kwargs: None
+    )
+    init_oc_map = Mock(
+        return_value=Mock(
+            clusters=lambda: {"c1", "c2"},
+            cleanup=lambda: None,
+        )
+    )
+    monkeypatch.setattr(
+        openshift_namespace_labels, "init_oc_map_from_namespaces", init_oc_map
+    )
+    monkeypatch.setattr(
+        openshift_namespace_labels,
+        "init_state",
+        lambda integration: Mock(ls=list, cleanup=lambda: None),
+    )
+    monkeypatch.setattr(openshift_namespace_labels, "get_current", lambda *a, **k: None)
+    monkeypatch.setattr(openshift_namespace_labels, "realize", lambda *a, **k: None)
+
+    openshift_namespace_labels.run(
+        dry_run=True,
+        raise_errors=False,
+        cluster_name=["c2"],
+    )
+
+    passed_namespaces = init_oc_map.call_args.kwargs["namespaces"]
+    assert {ns.cluster.name for ns in passed_namespaces} == {"c2"}
