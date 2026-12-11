@@ -171,6 +171,9 @@ def test_change_decision(
     )
 
     assert change_decision[0].is_approved() == expected_approve
+    assert change_decision[0].approval_usernames == (
+        {yea_user} if expected_approve else set()
+    )
     assert change_decision[0].is_held() == expected_hold
     assert change_decision[0].diff == change.diff_coverage[0].diff
     assert change_decision[0].file == change.fileref
@@ -184,7 +187,7 @@ GROUP_AB_USER = "group-a-and-b-user"
 
 
 @pytest.mark.parametrize(
-    "decisions,expected_approve,expected_hold",
+    "decisions,expected_approvers,expected_hold",
     [
         # group A holds, group A cancels hold - not on hold anymore
         (
@@ -192,7 +195,7 @@ GROUP_AB_USER = "group-a-and-b-user"
                 Decision(GROUP_A_USER_1, DecisionCommand.HOLD),
                 Decision(GROUP_A_USER_2, DecisionCommand.CANCEL_HOLD),
             ],
-            False,
+            set(),
             False,
         ),
         # group A holds, group B cancels hold - still hold because group A would need to cancel the hold
@@ -201,7 +204,7 @@ GROUP_AB_USER = "group-a-and-b-user"
                 Decision(GROUP_A_USER_1, DecisionCommand.HOLD),
                 Decision(GROUP_B_USER_1, DecisionCommand.CANCEL_HOLD),
             ],
-            False,
+            set(),
             True,
         ),
         # group A approves, group A cancels approval - not approved anymore
@@ -210,7 +213,7 @@ GROUP_AB_USER = "group-a-and-b-user"
                 Decision(GROUP_A_USER_1, DecisionCommand.APPROVED),
                 Decision(GROUP_A_USER_2, DecisionCommand.CANCEL_APPROVED),
             ],
-            False,
+            set(),
             False,
         ),
         # group A approves, group B cancels approval - still approved because group A would need to cancel the approval
@@ -219,7 +222,7 @@ GROUP_AB_USER = "group-a-and-b-user"
                 Decision(GROUP_A_USER_1, DecisionCommand.APPROVED),
                 Decision(GROUP_B_USER_1, DecisionCommand.CANCEL_APPROVED),
             ],
-            True,
+            {GROUP_A_USER_1},
             False,
         ),
         # group A approves, user from group A and B cancels approval - not approved anymore
@@ -228,7 +231,25 @@ GROUP_AB_USER = "group-a-and-b-user"
                 Decision(GROUP_A_USER_1, DecisionCommand.APPROVED),
                 Decision(GROUP_AB_USER, DecisionCommand.CANCEL_APPROVED),
             ],
+            set(),
             False,
+        ),
+        (
+            [
+                Decision(GROUP_A_USER_1, DecisionCommand.APPROVED),
+                Decision(GROUP_A_USER_2, DecisionCommand.APPROVED),
+            ],
+            {GROUP_A_USER_1, GROUP_A_USER_2},
+            False,
+        ),
+        (
+            [
+                Decision(GROUP_A_USER_1, DecisionCommand.APPROVED),
+                Decision(GROUP_A_USER_2, DecisionCommand.APPROVED),
+                Decision(GROUP_B_USER_1, DecisionCommand.APPROVED),
+                Decision(GROUP_A_USER_2, DecisionCommand.CANCEL_APPROVED),
+            ],
+            {GROUP_B_USER_1},
             False,
         ),
     ],
@@ -236,7 +257,7 @@ GROUP_AB_USER = "group-a-and-b-user"
 def test_change_decision_one_change_multiple_groups(
     saas_file_changetype: ChangeTypeV1,
     decisions: list[Decision],
-    expected_approve: bool,
+    expected_approvers: set[str],
     expected_hold: bool,
 ) -> None:
     change = build_bundle_datafile_change(
@@ -277,7 +298,8 @@ def test_change_decision_one_change_multiple_groups(
         auto_approver_usernames=set(),
     )
 
-    assert change_decision[0].is_approved() == expected_approve
+    assert change_decision[0].is_approved() == bool(expected_approvers)
+    assert change_decision[0].approval_usernames == expected_approvers
     assert change_decision[0].is_held() == expected_hold
     assert change_decision[0].diff == change.diff_coverage[0].diff
     assert change_decision[0].file == change.fileref

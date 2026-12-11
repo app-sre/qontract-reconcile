@@ -31,17 +31,23 @@ from gitlab.v4.objects import (
     ProjectMergeRequestPipeline,
     ProjectMergeRequestResourceLabelEvent,
 )
+from prometheus_client import REGISTRY, CollectorRegistry, Counter
 from UnleashClient import UnleashClient
 
+import reconcile.gitlab_housekeeping.helpers as hk_helpers
 import reconcile.gitlab_housekeeping.integration as gl_h
 from reconcile.gitlab_housekeeping.healthcheck import (
     check_pipeline_health,
     run_error_healthcheck,
 )
 from reconcile.gitlab_housekeeping.helpers import (
+    SKIP_CI_FILTER_UNAVAILABLE_STAGES,
     calculate_time_since_approval,
     clean_pipelines,
+    filter_external_ci_pipelines,
     get_timed_out_pipelines,
+    init_optimistic_merge_rejection_metrics,
+    init_skip_ci_metrics,
     is_rebased,
     merge_batch_size_histogram,
 )
@@ -55,7 +61,7 @@ from reconcile.gitlab_housekeeping.labels import (
 from reconcile.gitlab_housekeeping.omm import (
     _committed_during_label,
     _MemberResult,
-    _usable_sha_status,
+    _without_skip_ci_bot_pipelines,
     apply_omm_pending,
     form_omm_group,
     process_omm_group,
@@ -658,7 +664,9 @@ def test_rebase_active_pipelines_reduce_budget(
     mocker: MockerFixture, gitlab_api: Mock, state: Mock
 ) -> None:
     """1 MR rebased with running pipeline, limit=2: only 1 additional rebase."""
-    running_pipeline = create_autospec(ProjectMergeRequestPipeline, status="running")
+    running_pipeline = create_autospec(
+        ProjectMergeRequestPipeline, status="running", sha="sha-running"
+    )
     merge_requests = [_make_rebase_mr(1), _make_rebase_mr(2), _make_rebase_mr(3)]
 
     _call_rebase(
@@ -680,8 +688,12 @@ def test_rebase_budget_exhausted(
     mocker: MockerFixture, gitlab_api: Mock, state: Mock
 ) -> None:
     """2 MRs with running pipelines, limit=2: 0 rebases."""
-    running_pipeline = create_autospec(ProjectMergeRequestPipeline, status="running")
-    pending_pipeline = create_autospec(ProjectMergeRequestPipeline, status="pending")
+    running_pipeline = create_autospec(
+        ProjectMergeRequestPipeline, status="running", sha="sha-running"
+    )
+    pending_pipeline = create_autospec(
+        ProjectMergeRequestPipeline, status="pending", sha="sha-pending"
+    )
     merge_requests = [_make_rebase_mr(1), _make_rebase_mr(2), _make_rebase_mr(3)]
 
     _call_rebase(
@@ -703,7 +715,9 @@ def test_rebase_all_already_rebased(
     mocker: MockerFixture, gitlab_api: Mock, state: Mock
 ) -> None:
     """All MRs pass is_rebased(): 0 rebases needed."""
-    success_pipeline = create_autospec(ProjectMergeRequestPipeline, status="success")
+    success_pipeline = create_autospec(
+        ProjectMergeRequestPipeline, status="success", sha="sha-success"
+    )
     merge_requests = [_make_rebase_mr(1), _make_rebase_mr(2)]
 
     _call_rebase(
@@ -742,16 +756,14 @@ def test_rebase_dry_run_no_rebases(
 def test_rebase_mixed_states(
     mocker: MockerFixture, gitlab_api: Mock, state: Mock
 ) -> None:
-    """Mix of rebased-with-success, rebased-with-running, and not-rebased MRs.
-
-    MR1: rebased, pipeline success -> consumes 1 from budget
-    MR2: rebased, pipeline running -> consumes 1 from budget
-    MR3: not rebased -> rebase candidate
-    MR4: not rebased -> rebase candidate
-    With limit=2, remaining_budget = 2 - 2 = 0, so no MRs get rebased.
-    """
-    success_pipeline = create_autospec(ProjectMergeRequestPipeline, status="success")
-    running_pipeline = create_autospec(ProjectMergeRequestPipeline, status="running")
+    """MR1 rebased+success holds no slot (APPSRE-15879); MR2
+    rebased+running consumes 1 of limit 2; one of MR3/MR4 gets rebased."""
+    success_pipeline = create_autospec(
+        ProjectMergeRequestPipeline, status="success", sha="sha-success"
+    )
+    running_pipeline = create_autospec(
+        ProjectMergeRequestPipeline, status="running", sha="sha-running"
+    )
     merge_requests = [_make_rebase_mr(i) for i in range(1, 5)]
 
     _call_rebase(
@@ -766,7 +778,7 @@ def test_rebase_mixed_states(
 
     assert merge_requests[0].rebase.call_count == 0
     assert merge_requests[1].rebase.call_count == 0
-    assert merge_requests[2].rebase.call_count == 0
+    assert merge_requests[2].rebase.call_count == 1
     assert merge_requests[3].rebase.call_count == 0
 
 
@@ -846,8 +858,12 @@ def test_rebase_over_committed_clamps_to_zero(
     mocker: MockerFixture, gitlab_api: Mock, state: Mock
 ) -> None:
     """When already_active > limit, remaining_budget clamps to 0."""
-    running_pipeline = create_autospec(ProjectMergeRequestPipeline, status="running")
-    pending_pipeline = create_autospec(ProjectMergeRequestPipeline, status="pending")
+    running_pipeline = create_autospec(
+        ProjectMergeRequestPipeline, status="running", sha="sha-running"
+    )
+    pending_pipeline = create_autospec(
+        ProjectMergeRequestPipeline, status="pending", sha="sha-pending"
+    )
     merge_requests = [_make_rebase_mr(i) for i in range(1, 6)]
 
     _call_rebase(
@@ -905,6 +921,109 @@ def test_rebase_mr_without_pipelines_not_counted_active(
     assert merge_requests[2].rebase.call_count == 1
 
 
+def test_rebase_masked_failure_does_not_consume_slot(
+    mocker: MockerFixture, gitlab_api: Mock, state: Mock
+) -> None:
+    """A rebased MR whose newest sha has a green native pipeline masking a
+    failed external one does not count toward already_active: the slot is
+    free for MRs that still need a rebase (APPSRE-15816 sibling site)."""
+    masked = [
+        _pipeline(PipelineStatus.SUCCESS, "sha-1", source="merge_request_event"),
+        _pipeline(PipelineStatus.FAILED, "sha-1", source="external"),
+    ]
+    merge_requests = [_make_rebase_mr(1), _make_rebase_mr(2), _make_rebase_mr(3)]
+
+    _call_rebase(
+        mocker,
+        gitlab_api,
+        state,
+        merge_requests,
+        rebase_limit=2,
+        rebased_iids={1},
+        pipelines={1: masked},
+    )
+
+    assert merge_requests[0].rebase.call_count == 0
+    assert merge_requests[1].rebase.call_count == 1
+    assert merge_requests[2].rebase.call_count == 1
+
+
+def test_rebase_running_pipeline_holds_slot_despite_older_manual(
+    mocker: MockerFixture, gitlab_api: Mock, state: Mock
+) -> None:
+    """A newest RUNNING pipeline keeps its active slot even when an older
+    same-sha row is terminal-but-not-failed (manual): worst-status
+    aggregation alone would release the slot while CI is still in flight."""
+    pipelines = [
+        _pipeline(PipelineStatus.RUNNING, "sha-1", source="external"),
+        _pipeline("manual", "sha-1", source="merge_request_event"),
+    ]
+    merge_requests = [_make_rebase_mr(1), _make_rebase_mr(2), _make_rebase_mr(3)]
+
+    _call_rebase(
+        mocker,
+        gitlab_api,
+        state,
+        merge_requests,
+        rebase_limit=2,
+        rebased_iids={1},
+        pipelines={1: pipelines},
+    )
+
+    assert merge_requests[0].rebase.call_count == 0
+    assert merge_requests[1].rebase.call_count == 1
+    assert merge_requests[2].rebase.call_count == 0
+
+
+def test_rebase_running_pipeline_holds_slot_despite_older_failure(
+    mocker: MockerFixture, gitlab_api: Mock, state: Mock
+) -> None:
+    """An in-flight retry holds its slot even though an older same-sha
+    pipeline already failed: the runner capacity is consumed either way."""
+    pipelines = [
+        _pipeline(PipelineStatus.RUNNING, "sha-1", source="external"),
+        _pipeline(PipelineStatus.FAILED, "sha-1", source="merge_request_event"),
+    ]
+    merge_requests = [_make_rebase_mr(1), _make_rebase_mr(2), _make_rebase_mr(3)]
+
+    _call_rebase(
+        mocker,
+        gitlab_api,
+        state,
+        merge_requests,
+        rebase_limit=2,
+        rebased_iids={1},
+        pipelines={1: pipelines},
+    )
+
+    assert merge_requests[0].rebase.call_count == 0
+    assert merge_requests[1].rebase.call_count == 1
+    assert merge_requests[2].rebase.call_count == 0
+
+
+def test_rebase_push_shell_does_not_hold_slot(
+    mocker: MockerFixture, gitlab_api: Mock, state: Mock
+) -> None:
+    """A push shell's fallback status is not in the in-flight-only
+    holding set (APPSRE-15879)."""
+    push_shell = _pipeline(PipelineStatus.SUCCESS, "sha-1", source="push")
+    merge_requests = [_make_rebase_mr(1), _make_rebase_mr(2), _make_rebase_mr(3)]
+
+    _call_rebase(
+        mocker,
+        gitlab_api,
+        state,
+        merge_requests,
+        rebase_limit=2,
+        rebased_iids={1},
+        pipelines={1: [push_shell]},
+    )
+
+    assert merge_requests[0].rebase.call_count == 0
+    assert merge_requests[1].rebase.call_count == 1
+    assert merge_requests[2].rebase.call_count == 1
+
+
 def test_rebase_limit_independent_per_repo(mocker: MockerFixture, state: Mock) -> None:
     """rebase_limit applies independently per repo.
 
@@ -916,8 +1035,12 @@ def test_rebase_limit_independent_per_repo(mocker: MockerFixture, state: Mock) -
     Repo B (project_id=20): 0 active pipelines + 4 need rebase -> 2 rebased
     Repo C (project_id=30): 2 active pipelines + 2 need rebase -> 0 rebased
     """
-    running_pipeline = create_autospec(ProjectMergeRequestPipeline, status="running")
-    pending_pipeline = create_autospec(ProjectMergeRequestPipeline, status="pending")
+    running_pipeline = create_autospec(
+        ProjectMergeRequestPipeline, status="running", sha="sha-running"
+    )
+    pending_pipeline = create_autospec(
+        ProjectMergeRequestPipeline, status="pending", sha="sha-pending"
+    )
 
     repo_a_merge_requests = [_make_rebase_mr(i, project_id=10) for i in range(1, 5)]
     repo_b_merge_requests = [_make_rebase_mr(i, project_id=20) for i in range(5, 9)]
@@ -971,7 +1094,9 @@ def test_rebase_stale_success_pipeline_does_not_block_rebase(
     """A non-rebased MR whose previous pipeline succeeded should be eligible
     for rebase.  A stale SUCCESS pipeline is worthless — it ran against
     outdated code and should not permanently block the MR or consume budget."""
-    success_pipeline = create_autospec(ProjectMergeRequestPipeline, status="success")
+    success_pipeline = create_autospec(
+        ProjectMergeRequestPipeline, status="success", sha="sha-success"
+    )
     merge_requests = [_make_rebase_mr(1), _make_rebase_mr(2)]
 
     _call_rebase(
@@ -1263,8 +1388,21 @@ def test_merge_error_label_not_applied_in_dry_run(
 
 
 def _make_pipelines(statuses: list[str]) -> list[ProjectMergeRequestPipeline]:
-    """Create a list of mock pipelines from status strings."""
-    return [create_autospec(ProjectMergeRequestPipeline, status=s) for s in statuses]
+    """Create a list of mock pipelines from status strings, one sha per row."""
+    return [
+        create_autospec(ProjectMergeRequestPipeline, status=s, sha=f"sha{i}")
+        for i, s in enumerate(statuses)
+    ]
+
+
+def _make_sha_pipelines(
+    rows: list[tuple[str, str]],
+) -> list[ProjectMergeRequestPipeline]:
+    """Create a list of mock pipelines from (status, sha) pairs, newest first."""
+    return [
+        create_autospec(ProjectMergeRequestPipeline, status=status, sha=sha)
+        for status, sha in rows
+    ]
 
 
 def test_check_pipeline_health_all_failures() -> None:
@@ -1295,6 +1433,111 @@ def test_check_pipeline_health_insufficient_history() -> None:
     """Fewer pipelines than the limit is treated as healthy."""
     pipelines = _make_pipelines(["failed", "failed"])
     assert check_pipeline_health(pipelines) is True
+
+
+def test_check_pipeline_health_green_pipeline_does_not_mask_failure_at_same_sha() -> (
+    None
+):
+    """A green pipeline from one CI source must not mask a failure from
+    another source at the same sha (APPSRE-15816). Three shas that each
+    failed on one source are three consecutive failures."""
+    pipelines = _make_sha_pipelines([
+        ("success", "sha3"),
+        ("failed", "sha3"),
+        ("success", "sha2"),
+        ("failed", "sha2"),
+        ("success", "sha1"),
+        ("failed", "sha1"),
+    ])
+    assert check_pipeline_health(pipelines) is False
+
+
+def test_check_pipeline_health_masked_failure_is_order_independent() -> None:
+    """Same dual-source history with the failed rows listed first: the
+    result must not depend on which pipeline the API happened to list first."""
+    pipelines = _make_sha_pipelines([
+        ("failed", "sha3"),
+        ("success", "sha3"),
+        ("failed", "sha2"),
+        ("success", "sha2"),
+        ("failed", "sha1"),
+        ("success", "sha1"),
+    ])
+    assert check_pipeline_health(pipelines) is False
+
+
+def test_check_pipeline_health_healthy_sha_breaks_streak() -> None:
+    """A sha where every source is green breaks the failure streak."""
+    pipelines = _make_sha_pipelines([
+        ("success", "sha3"),
+        ("success", "sha3"),
+        ("failed", "sha2"),
+        ("success", "sha2"),
+        ("failed", "sha1"),
+        ("failed", "sha1"),
+    ])
+    assert check_pipeline_health(pipelines) is True
+
+
+def test_check_pipeline_health_running_pipeline_at_failed_sha() -> None:
+    """A still-running source at a sha does not defer a terminal failure
+    from another source at the same sha."""
+    pipelines = _make_sha_pipelines([
+        ("running", "sha3"),
+        ("failed", "sha3"),
+        ("failed", "sha2"),
+        ("failed", "sha1"),
+    ])
+    assert check_pipeline_health(pipelines) is False
+
+
+def test_check_pipeline_health_canceled_sha_breaks_streak() -> None:
+    """A sha whose worst terminal status is canceled is not a failure."""
+    pipelines = _make_sha_pipelines([
+        ("canceled", "sha3"),
+        ("failed", "sha2"),
+        ("failed", "sha1"),
+    ])
+    assert check_pipeline_health(pipelines) is True
+
+
+def test_check_pipeline_health_skipped_sha_breaks_streak() -> None:
+    """A skipped pipeline at the newest sha is not a failure."""
+    pipelines = _make_sha_pipelines([
+        ("skipped", "sha3"),
+        ("failed", "sha2"),
+        ("failed", "sha1"),
+    ])
+    assert check_pipeline_health(pipelines) is True
+
+
+def test_check_pipeline_health_counts_shas_not_pipeline_rows() -> None:
+    """Five failed pipeline rows across only two shas are two consecutive
+    failures, not five: the window counts test cycles, not pipelines."""
+    pipelines = _make_sha_pipelines([
+        ("failed", "sha2"),
+        ("failed", "sha2"),
+        ("failed", "sha2"),
+        ("failed", "sha1"),
+        ("failed", "sha1"),
+    ])
+    assert check_pipeline_health(pipelines) is True
+
+
+def test_check_pipeline_health_successful_retry_does_not_unfail_sha() -> None:
+    """A completed successful retry at a sha does not un-fail that sha: a
+    sha is failed when ANY of its pipelines failed, the same
+    every-pipeline-must-agree rule the #5880 merge gate applies. The
+    healthcheck must not call a sha healthy that the merge gate refuses to
+    merge - that gap is the wedge this PR fixes. The label clears again
+    once a new, fully green sha enters the window."""
+    pipelines = _make_sha_pipelines([
+        ("success", "sha3"),
+        ("failed", "sha3"),
+        ("failed", "sha2"),
+        ("failed", "sha1"),
+    ])
+    assert check_pipeline_health(pipelines) is False
 
 
 def _make_healthcheck_mr(
@@ -1354,6 +1597,92 @@ def test_pipeline_error_label_auto_removed_on_recovery(
         "success",
         "failed",
         "failed",
+    ])
+
+    run_error_healthcheck(
+        dry_run=False,
+        gl=mocked_gl,
+        project_merge_requests=[mr],
+        consecutive_failure_limit=3,
+        pipeline_cache={},
+    )
+
+    mocked_gl.remove_label.assert_called_once_with(mr, "pipeline-error")
+    mocked_gl.add_label_to_merge_request.assert_not_called()
+
+
+def test_pipeline_error_label_applied_when_green_pipeline_masks_failure(
+    project: Project,
+) -> None:
+    """Green native CI pipelines must not mask failed external (Jenkins)
+    runs at the same sha: three failed shas still apply pipeline-error
+    (APPSRE-15816)."""
+    mr = _make_healthcheck_mr(labels=["lgtm"])
+    mocked_gl = create_autospec(GitLabApi)
+    mocked_gl.project = project
+    mocked_gl.get_merge_request_pipelines.return_value = _make_sha_pipelines([
+        ("success", "sha3"),
+        ("failed", "sha3"),
+        ("success", "sha2"),
+        ("failed", "sha2"),
+        ("success", "sha1"),
+        ("failed", "sha1"),
+    ])
+
+    run_error_healthcheck(
+        dry_run=False,
+        gl=mocked_gl,
+        project_merge_requests=[mr],
+        consecutive_failure_limit=3,
+        pipeline_cache={},
+    )
+
+    mocked_gl.add_label_to_merge_request.assert_called_once_with(mr, "pipeline-error")
+    mocked_gl.remove_label.assert_not_called()
+
+
+def test_pipeline_error_label_masked_failure_dry_run(
+    project: Project,
+) -> None:
+    """Dry-run logs the masked-failure label but does not apply it."""
+    mr = _make_healthcheck_mr(labels=["lgtm"])
+    mocked_gl = create_autospec(GitLabApi)
+    mocked_gl.project = project
+    mocked_gl.get_merge_request_pipelines.return_value = _make_sha_pipelines([
+        ("success", "sha3"),
+        ("failed", "sha3"),
+        ("success", "sha2"),
+        ("failed", "sha2"),
+        ("success", "sha1"),
+        ("failed", "sha1"),
+    ])
+
+    run_error_healthcheck(
+        dry_run=True,
+        gl=mocked_gl,
+        project_merge_requests=[mr],
+        consecutive_failure_limit=3,
+        pipeline_cache={},
+    )
+
+    mocked_gl.add_label_to_merge_request.assert_not_called()
+    mocked_gl.remove_label.assert_not_called()
+
+
+def test_pipeline_error_label_auto_removed_on_multi_source_recovery(
+    project: Project,
+) -> None:
+    """A labeled MR whose newest sha is green across every source recovers."""
+    mr = _make_healthcheck_mr(labels=["lgtm", "pipeline-error"])
+    mocked_gl = create_autospec(GitLabApi)
+    mocked_gl.project = project
+    mocked_gl.get_merge_request_pipelines.return_value = _make_sha_pipelines([
+        ("success", "sha3"),
+        ("success", "sha3"),
+        ("failed", "sha2"),
+        ("success", "sha2"),
+        ("failed", "sha1"),
+        ("failed", "sha1"),
     ])
 
     run_error_healthcheck(
@@ -3832,6 +4161,126 @@ def test_omm_group_canceled_pipeline_ejects_member(
     mocked_gl = _make_omm_gl(head_sha="abc123", merge_request=mr)
     mocked_gl.get_merge_request_pipelines.return_value = [_canceled_pipeline()]
 
+    before = _counter_value(
+        _OPTIMISTIC_MERGE_REJECTED_METRIC, project_id="3", reason="pipeline_canceled"
+    )
+    merges = process_omm_group(
+        dry_run=False,
+        gl=mocked_gl,
+        lead=lead,
+        app_sre_usernames=set(),
+    )
+    after = _counter_value(
+        _OPTIMISTIC_MERGE_REJECTED_METRIC, project_id="3", reason="pipeline_canceled"
+    )
+
+    assert merges == 0
+    mr.merge.assert_not_called()
+    mocked_gl.remove_label.assert_called_once_with(mr, OMM_PENDING)
+    clear_mock.assert_called_once()
+    # The dashboard queries pipeline_*; the enum must not leak into the label.
+    assert after - before == 1
+
+
+@pytest.mark.parametrize(
+    "merge_sha, squash_sha",
+    [("abc123", None), (None, "abc123")],
+    ids=["merge-commit", "squash-commit"],
+)
+def test_omm_group_failed_pipeline_eject_reason_label(
+    mocker: MockerFixture,
+    merge_sha: str | None,
+    squash_sha: str | None,
+) -> None:
+    """A failed pipeline ejects the member with reason=pipeline_failed,
+    the value the rejection dashboard series filters on."""
+    _setup_omm_group_mocks(mocker)
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.omm.is_rebased",
+        return_value=True,
+    )
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.omm.clear_omm_group",
+    )
+
+    lead = create_autospec(ProjectMergeRequest)
+    lead.merge_commit_sha = merge_sha
+    lead.squash_commit_sha = squash_sha
+    lead.target_branch = "master"
+    lead.labels = []
+
+    mr = _make_merge_mr(11, ["approved", "tenant-bar", "omm-pending"])
+
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.omm.get_omm_pending_mrs",
+        return_value=[mr],
+    )
+
+    mocked_gl = _make_omm_gl(head_sha="abc123", merge_request=mr)
+    mocked_gl.get_merge_request_pipelines.return_value = [
+        _pipeline(PipelineStatus.FAILED, "pipeline-sha")
+    ]
+
+    before = _counter_value(
+        _OPTIMISTIC_MERGE_REJECTED_METRIC, project_id="3", reason="pipeline_failed"
+    )
+    merges = process_omm_group(
+        dry_run=False,
+        gl=mocked_gl,
+        lead=lead,
+        app_sre_usernames=set(),
+    )
+    after = _counter_value(
+        _OPTIMISTIC_MERGE_REJECTED_METRIC, project_id="3", reason="pipeline_failed"
+    )
+
+    assert merges == 0
+    mr.merge.assert_not_called()
+    mocked_gl.remove_label.assert_called_once_with(mr, OMM_PENDING)
+    assert after - before == 1
+
+
+@pytest.mark.parametrize(
+    "merge_sha, squash_sha",
+    [("abc123", None), (None, "abc123")],
+    ids=["merge-commit", "squash-commit"],
+)
+def test_omm_group_masked_failure_ejects_member(
+    mocker: MockerFixture,
+    merge_sha: str | None,
+    squash_sha: str | None,
+) -> None:
+    """A green native GitLab CI pipeline at the same sha must not mask a
+    failed external (Jenkins) pipeline: the member is ejected instead of
+    lingering in the group as active (APPSRE-15816)."""
+    _setup_omm_group_mocks(mocker)
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.omm.is_rebased",
+        return_value=True,
+    )
+    clear_mock = mocker.patch(
+        "reconcile.gitlab_housekeeping.omm.clear_omm_group",
+    )
+
+    lead = create_autospec(ProjectMergeRequest)
+    lead.merge_commit_sha = merge_sha
+    lead.squash_commit_sha = squash_sha
+    lead.target_branch = "master"
+    lead.labels = []
+
+    mr = _make_merge_mr(11, ["approved", "tenant-bar", "omm-pending"])
+
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.omm.get_omm_pending_mrs",
+        return_value=[mr],
+    )
+
+    mocked_gl = _make_omm_gl(head_sha="abc123", merge_request=mr)
+    mocked_gl.get_merge_request_pipelines.return_value = [
+        _pipeline(PipelineStatus.SUCCESS, "pipeline-sha", source="merge_request_event"),
+        _pipeline(PipelineStatus.FAILED, "pipeline-sha", source="external"),
+    ]
+
     merges = process_omm_group(
         dry_run=False,
         gl=mocked_gl,
@@ -3842,6 +4291,112 @@ def test_omm_group_canceled_pipeline_ejects_member(
     assert merges == 0
     mr.merge.assert_not_called()
     mocked_gl.remove_label.assert_called_once_with(mr, OMM_PENDING)
+    clear_mock.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "merge_sha, squash_sha",
+    [("abc123", None), (None, "abc123")],
+    ids=["merge-commit", "squash-commit"],
+)
+def test_omm_group_masked_failure_ejects_member_reversed_order(
+    mocker: MockerFixture,
+    merge_sha: str | None,
+    squash_sha: str | None,
+) -> None:
+    """Same dual-source history with the failed row listed first: the
+    eject decision must not depend on API row order."""
+    _setup_omm_group_mocks(mocker)
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.omm.is_rebased",
+        return_value=True,
+    )
+    clear_mock = mocker.patch(
+        "reconcile.gitlab_housekeeping.omm.clear_omm_group",
+    )
+
+    lead = create_autospec(ProjectMergeRequest)
+    lead.merge_commit_sha = merge_sha
+    lead.squash_commit_sha = squash_sha
+    lead.target_branch = "master"
+    lead.labels = []
+
+    mr = _make_merge_mr(11, ["approved", "tenant-bar", "omm-pending"])
+
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.omm.get_omm_pending_mrs",
+        return_value=[mr],
+    )
+
+    mocked_gl = _make_omm_gl(head_sha="abc123", merge_request=mr)
+    mocked_gl.get_merge_request_pipelines.return_value = [
+        _pipeline(PipelineStatus.FAILED, "pipeline-sha", source="external"),
+        _pipeline(PipelineStatus.SUCCESS, "pipeline-sha", source="merge_request_event"),
+    ]
+
+    merges = process_omm_group(
+        dry_run=False,
+        gl=mocked_gl,
+        lead=lead,
+        app_sre_usernames=set(),
+    )
+
+    assert merges == 0
+    mr.merge.assert_not_called()
+    mocked_gl.remove_label.assert_called_once_with(mr, OMM_PENDING)
+    clear_mock.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "merge_sha, squash_sha",
+    [("abc123", None), (None, "abc123")],
+    ids=["merge-commit", "squash-commit"],
+)
+def test_omm_group_green_dual_source_member_merges(
+    mocker: MockerFixture,
+    merge_sha: str | None,
+    squash_sha: str | None,
+) -> None:
+    """Regression guard: dual-source all-green at the member head sha still
+    merges - the worst status is SUCCESS."""
+    _setup_omm_group_mocks(mocker)
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.omm.is_rebased",
+        return_value=True,
+    )
+    clear_mock = mocker.patch(
+        "reconcile.gitlab_housekeeping.omm.clear_omm_group",
+    )
+
+    lead = create_autospec(ProjectMergeRequest)
+    lead.merge_commit_sha = merge_sha
+    lead.squash_commit_sha = squash_sha
+    lead.target_branch = "master"
+    lead.labels = []
+
+    mr = _make_merge_mr(11, ["approved", "tenant-bar", "omm-pending"])
+
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.omm.get_omm_pending_mrs",
+        return_value=[mr],
+    )
+
+    mocked_gl = _make_omm_gl(head_sha="abc123", merge_request=mr)
+    mocked_gl.get_merge_request_pipelines.return_value = [
+        _pipeline(PipelineStatus.SUCCESS, "pipeline-sha", source="merge_request_event"),
+        _pipeline(PipelineStatus.SUCCESS, "pipeline-sha", source="external"),
+    ]
+
+    merges = process_omm_group(
+        dry_run=False,
+        gl=mocked_gl,
+        lead=lead,
+        app_sre_usernames=set(),
+    )
+
+    assert merges == 1
+    mr.merge.assert_called_once()
+    mocked_gl.remove_label.assert_not_called()
     clear_mock.assert_called_once()
 
 
@@ -4205,64 +4760,6 @@ def test_omm_group_fork_external_pipeline_preserved_at_current_sha(
     assert merges == 0
     mr.merge.assert_not_called()
     mr.rebase.assert_called_once_with(skip_ci=True)
-
-
-# --- _usable_sha_status: multiple usable pipelines for the same sha ---
-
-
-def test_usable_sha_status_single_pipeline_returns_its_status() -> None:
-    pipelines = [_pipeline(PipelineStatus.SUCCESS, "sha1", source="external")]
-    assert _usable_sha_status(pipelines, "sha1") == PipelineStatus.SUCCESS
-
-
-def test_usable_sha_status_all_success_returns_success() -> None:
-    """A native GitLab pipeline and an external one (Jenkins) both reporting
-    for the same sha, both SUCCESS: the sha is usable."""
-    pipelines = [
-        _pipeline(PipelineStatus.SUCCESS, "sha1", source="merge_request_event"),
-        _pipeline(PipelineStatus.SUCCESS, "sha1", source="external"),
-    ]
-    assert _usable_sha_status(pipelines, "sha1") == PipelineStatus.SUCCESS
-
-
-def test_usable_sha_status_requires_all_matching_pipelines_to_succeed() -> None:
-    """Regression guard: a native GitLab pipeline reporting SUCCESS must not
-    mask a real failure from another pipeline (e.g. external Jenkins/Konflux)
-    for the same sha. Returning the first match, as this function used to,
-    is order-dependent and unsafe."""
-    pipelines = [
-        _pipeline(PipelineStatus.SUCCESS, "sha1", source="merge_request_event"),
-        _pipeline(PipelineStatus.FAILED, "sha1", source="external"),
-    ]
-    assert _usable_sha_status(pipelines, "sha1") == PipelineStatus.FAILED
-
-
-def test_usable_sha_status_result_is_order_independent() -> None:
-    """Same two pipelines as above, reversed order: the result must not
-    change depending on which one the API happened to list first."""
-    pipelines = [
-        _pipeline(PipelineStatus.FAILED, "sha1", source="external"),
-        _pipeline(PipelineStatus.SUCCESS, "sha1", source="merge_request_event"),
-    ]
-    assert _usable_sha_status(pipelines, "sha1") == PipelineStatus.FAILED
-
-
-def test_usable_sha_status_running_does_not_mask_failure() -> None:
-    pipelines = [
-        _pipeline(PipelineStatus.RUNNING, "sha1", source="merge_request_event"),
-        _pipeline(PipelineStatus.FAILED, "sha1", source="external"),
-    ]
-    assert _usable_sha_status(pipelines, "sha1") == PipelineStatus.FAILED
-
-
-def test_usable_sha_status_success_does_not_mask_running() -> None:
-    """A still-running pipeline must not be shadowed by another, already-
-    successful one for the same sha - merging must still wait."""
-    pipelines = [
-        _pipeline(PipelineStatus.SUCCESS, "sha1", source="merge_request_event"),
-        _pipeline(PipelineStatus.RUNNING, "sha1", source="external"),
-    ]
-    assert _usable_sha_status(pipelines, "sha1") == PipelineStatus.RUNNING
 
 
 # --- Skipped pipeline filtering in serial merge and _form_omm_group ---
@@ -5099,6 +5596,150 @@ def test_omm_malformed_label_removal_does_not_drop_later_normal_bot_failure(
     gl.remove_label.assert_called_once_with(mr, "omm-pending")
 
 
+# Base metric names (as registered by the Counter, without the "_total" suffix).
+_OPTIMISTIC_MERGE_REJECTED_METRIC = "qontract_reconcile_optimistic_merge_rejected"
+_SKIP_CI_FILTER_UNAVAILABLE_METRIC = "qontract_reconcile_skip_ci_filter_unavailable"
+_SKIP_CI_BOT_IGNORED_METRIC = "qontract_reconcile_skip_ci_bot_pipelines_ignored"
+
+
+def _counter_value(metric_name: str, **labels: str) -> float:
+    """Read a labeled counter sample through the public registry API."""
+    value = REGISTRY.get_sample_value(f"{metric_name}_total", labels)
+    return value if value is not None else 0.0
+
+
+def _counter_total(metric_name: str) -> float:
+    """Sum a counter across every label set through the public registry API."""
+    return sum(
+        sample.value
+        for metric in REGISTRY.collect()
+        if metric.name == metric_name
+        for sample in metric.samples
+        if sample.name == f"{metric_name}_total"
+    )
+
+
+def _fail_open_pipelines(stage: str) -> list[Mock]:
+    if stage == "commit":
+        return [
+            _pipeline(PipelineStatus.FAILED, "sha-1"),
+            _pipeline(PipelineStatus.SUCCESS, "sha-2"),
+        ]
+    return [_pipeline(PipelineStatus.RUNNING, "head")]
+
+
+def _arm_fail_open(gl: Mock, stage: str) -> None:
+    """Break one classification lookup so the filter fails open."""
+    if stage == "label_events":
+        gl.get_merge_request_label_events.side_effect = GitlabGetError(
+            response_code=500
+        )
+        return
+    gl.get_merge_request_label_events.return_value = _one_group_events()
+    if stage == "bot_email":
+        gl.user = Mock()
+    else:
+        gl.get_commit.side_effect = GitlabGetError(response_code=500)
+
+
+@pytest.mark.parametrize(
+    "stage,expected_increment",
+    [
+        pytest.param("label_events", 1, id="label-events"),
+        pytest.param("bot_email", 1, id="bot-email"),
+        pytest.param("commit", 2, id="commit"),
+    ],
+)
+def test_skip_ci_filter_fail_open_increments_counter(
+    stage: str,
+    expected_increment: int,
+) -> None:
+    """An unreadable lookup keeps the pipelines and counts once per pipeline.
+
+    The stage label names the lookup that failed open; the commit arm has two.
+    """
+    mr = _make_merge_mr(11, ["approved", "omm-pending"], sha="head")
+    gl = _make_omm_gl()
+    _arm_fail_open(gl, stage)
+    pipelines = _fail_open_pipelines(stage)
+
+    before = _counter_value(
+        _SKIP_CI_FILTER_UNAVAILABLE_METRIC, project_id="3", stage=stage
+    )
+    kept = _without_skip_ci_bot_pipelines(gl, mr, pipelines)
+    after = _counter_value(
+        _SKIP_CI_FILTER_UNAVAILABLE_METRIC, project_id="3", stage=stage
+    )
+
+    assert kept == pipelines
+    assert after - before == expected_increment
+
+
+def test_skip_ci_filter_label_never_on_is_not_fail_open() -> None:
+    """Events without omm-pending parse to an empty interval list.
+
+    That is a healthy lookup, not a fail-open, and must not increment.
+    """
+    mr = _make_merge_mr(11, ["approved", "omm-pending"], sha="head")
+    gl = _make_omm_gl()
+    other_event = _label_event("add", _LABEL_ON)
+    other_event.label = {"name": "other-label"}
+    gl.get_merge_request_label_events.return_value = [other_event]
+    pipelines = [_pipeline(PipelineStatus.RUNNING, "head")]
+
+    before = _counter_value(
+        _SKIP_CI_FILTER_UNAVAILABLE_METRIC, project_id="3", stage="label_events"
+    )
+    kept = _without_skip_ci_bot_pipelines(gl, mr, pipelines)
+    after = _counter_value(
+        _SKIP_CI_FILTER_UNAVAILABLE_METRIC, project_id="3", stage="label_events"
+    )
+
+    assert kept == pipelines
+    assert after == before
+
+
+def test_skip_ci_dropped_pipeline_increments_ignored_counter() -> None:
+    """Each dropped bot pipeline counts once with its pipeline status."""
+    mr = _make_merge_mr(11, ["approved", "omm-pending"], sha="skip-sha")
+    gl = _make_omm_gl()
+    _arm_skip_ci_lookups(
+        gl,
+        {
+            "skip-sha": _commit(_BOT_EMAIL, _DURING_LABEL),
+            "skip-running": _commit(_BOT_EMAIL, _DURING_LABEL),
+            "normal-sha": _commit(_HUMAN_EMAIL, _DURING_LABEL),
+        },
+        _one_group_events(),
+    )
+    pipelines = [
+        _pipeline(PipelineStatus.FAILED, "skip-sha"),
+        _pipeline(PipelineStatus.RUNNING, "skip-running"),
+        _pipeline(PipelineStatus.SUCCESS, "normal-sha"),
+    ]
+
+    def _status_counts() -> dict[str, float]:
+        return {
+            status: _counter_value(
+                _SKIP_CI_BOT_IGNORED_METRIC, project_id="3", status=status
+            )
+            for status in ("failed", "running", "success")
+        }
+
+    before = _status_counts()
+    fail_open_before = _counter_total(_SKIP_CI_FILTER_UNAVAILABLE_METRIC)
+    kept = _without_skip_ci_bot_pipelines(gl, mr, pipelines)
+    after = _status_counts()
+    fail_open_after = _counter_total(_SKIP_CI_FILTER_UNAVAILABLE_METRIC)
+
+    assert [p.sha for p in kept] == ["normal-sha"]
+    assert after["failed"] - before["failed"] == 1
+    assert after["running"] - before["running"] == 1
+    assert after["success"] == before["success"]
+    # A successful classification must not look like a fail-open.
+    assert fail_open_after == fail_open_before
+
+
 def _form_gl() -> Mock:
     mocked_gl = create_autospec(GitLabApi)
     project = Mock()
@@ -5794,3 +6435,333 @@ def test_serial_merge_refetches_cache_when_skip_ci_filter_exposes_success(
 
     mocked_gl.get_merge_request_pipelines.assert_called_once()
     mr.merge.assert_not_called()
+
+
+# --- Jenkins-only merge gating for OMM-active repos (APPSRE-15890) ---
+#
+# The 2026-12-07 red merge (APPSRE-15872) was authorized by a green GitLab
+# CI pipeline on the MR's merge ref -- a SHA Jenkins never reported on, so
+# per-SHA worst status could never pair it with the real failures. OMM-
+# active repos (multi_merge, app-interface today) therefore gate merge
+# decisions on Jenkins verdicts only.
+
+
+def test_filter_external_ci_pipelines_keeps_jenkins_verdicts() -> None:
+    pipelines = [
+        _pipeline(PipelineStatus.SUCCESS, "sha-native", source="merge_request_event"),
+        _pipeline(PipelineStatus.FAILED, "sha-ext", source="external"),
+        _pipeline(PipelineStatus.SUCCESS, "sha-push", source="push"),
+        _pipeline(PipelineStatus.SUCCESS, "sha-web", source="web"),
+    ]
+
+    kept = filter_external_ci_pipelines(pipelines)
+
+    assert [p.sha for p in kept] == ["sha-ext"]
+
+
+def _incident_pipelines() -> list[Mock]:
+    return [
+        # Newest row: the GitLab CI pipeline on the merge ref -- green.
+        _pipeline(PipelineStatus.SUCCESS, "mergeref-sha", source="merge_request_event"),
+        # Older row: Jenkins's verdict on the last serial rebase SHA -- red.
+        _pipeline(PipelineStatus.FAILED, "rebase-sha", source="external"),
+        # The head's row: the fork's push pipeline carrying Jenkins's now
+        # terminal verdict (it flipped FAILED 24 seconds before the merge)
+        # -- dropped by the push pre-filter.
+        _pipeline(PipelineStatus.FAILED, "head-sha", source="push"),
+    ]
+
+
+def _incident_commits() -> dict[str, Mock]:
+    return {
+        "head-sha": _commit(_BOT_EMAIL, _DURING_LABEL),
+        "mergeref-sha": _commit(_HUMAN_EMAIL, "2025-12-31T23:30:00+00:00"),
+        "rebase-sha": _commit(_BOT_EMAIL, _BEFORE_LABEL),
+    }
+
+
+def test_omm_member_incident_shape_ejects(mocker: MockerFixture) -> None:
+    """The APPSRE-15872 shape: the merge-ref green is filtered out and
+    the external FAILED on the serial-rebase SHA drives the ejection. The
+    formation-sha verdict stays push-source -- dropped by the push
+    pre-filter in every world."""
+    merges, mr, gl = _run_pending_member(
+        mocker,
+        _incident_pipelines(),
+        _incident_commits(),
+        _one_group_events(),
+        sha="head-sha",
+    )
+
+    assert merges == 0
+    mr.merge.assert_not_called()
+    gl.remove_label.assert_called_once_with(mr, "omm-pending")
+
+
+def test_omm_member_all_push_verdicts_stalls_not_merges(mocker: MockerFixture) -> None:
+    """No external verdicts at all: the member waits in the group (no
+    OMM signal), never a red merge. A stall, not an ejection."""
+    merges, mr, gl = _run_pending_member(
+        mocker,
+        [
+            _pipeline(
+                PipelineStatus.SUCCESS, "mergeref-sha", source="merge_request_event"
+            ),
+            _pipeline(PipelineStatus.FAILED, "head-sha", source="push"),
+        ],
+        {},
+        _one_group_events(),
+        sha="head-sha",
+    )
+
+    assert merges == 0
+    mr.merge.assert_not_called()
+    gl.remove_label.assert_not_called()
+
+
+def _run_serial_incident(
+    mocker: MockerFixture,
+    multi_merge: bool,
+) -> tuple[Mock, Mock]:
+    """Serial lane, post-group-expiry shape: stale in-window head with
+    no usable rows; the merge-ref green is the newest revision."""
+    listed = _make_merge_mr(
+        10, ["approved", "tenant-foo"], sha="old", target_project_id=10
+    )
+    fresh = _make_merge_mr(
+        10, ["approved", "tenant-foo"], sha="head-sha", target_project_id=10
+    )
+    fresh.rebase_in_progress = False
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.integration.preprocess_merge_requests",
+        return_value=[_make_merge_item(listed)],
+    )
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.integration.is_rebased",
+        return_value=True,
+    )
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.integration.get_omm_group_lead",
+        return_value=None,
+    )
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.integration.get_omm_pending_mrs",
+        return_value=[],
+    )
+    mocked_gl = create_autospec(GitLabApi)
+    project = create_autospec(Project)
+    project.id = "proj-1"
+    project.name = "test-project"
+    project.squash_option = "never"
+    mocked_gl.project = project
+    mocked_gl.get_merge_request_pipelines.return_value = _incident_pipelines()
+    mocked_gl.get_merge_request.return_value = fresh
+    _arm_skip_ci_lookups(
+        mocked_gl,
+        _incident_commits(),
+        [
+            _label_event("add", _LABEL_ON),
+            _label_event("remove", _LABEL_OFF),
+        ],
+    )
+
+    gl_h.merge_merge_requests(
+        dry_run=False,
+        gl=mocked_gl,
+        project_merge_requests=[],
+        reload_toggle=gl_h.ReloadToggle(reload=False),
+        merge_limit=10,
+        rebase=True,
+        app_sre_usernames=set(),
+        state=create_autospec(State),
+        multi_merge=multi_merge,
+        pipeline_cache={},
+    )
+    return listed, fresh
+
+
+def test_serial_merge_mergeref_green_merges_when_omm_disabled(
+    mocker: MockerFixture,
+) -> None:
+    """Repos without multi_merge keep today's semantics -- including
+    native-CI-only repos, whose verdicts are their only check."""
+    listed, fresh = _run_serial_incident(mocker, multi_merge=False)
+    listed.merge.assert_called_once()
+    fresh.merge.assert_not_called()
+
+
+def test_serial_merge_external_only_blocks_when_omm_active(
+    mocker: MockerFixture,
+) -> None:
+    """The expired-member fallback lane cannot be authorized by the
+    merge-ref green."""
+    listed, fresh = _run_serial_incident(mocker, multi_merge=True)
+    listed.merge.assert_not_called()
+    fresh.merge.assert_not_called()
+
+
+# --- rebase-slot starvation fix (APPSRE-15879) ---
+
+
+def test_rebase_green_waiting_car_does_not_hold_slot(
+    mocker: MockerFixture, gitlab_api: Mock, state: Mock
+) -> None:
+    """The core APPSRE-15879 fix: a green, rebased car holds no slot --
+    waiting on merge tempo is the merge path's concern."""
+    success_pipeline = create_autospec(
+        ProjectMergeRequestPipeline, status="success", sha="sha-success"
+    )
+    merge_requests = [
+        _make_rebase_mr(1),
+        _make_rebase_mr(2),
+        _make_rebase_mr(3),
+        _make_rebase_mr(4),
+    ]
+
+    _call_rebase(
+        mocker,
+        gitlab_api,
+        state,
+        merge_requests,
+        rebase_limit=2,
+        rebased_iids={1},
+        pipelines={1: [success_pipeline]},
+    )
+
+    assert merge_requests[0].rebase.call_count == 0
+    assert merge_requests[1].rebase.call_count == 1
+    assert merge_requests[2].rebase.call_count == 1
+    assert merge_requests[3].rebase.call_count == 0
+
+
+def test_rebase_green_omm_member_does_not_hold_serial_budget(
+    mocker: MockerFixture, gitlab_api: Mock, state: Mock
+) -> None:
+    """A green OMM member no longer consumes serial-lane budget."""
+    success_pipeline = create_autospec(
+        ProjectMergeRequestPipeline, status="success", sha="sha-success"
+    )
+    merge_requests = [
+        _make_rebase_mr(1, labels=["omm-pending"]),
+        _make_rebase_mr(2),
+        _make_rebase_mr(3),
+    ]
+
+    _call_rebase(
+        mocker,
+        gitlab_api,
+        state,
+        merge_requests,
+        rebase_limit=2,
+        rebased_iids={1},
+        pipelines={1: [success_pipeline]},
+    )
+
+    assert merge_requests[0].rebase.call_count == 0
+    assert merge_requests[1].rebase.call_count == 1
+    assert merge_requests[2].rebase.call_count == 1
+
+
+def test_init_skip_ci_metrics_precreates_zero_series(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After only the init helper runs, every known labeled series exists at 0.
+
+    Uses a fresh registry and fresh counters so the default registry's state
+    cannot mask a missing init.
+    """
+    fresh_registry = CollectorRegistry()
+    filter_counter = Counter(
+        name="qontract_reconcile_skip_ci_filter_unavailable_total",
+        documentation="test",
+        labelnames=["project_id", "stage"],
+        registry=fresh_registry,
+    )
+    ignored_counter = Counter(
+        name="qontract_reconcile_skip_ci_bot_pipelines_ignored_total",
+        documentation="test",
+        labelnames=["project_id", "status"],
+        registry=fresh_registry,
+    )
+    monkeypatch.setattr(hk_helpers, "skip_ci_filter_unavailable", filter_counter)
+    monkeypatch.setattr(hk_helpers, "skip_ci_bot_pipelines_ignored", ignored_counter)
+
+    init_skip_ci_metrics(123)
+
+    for stage in SKIP_CI_FILTER_UNAVAILABLE_STAGES:
+        assert (
+            fresh_registry.get_sample_value(
+                "qontract_reconcile_skip_ci_filter_unavailable_total",
+                {"project_id": "123", "stage": stage},
+            )
+            == 0
+        )
+    for status in PipelineStatus:
+        assert (
+            fresh_registry.get_sample_value(
+                "qontract_reconcile_skip_ci_bot_pipelines_ignored_total",
+                {"project_id": "123", "status": status.value},
+            )
+            == 0
+        )
+    assert (
+        fresh_registry.get_sample_value(
+            "qontract_reconcile_skip_ci_bot_pipelines_ignored_total",
+            {"project_id": "123", "status": "unknown"},
+        )
+        == 0
+    )
+
+
+def test_init_optimistic_merge_rejection_metrics_precreates_zero_series(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Optional pre-existing-metric init: pipeline_failed/canceled exist at 0."""
+    fresh_registry = CollectorRegistry()
+    rejection_counter = Counter(
+        name="qontract_reconcile_optimistic_merge_rejected_total",
+        documentation="test",
+        labelnames=["project_id", "reason"],
+        registry=fresh_registry,
+    )
+    monkeypatch.setattr(hk_helpers, "optimistic_merge_rejected", rejection_counter)
+
+    init_optimistic_merge_rejection_metrics(123)
+
+    for reason in ("pipeline_failed", "pipeline_canceled"):
+        assert (
+            fresh_registry.get_sample_value(
+                "qontract_reconcile_optimistic_merge_rejected_total",
+                {"project_id": "123", "reason": reason},
+            )
+            == 0
+        )
+
+
+def test_run_initializes_zero_baseline_metrics(
+    mocker: MockerFixture,
+    repo_gitlab_housekeeping: dict,
+) -> None:
+    """run() wires the per-project zero-baseline init helpers into the repo loop."""
+    mocked_queries = mocker.patch("reconcile.gitlab_housekeeping.integration.queries")
+    mocked_queries.get_repos_gitlab_housekeeping.return_value = [
+        repo_gitlab_housekeeping,
+    ]
+    mocked_gitlab_api = mocker.patch(
+        "reconcile.gitlab_housekeeping.integration.GitLabApi", autospec=True
+    ).return_value.__enter__.return_value
+    mocker.patch("reconcile.gitlab_housekeeping.integration.init_state", autospec=True)
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.integration.get_app_interface_vault_settings"
+    )
+    init_skip_ci = mocker.patch(
+        "reconcile.gitlab_housekeeping.integration.init_skip_ci_metrics"
+    )
+    init_rejections = mocker.patch(
+        "reconcile.gitlab_housekeeping.integration.init_optimistic_merge_rejection_metrics"
+    )
+
+    gl_h.run(True, False)
+
+    init_skip_ci.assert_called_once_with(mocked_gitlab_api.project.id)
+    init_rejections.assert_called_once_with(mocked_gitlab_api.project.id)

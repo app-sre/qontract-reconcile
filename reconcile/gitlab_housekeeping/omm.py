@@ -13,12 +13,15 @@ from reconcile.gitlab_housekeeping.helpers import (
     SQUASH_OPTION_ALWAYS,
     calculate_time_since_approval,
     clean_pipelines,
+    filter_external_ci_pipelines,
     get_timed_out_pipelines,
     is_rebased,
     merged_merge_requests,
     omm_group_expanded,
     optimistic_merge_rejected,
     optimistic_merges,
+    skip_ci_bot_pipelines_ignored,
+    skip_ci_filter_unavailable,
     time_to_merge,
 )
 from reconcile.gitlab_housekeeping.labels import (
@@ -30,7 +33,7 @@ from reconcile.gitlab_housekeeping.labels import (
     is_eligible_for_optimistic_merge,
 )
 from reconcile.utils.datetime_util import from_utc_iso_format, utc_now
-from reconcile.utils.gitlab_api import MRState
+from reconcile.utils.gitlab_api import MRState, usable_sha_status
 from reconcile.utils.mr.labels import (
     AUTO_MERGE,
     MERGE_ERROR,
@@ -330,6 +333,20 @@ def _sha_commit(
     return parsed
 
 
+def _pipeline_status_label(status: Any) -> str:
+    """Status value for metric labels.
+
+    ``str(PipelineStatus.FAILED)`` yields ``"PipelineStatus.FAILED"``, so the
+    enum must be unwrapped via ``.value`` or dashboard queries keyed on
+    ``status="failed"`` / ``reason="pipeline_failed"`` would silently miss.
+    """
+    if isinstance(status, PipelineStatus):
+        return status.value
+    if isinstance(status, str):
+        return status
+    return "unknown"
+
+
 def _without_skip_ci_bot_pipelines(
     gl: GitLabApi,
     mr: ProjectMergeRequest,
@@ -338,12 +355,29 @@ def _without_skip_ci_bot_pipelines(
     """Drop pipelines on bot commits written while omm-pending was on.
 
     Lookup failure keeps the pipelines. Committer alone is not a drop.
+    Classification lookups that fail open increment skip_ci_filter_unavailable
+    so the APPSRE-15342 failure mode stays observable; a label history with no
+    omm-pending stretch is healthy and is not counted. Pipeline rows without a
+    project_id or string sha are kept unclassified: real GitLab pipeline rows
+    always carry both, so this guard is defensive only.
     """
+    if not pipelines:
+        return pipelines
     intervals = _omm_pending_on_intervals(gl, mr)
+    if intervals is None:
+        skip_ci_filter_unavailable.labels(
+            project_id=mr.target_project_id,
+            stage="label_events",
+        ).inc()
+        return pipelines
     if not intervals:
         return pipelines
     emails = _bot_commit_emails(gl)
     if not emails:
+        skip_ci_filter_unavailable.labels(
+            project_id=mr.target_project_id,
+            stage="bot_email",
+        ).inc()
         return pipelines
 
     cache: dict[tuple[int | str, str], tuple[str, datetime] | None] = {}
@@ -357,11 +391,19 @@ def _without_skip_ci_bot_pipelines(
             continue
         commit = _sha_commit(gl, project_id, sha, cache)
         if commit is None:
+            skip_ci_filter_unavailable.labels(
+                project_id=mr.target_project_id,
+                stage="commit",
+            ).inc()
             kept.append(pipeline)
             continue
         email, committed_at = commit
         if email in emails and _committed_during_label(committed_at, intervals):
             dropped.append(sha)
+            skip_ci_bot_pipelines_ignored.labels(
+                project_id=mr.target_project_id,
+                status=_pipeline_status_label(getattr(pipeline, "status", None)),
+            ).inc()
             continue
         kept.append(pipeline)
     if dropped:
@@ -382,42 +424,6 @@ def _status_requires_wait(status: Any, *, require_success: bool) -> bool:
     if status in {PipelineStatus.RUNNING, PipelineStatus.PENDING}:
         return require_success
     return True
-
-
-_WORST_PIPELINE_STATUS_SEVERITY = 2
-
-_PIPELINE_STATUS_SEVERITY: dict[PipelineStatus, int] = {
-    PipelineStatus.SUCCESS: 0,
-    PipelineStatus.RUNNING: 1,
-    PipelineStatus.PENDING: 1,
-}
-
-
-def _pipeline_status_severity(status: Any) -> int:
-    return _PIPELINE_STATUS_SEVERITY.get(status, _WORST_PIPELINE_STATUS_SEVERITY)
-
-
-def _usable_sha_status(pipelines: list[Any], sha: str) -> Any:
-    """Worst status among every usable (non-skipped, non-push) pipeline at this sha.
-
-    A native GitLab pipeline and an external one (Jenkins, Konflux, ...) can
-    both report for the same sha. Returning the first match in whatever order
-    the API happened to return is order-dependent and unsafe: a lighter
-    pipeline reporting SUCCESS first could mask a real failure reported by
-    another pipeline for the same commit. Require every matching pipeline to
-    agree (treat any non-SUCCESS as the result) before this sha counts as
-    usable.
-    """
-    statuses = [
-        getattr(p, "status", None)
-        for p in pipelines
-        if getattr(p, "sha", None) == sha
-        and getattr(p, "status", None) != PipelineStatus.SKIPPED
-        and getattr(p, "source", None) != "push"
-    ]
-    if not statuses:
-        return None
-    return max(statuses, key=_pipeline_status_severity)
 
 
 def _prior_revision_requires_wait(
@@ -466,12 +472,11 @@ def _prior_revision_requires_wait(
         return True
     if len(best_shas) == 1:
         return _status_requires_wait(
-            _usable_sha_status(pipelines, next(iter(best_shas))),
+            usable_sha_status(pipelines, next(iter(best_shas))),
             require_success=require_success,
         )
     return any(
-        _usable_sha_status(pipelines, sha) != PipelineStatus.SUCCESS
-        for sha in best_shas
+        usable_sha_status(pipelines, sha) != PipelineStatus.SUCCESS for sha in best_shas
     )
 
 
@@ -505,7 +510,7 @@ def _bot_head_awaiting_pipeline(
     sha = getattr(mr, "sha", None)
     if not isinstance(sha, str):
         return True
-    head_status = _usable_sha_status(pipelines, sha)
+    head_status = usable_sha_status(pipelines, sha)
     if head_status is not None:
         return _status_requires_wait(head_status, require_success=require_success)
     emails = _bot_commit_emails(gl)
@@ -567,6 +572,8 @@ def form_omm_group(
             for p in pipelines
             if not (p.status == PipelineStatus.SKIPPED or p.source == "push")
         ]
+        # OMM admission judges Jenkins verdicts only (APPSRE-15890).
+        visible = filter_external_ci_pipelines(visible)
         visible = _without_skip_ci_bot_pipelines(gl, mr, visible)
         if not visible:
             continue
@@ -784,15 +791,16 @@ def _process_omm_member(
                 pipelines=timed_out,
             )
 
-    # Filter pipelines that carry no CI signal:
-    # - SKIPPED: placeholder from skip_ci rebase
-    # - PUSH: empty 0-job shells from skip_ci rebase (real CI is source=external)
-    # - bot commits written while omm-pending was on: post-19.2 skip-ci Jenkins
+    # Drop rows that carry no CI signal: SKIPPED placeholders and empty
+    # push shells from skip_ci rebases, native GitLab CI rows (Jenkins
+    # verdicts only, APPSRE-15890), and skip-ci noise from bot commits
+    # written while omm-pending was on.
     pipelines = [
         p
         for p in pipelines
         if not (p.status == PipelineStatus.SKIPPED or p.source == "push")
     ]
+    pipelines = filter_external_ci_pipelines(pipelines)
     pipelines = _without_skip_ci_bot_pipelines(gl, mr, pipelines)
 
     fresh_mr = gl.get_merge_request(mr.iid)
@@ -828,7 +836,13 @@ def _process_omm_member(
             return _MemberResult(active=True)
         return _MemberResult()
 
-    latest_status = pipelines[0].status
+    # Worst status among every usable pipeline at the newest row's sha: a
+    # green pipeline from another CI source (e.g. native GitLab CI next to
+    # Jenkins) must not mask a failure at the same sha (APPSRE-15816).
+    # Cross-sha semantics are unchanged: the newest row's sha decides, as
+    # before. Never None: pipelines[0] survived the filters above, so at
+    # least one usable pipeline reports at that sha.
+    latest_status = usable_sha_status(pipelines, pipelines[0].sha)
 
     if latest_status in {PipelineStatus.FAILED, PipelineStatus.CANCELED}:
         logging.info([
@@ -842,7 +856,7 @@ def _process_omm_member(
             gl.remove_label(mr, OMM_PENDING)
         optimistic_merge_rejected.labels(
             project_id=mr.target_project_id,
-            reason=f"pipeline_{getattr(latest_status, 'value', latest_status)}",
+            reason=f"pipeline_{_pipeline_status_label(latest_status)}",
         ).inc()
         return _MemberResult()
 

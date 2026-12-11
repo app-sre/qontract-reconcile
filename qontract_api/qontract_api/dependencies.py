@@ -48,14 +48,21 @@ async def _authorize(request: Request, user: User) -> None:
     if opa_client.should_skip(request.url.path):
         return
 
-    params: dict[str, str | list[str]] = {}
-    params.update({k: str(v) for k, v in request.path_params.items()})
-    params.update({k: str(v) for k, v in request.query_params.items()})
+    query: dict[str, list[str]] = {}
+    for key, value in request.query_params.multi_items():
+        query.setdefault(key, []).append(value)
+    params: dict[str, str | list[str]] = {
+        k: v[0] if len(v) == 1 else v for k, v in query.items()
+    }
 
     with contextlib.suppress(ValueError, UnicodeDecodeError):
         body = await request.json()
         if isinstance(body, dict):
             params.update(flatten_params(body))
+
+    # Path params are applied last so query or body keys cannot shadow the
+    # values the route actually executes with.
+    params.update({k: str(v) for k, v in request.path_params.items()})
 
     route = request.scope.get("route")
     operation_id = getattr(route, "operation_id", None) or request.url.path

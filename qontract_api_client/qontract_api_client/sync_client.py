@@ -889,10 +889,13 @@ def liveness(result: schemas.ResponseLiveness) -> schemas.ResponseLiveness:
     return result
 
 
-@client.get("/health/ready")
+@client.get(
+    "/health/ready",
+    response_map={200: schemas.HealthResponse, 503: schemas.HealthResponse},
+)
 def readiness(result: schemas.HealthResponse) -> schemas.HealthResponse:
     """Readiness
 
-    Readiness probe - returns 200 if service is ready to accept requests.
+    Report dependency health and return 503 when a dependency is unhealthy.
     """
     return result

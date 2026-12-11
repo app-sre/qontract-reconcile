@@ -19,7 +19,7 @@ class SecretManager:
 
     @staticmethod
     def _cache_key(secret: Secret) -> str:
-        return f"secret:{secret.url}:{secret.path}:{secret.field or ''}:{secret.version or '1'}"
+        return f"secret:{secret.url}:{secret.path}:{secret.field or ''}:{secret.version or '0'}"
 
     def read(self, secret: Secret) -> str:
         cache_key = self._cache_key(secret)

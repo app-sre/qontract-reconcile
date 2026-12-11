@@ -35,7 +35,10 @@ def _build_client(
         data, secret.field, path=secret.path
     )
     api = KeycloakApi(
-        url=instance.url, initial_access_token=initial_access_token, require_https=True
+        url=instance.url,
+        initial_access_token=initial_access_token,
+        require_https=True,
+        proxy=settings.keycloak_proxy_url,
     )
     return KeycloakWorkspaceClient(keycloak_api=api, cache=cache, settings=settings)
 

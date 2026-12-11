@@ -95,10 +95,11 @@ class KeycloakWorkspaceClient:
     def delete_client(self, client_id: str, registration_access_token: str) -> None:
         """Delete a registered managed SSO client, locked per instance+client id.
 
-        Invalidates the cache even when the delete call raises (e.g. a 404
-        the caller treats as already-deleted) - otherwise a stale cached
-        representation survives and could wrongly inform a drift check
-        against a same-client_id client registered later.
+        Invalidates the cache even when the delete call raises (e.g.
+        KeycloakDeleteUnauthorizedError for a stale registration access
+        token) - otherwise a stale cached representation survives and could
+        wrongly inform a drift check against a same-client_id client
+        registered later.
         """
         cache_key = self._client_key(client_id)
         with self.cache.lock(cache_key):

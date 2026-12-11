@@ -7,7 +7,9 @@ All YAML manipulation logic stays in the client.
 from __future__ import annotations
 
 import logging
+from collections import defaultdict
 from functools import partial
+from itertools import chain
 from typing import TYPE_CHECKING
 
 from pydantic import Field
@@ -42,7 +44,9 @@ from reconcile.utils.runtime.integration import (
 from reconcile.utils.unleash.client import get_feature_toggle_state
 
 if TYPE_CHECKING:
-    from reconcile.gql_definitions.common.users_with_paths import UserV1
+    from reconcile.gql_definitions.common.users_with_paths import (
+        UsersWithPathsQueryData,
+    )
 logger = logging.getLogger(__name__)
 
 QONTRACT_INTEGRATION = "ldap-users-api"
@@ -60,10 +64,17 @@ class LdapUsersApiIntegrationParams(PydanticRunParams):
     auto_merge_threshold: int = 10
 
 
-def transform_users_with_paths(users_with_paths: list[UserV1]) -> list[UserPaths]:
-    """Convert GraphQL UserV1 objects into UserPaths models."""
+def transform_users_with_paths(data: UsersWithPathsQueryData) -> list[UserPaths]:
+    """Collect the app-interface paths affected by each user's offboarding."""
+    gabi_paths_by_user: dict[str, set[str]] = defaultdict(set)
+    for instance in data.gabi_instances or []:
+        member_paths = (user.path for user in instance.users)
+        manager_paths = (user.path for user in instance.signoff_managers)
+        for user_path in chain(member_paths, manager_paths):
+            gabi_paths_by_user[user_path].add(instance.path)
+
     result = []
-    for user in users_with_paths:
+    for user in data.users or []:
         paths = [PathSpec(type=PathType.USER, path=user.path)]
         paths.extend(
             PathSpec(type=PathType.REQUEST, path=r.path) for r in user.requests or []
@@ -72,7 +83,8 @@ def transform_users_with_paths(users_with_paths: list[UserV1]) -> list[UserPaths
             PathSpec(type=PathType.QUERY, path=q.path) for q in user.queries or []
         )
         paths.extend(
-            PathSpec(type=PathType.GABI, path=g.path) for g in user.gabi_instances or []
+            PathSpec(type=PathType.GABI, path=path)
+            for path in sorted(gabi_paths_by_user[user.path])
         )
         paths.extend(
             PathSpec(type=PathType.AWS_ACCOUNTS, path=a.path)

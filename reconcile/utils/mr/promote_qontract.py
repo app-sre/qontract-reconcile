@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from abc import abstractmethod
 from io import StringIO
 from typing import TYPE_CHECKING
 
@@ -22,6 +23,7 @@ IMAGE_REQUEST_TIMEOUT = 60
 OPA_MASTER_IMAGE = (
     "quay.io/redhat-services-prod/app-sre-tenant/qontract-reconcile-master/opa-master"
 )
+AUTO_MERGE_AUTHORS = frozenset({"red-hat-konflux[bot]"})
 
 
 def _get_file_if_exists(gitlab_cli: GitLabApi, path: str) -> bytes | None:
@@ -45,95 +47,7 @@ def _get_file_if_exists(gitlab_cli: GitLabApi, path: str) -> bytes | None:
         raise
 
 
-class PromoteQontractSchemas(MergeRequestBase):
-    name = "promote_qontract_schemas"
-
-    def __init__(
-        self, version: str, commit_sha: str, github_user_id: str | None = None
-    ):
-        self.path = ".env"
-        self.version = version
-        self.github_user_id = github_user_id
-        # This is currently unused, however, we keep it to conform with general SQS message format
-        self.commit_sha = commit_sha
-
-        super().__init__()
-
-        self.labels = [AUTO_MERGE]
-
-    @property
-    def title(self) -> str:
-        author = self.infer_author(
-            github_user_id=self.github_user_id, all_users=get_users()
-        )
-        return f"[{self.name}] promote qontract-schemas to version {self.version}" + (
-            f" by @{author}"
-            if author
-            else f" by {self.github_user_id}"
-            if self.github_user_id
-            else ""
-        )
-
-    @property
-    def description(self) -> str:
-        return f"""
-promote qontract-schemas to version {self.version}.
-
-At the time of creating this MR, the konflux RPA most likely didn't finish yet, so this MR will likely fail first.
-Please use `/retest` once the RPA finished (that should be the case after ~5min of creating this MR).
-        """
-
-    def process(self, gitlab_cli: GitLabApi) -> None:
-        raw_file = gitlab_cli.get_raw_file(
-            project=gitlab_cli.project,
-            path=self.path,
-            ref=gitlab_cli.main_branch,
-        )
-        content = raw_file.decode("utf-8")
-        lines = content.splitlines()
-        for index, text in enumerate(lines):
-            if text.startswith("export SCHEMAS_IMAGE_TAG="):
-                lines[index] = f"export SCHEMAS_IMAGE_TAG={self.version}"
-
-        new_content = "\n".join(lines) + "\n"
-
-        gitlab_cli.update_file(
-            branch_name=self.branch,
-            file_path=self.path,
-            commit_message=self.description,
-            content=new_content,
-        )
-
-        # .gitlab-ci.yml's variables: block mirrors .env - image: is resolved
-        # before any script runs, so it can't source .env at runtime. Not
-        # every app-interface instance this promotion runs against (e.g.
-        # FedRAMP) necessarily has this file - skip rather than fail the
-        # whole promotion MR over it.
-        gitlab_ci_path = ".gitlab-ci.yml"
-        gitlab_ci_raw = _get_file_if_exists(gitlab_cli, gitlab_ci_path)
-        if gitlab_ci_raw is None:
-            logging.warning(
-                f"{gitlab_ci_path} does not exist on {gitlab_cli.main_branch}, skipping"
-            )
-            return
-
-        gitlab_ci_lines = gitlab_ci_raw.decode("utf-8").splitlines()
-        for index, text in enumerate(gitlab_ci_lines):
-            if text.startswith("  SCHEMAS_IMAGE_TAG:"):
-                gitlab_ci_lines[index] = f'  SCHEMAS_IMAGE_TAG: "{self.version}"'
-
-        gitlab_cli.update_file(
-            branch_name=self.branch,
-            file_path=gitlab_ci_path,
-            commit_message=self.description,
-            content="\n".join(gitlab_ci_lines) + "\n",
-        )
-
-
-class PromoteQontractReconcileCommercial(MergeRequestBase):
-    name = "promote_qontract_reconcile"
-    project_display_name = "qontract-reconcile"
-
+class _QontractPromotion(MergeRequestBase):
     def __init__(
         self, version: str, commit_sha: str, github_user_id: str | None = None
     ):
@@ -143,7 +57,12 @@ class PromoteQontractReconcileCommercial(MergeRequestBase):
 
         super().__init__()
 
-        self.labels = []
+        self.labels = [AUTO_MERGE] if github_user_id in AUTO_MERGE_AUTHORS else []
+
+    @property
+    @abstractmethod
+    def project_display_name(self) -> str:
+        """Name of the project in promotion merge requests."""
 
     @property
     def title(self) -> str:
@@ -266,6 +185,49 @@ Please use `/retest` once the RPA finished (that should be the case after ~5min 
             commit_message=self.description,
             content=new_content,
         )
+
+
+class PromoteQontractSchemas(_QontractPromotion):
+    name = "promote_qontract_schemas"
+
+    @property
+    def project_display_name(self) -> str:
+        return "qontract-schemas"
+
+    def process(self, gitlab_cli: GitLabApi) -> None:
+        env_path = ".env"
+        raw_file = gitlab_cli.get_raw_file(
+            project=gitlab_cli.project,
+            path=env_path,
+            ref=gitlab_cli.main_branch,
+        )
+        gitlab_cli.update_file(
+            branch_name=self.branch,
+            file_path=env_path,
+            commit_message=self.description,
+            content=self._process_by_line_search(
+                raw_file,
+                search_text="export SCHEMAS_IMAGE_TAG=",
+                replace_text=f"export SCHEMAS_IMAGE_TAG={self.version}",
+            ),
+        )
+
+        # .gitlab-ci.yml resolves the image before scripts can source .env.
+        self._process_by(
+            "line_search",
+            gitlab_cli=gitlab_cli,
+            path=".gitlab-ci.yml",
+            search_text="  SCHEMAS_IMAGE_TAG:",
+            replace_text=f'  SCHEMAS_IMAGE_TAG: "{self.version}"',
+        )
+
+
+class PromoteQontractReconcileCommercial(_QontractPromotion):
+    name = "promote_qontract_reconcile"
+
+    @property
+    def project_display_name(self) -> str:
+        return "qontract-reconcile"
 
     def _resolve_opa_image_pin_replacements(self) -> list[tuple[str, str]]:
         """
@@ -396,17 +358,12 @@ Please use `/retest` once the RPA finished (that should be the case after ~5min 
         )
 
 
-class PromoteQontractValidator(PromoteQontractReconcileCommercial):
+class PromoteQontractValidator(_QontractPromotion):
     name = "promote_qontract_validator"
-    project_display_name = "qontract-validator"
 
-    def __init__(
-        self, version: str, commit_sha: str, github_user_id: str | None = None
-    ):
-        super().__init__(
-            version=version, commit_sha=commit_sha, github_user_id=github_user_id
-        )
-        self.labels = [AUTO_MERGE]
+    @property
+    def project_display_name(self) -> str:
+        return "qontract-validator"
 
     def process(self, gitlab_cli: GitLabApi) -> None:
         self._process_by(
@@ -428,9 +385,12 @@ class PromoteQontractValidator(PromoteQontractReconcileCommercial):
         )
 
 
-class PromoteQontractServer(PromoteQontractReconcileCommercial):
+class PromoteQontractServer(_QontractPromotion):
     name = "promote_qontract_server"
-    project_display_name = "qontract-server"
+
+    @property
+    def project_display_name(self) -> str:
+        return "qontract-server"
 
     def process(self, gitlab_cli: GitLabApi) -> None:
         # .env

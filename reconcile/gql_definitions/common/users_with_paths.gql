@@ -13,13 +13,19 @@ query UsersWithPaths {
     queries {
       path
     }
-    gabi_instances {
-      path
-    }
     schedules {
       path
     }
     sre_checkpoints {
+      path
+    }
+  }
+  gabi_instances: gabi_instances_v1 {
+    path
+    users {
+      path
+    }
+    signoffManagers {
       path
     }
   }

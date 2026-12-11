@@ -14,6 +14,7 @@ from reconcile.gitlab_housekeeping.helpers import (
     rebased_merge_requests,
 )
 from reconcile.gitlab_housekeeping.queue import get_merge_requests
+from reconcile.utils.gitlab_api import usable_sha_status
 from reconcile.utils.mr.labels import OMM_PENDING
 from reconcile.utils.unleash import get_feature_variant
 
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
 
     from gitlab.v4.objects import (
         ProjectMergeRequest,
+        ProjectMergeRequestPipeline,
     )
 
     from reconcile.utils.gitlab_api import GitLabApi
@@ -125,6 +127,30 @@ def _should_skip_for_running_pipeline(pipelines: list, wait_for_pipeline: bool) 
     return any(p.status == PipelineStatus.RUNNING for p in pipelines)
 
 
+def _sha_holds_rebase_slot(pipelines: list[ProjectMergeRequestPipeline]) -> bool:
+    """True when the newest row's sha still occupies a rebase slot.
+
+    The cap limits CI concurrency, so only in-flight rows hold a slot: a
+    terminal SUCCESS is a car waiting on merge tempo -- the merge path's
+    concern, not the rebase path's (APPSRE-15879) -- and a concluded
+    failure holds no slot either. Push-shell rows at pipelines[0], not
+    pre-filtered here, fall back to their own status.
+    """
+    if not pipelines:
+        return False
+    newest_sha = pipelines[0].sha
+    if any(
+        p.status in {PipelineStatus.RUNNING, PipelineStatus.PENDING}
+        for p in pipelines
+        if p.sha == newest_sha
+    ):
+        return True
+    return (usable_sha_status(pipelines, newest_sha) or pipelines[0].status) in {
+        PipelineStatus.RUNNING,
+        PipelineStatus.PENDING,
+    }
+
+
 def _rebase_merge_requests_active_cap(
     dry_run: bool,
     gl: GitLabApi,
@@ -162,11 +188,9 @@ def _rebase_merge_requests_active_cap(
         pipelines = [p for p in pipelines if p.status != PipelineStatus.SKIPPED]
         fresh_mr = gl.get_merge_request(mr.iid)
         if is_rebased(fresh_mr, gl):
-            if pipelines and pipelines[0].status in {
-                PipelineStatus.RUNNING,
-                PipelineStatus.PENDING,
-                PipelineStatus.SUCCESS,
-            }:
+            # Worst status at the newest row's sha, but in-flight pipelines
+            # always hold their slot: see _sha_holds_rebase_slot.
+            if _sha_holds_rebase_slot(pipelines):
                 already_active += 1
             continue
 
@@ -190,10 +214,11 @@ def _rebase_merge_requests_active_cap(
             if _try_rebase(dry_run, gl, mr):
                 rebases += 1
         else:
-            logging.info([
+            # Continue, not break: below-boundary cars stay visible
+            # instead of being silently starved (APPSRE-15879).
+            logging.debug([
                 "rebase",
                 gl.project.name,
                 mr.iid,
                 f"rebase limit reached ({already_active + rebases} active/in-flight, limit {rebase_limit}). will try next time",
             ])
-            break

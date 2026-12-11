@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock
 import httpx2
 import pytest
 from fastapi import HTTPException
+from prometheus_client import REGISTRY
 
 from qontract_api.opa import OPAClient, flatten_params
 
@@ -188,6 +189,12 @@ def _mock_response(*, status_code: int = 200, json_data: dict | None = None) -> 
     return response
 
 
+def _mock_invalid_json_response() -> Mock:
+    response = _mock_response()
+    response.json.side_effect = ValueError("invalid JSON")
+    return response
+
+
 def _make_client(mock: AsyncMock) -> OPAClient:
     return OPAClient(
         host="http://opa:8181",
@@ -228,6 +235,21 @@ async def test_authorize_allowed() -> None:
             "empty-result",
             id="empty-result",
         ),
+        pytest.param(
+            _mock_response(json_data={"result": None}),
+            "null-result",
+            id="null-result",
+        ),
+        pytest.param(
+            _mock_response(json_data={"result": ["authorized"]}),
+            "non-dict-result",
+            id="non-dict-result",
+        ),
+        pytest.param(
+            _mock_invalid_json_response(),
+            "invalid-json",
+            id="invalid-json",
+        ),
     ],
 )
 @pytest.mark.anyio
@@ -254,3 +276,26 @@ async def test_authorize_connection_error_returns_403() -> None:
             params={},
         )
     assert exc_info.value.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param(_mock_response(json_data={"result": None}), id="null-result"),
+        pytest.param(_mock_invalid_json_response(), id="invalid-json"),
+    ],
+)
+@pytest.mark.anyio
+async def test_authorize_malformed_response_counts_as_error(response: Mock) -> None:
+    labels = {"result": "error", "obj": "malformed-endpoint"}
+    before = REGISTRY.get_sample_value("qontract_api_opa_decisions_total", labels) or 0
+    mock = AsyncMock()
+    mock.post.return_value = response
+    with pytest.raises(HTTPException):
+        await _make_client(mock).authorize(
+            username="user",
+            obj="malformed-endpoint",
+            params={},
+        )
+    after = REGISTRY.get_sample_value("qontract_api_opa_decisions_total", labels)
+    assert after == before + 1

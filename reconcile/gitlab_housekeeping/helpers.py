@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import gitlab
 from gitlab.const import PipelineStatus
@@ -84,7 +84,75 @@ omm_group_expanded = Counter(
     labelnames=["project_id"],
 )
 
+skip_ci_bot_pipelines_ignored = Counter(
+    name="qontract_reconcile_skip_ci_bot_pipelines_ignored_total",
+    documentation=(
+        "Skip-CI filter drop decisions "
+        "(per pipeline row per filter pass; serial and OMM paths)"
+    ),
+    labelnames=["project_id", "status"],
+)
+
+skip_ci_filter_unavailable = Counter(
+    name="qontract_reconcile_skip_ci_filter_unavailable_total",
+    documentation=(
+        "Skip-CI bot pipeline classification failed open and kept the pipelines. "
+        "Units per stage: label_events and bot_email count once per filter pass; "
+        "commit counts once per pipeline row (several rows can share one cached "
+        "lookup failure). The alert only needs any increase per stage — stages "
+        "are not summed."
+    ),
+    labelnames=["project_id", "stage"],
+)
+
 SQUASH_OPTION_ALWAYS = "always"
+
+SKIP_CI_FILTER_UNAVAILABLE_STAGES = ("label_events", "bot_email", "commit")
+
+
+def filter_external_ci_pipelines(pipelines: list[Any]) -> list[Any]:
+    """Keep only Jenkins-verdict rows (source=external).
+
+    Merge gates of OMM-active repos call this: a green native GitLab CI
+    pipeline (e.g. on the MR's merge ref, a SHA Jenkins never reports on)
+    must not authorize a merge Jenkins would reject (APPSRE-15890, the
+    2026-12-07 red merge). Worst status among the kept rows is unchanged
+    (APPSRE-15816). Repos without ``multi_merge`` never call this, so
+    native-CI-only repos keep gating on their own verdicts.
+    """
+    return [p for p in pipelines if getattr(p, "source", None) == "external"]
+
+
+def init_skip_ci_metrics(project_id: int | str) -> None:
+    """Pre-create the skip-CI labeled counter series at zero.
+
+    prometheus_client exports a labeled series only after ``.labels()`` first
+    runs, which here happens together with ``.inc()``. Without pre-creation,
+    the first scrape after a deploy sees the series missing and
+    ``increase(...[30m])`` reports nothing — one-off events stay invisible.
+    Called once per run per managed project; each shard initializes only its
+    own projects.
+    """
+    for stage in SKIP_CI_FILTER_UNAVAILABLE_STAGES:
+        skip_ci_filter_unavailable.labels(project_id=project_id, stage=stage)
+    for status in PipelineStatus:
+        skip_ci_bot_pipelines_ignored.labels(
+            project_id=project_id,
+            status=status.value,
+        )
+    # Defensive: _pipeline_status_label falls back to "unknown" for statuses
+    # that are neither a PipelineStatus nor a str.
+    skip_ci_bot_pipelines_ignored.labels(project_id=project_id, status="unknown")
+
+
+def init_optimistic_merge_rejection_metrics(project_id: int | str) -> None:
+    """Pre-create the pipeline_failed/pipeline_canceled rejection series at zero.
+
+    Same cold-start hole as the skip-CI series; the alert and dashboard query
+    these. Kept in a separate helper so it can be dropped independently.
+    """
+    for reason in ("pipeline_failed", "pipeline_canceled"):
+        optimistic_merge_rejected.labels(project_id=project_id, reason=reason)
 
 
 def calculate_time_since_approval(approved_at: str) -> float:

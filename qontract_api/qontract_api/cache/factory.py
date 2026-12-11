@@ -31,16 +31,22 @@ def get_cache() -> CacheBackend:
             cache.set("key", "value")
     """
     if settings.cache_backend == "redis":
-        client = Redis.from_url(
-            settings.cache_broker_url,
-            encoding="utf-8",
-            decode_responses=True,
-        )
         return CacheBackend.get_instance(
             backend_type="redis",
-            client=client,
+            client_factory=_create_redis_client,
             memory_max_size=settings.cache_memory_max_size,
             memory_ttl=settings.cache_memory_ttl,
         )
     msg = f"Unsupported cache backend: {settings.cache_backend}"
     raise ValueError(msg)
+
+
+def _create_redis_client() -> Redis:
+    return Redis.from_url(
+        settings.cache_broker_url,
+        encoding="utf-8",
+        decode_responses=True,
+        socket_connect_timeout=5,
+        socket_timeout=5,
+        health_check_interval=30,
+    )

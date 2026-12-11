@@ -32,6 +32,15 @@ class KeycloakBadRequestError(Exception):
     """Keycloak rejected a client-registration request with 400 Bad Request."""
 
 
+class KeycloakDeleteUnauthorizedError(Exception):
+    """Keycloak refused a client delete with 401 while the client still exists.
+
+    A stale registration access token (rotated, or invalidated by an IdP
+    migration) is the usual cause. The client was NOT deleted - treating
+    this as deleted would orphan it.
+    """
+
+
 # Prometheus metrics
 keycloak_request = Counter(
     "qontract_reconcile_external_api_keycloak_requests_total",
@@ -133,6 +142,7 @@ class KeycloakApi:
         user_agent: str = DEFAULT_USER_AGENT,
         *,
         require_https: bool = False,
+        proxy: str | None = None,
     ) -> None:
         """Initialize the Keycloak API client.
 
@@ -152,21 +162,30 @@ class KeycloakApi:
                 that pass a tenant-supplied Keycloak instance URL should set this to True
                 as an SSRF guard. Redirect-following needs no separate guard: httpx2.Client
                 already defaults to follow_redirects=False.
+            proxy: Optional proxy URL used for this client's requests only (e.g.
+                "http://squid.corp.redhat.com:3128"), instead of process-wide
+                HTTPS_PROXY variables. None connects directly.
         """
         _ = hooks
         if require_https and not url.startswith("https://"):
             msg = f"Keycloak instance URL must use https://: {url}"
             raise ValueError(msg)
         self.url = url
+        # An empty initial_access_token must not produce an Authorization
+        # header at all: 'Bearer ' (trailing space) is rejected by the HTTP
+        # layer, and issuer-only clients (managed-sso-client's throwaway
+        # delete client) authenticate per call with registration access
+        # tokens instead. The browser authorize endpoint used by
+        # client_exists needs no credentials either way.
+        headers = {"User-Agent": user_agent}
+        if initial_access_token:
+            headers["Authorization"] = f"Bearer {initial_access_token}"
         self._client = httpx2.Client(
             base_url=url,
-            headers={
-                "Authorization": f"Bearer {initial_access_token}",
-                "User-Agent": user_agent,
-            },
+            headers=headers,
             timeout=timeout,
             follow_redirects=False,
-            transport=httpx2.HTTPTransport(retries=max_retries),
+            transport=httpx2.HTTPTransport(retries=max_retries, proxy=proxy),
         )
         self._raw = RawKeycloakClient(self._client)
 
@@ -211,14 +230,66 @@ class KeycloakApi:
         )
     )
     def delete_client(self, client_id: str, registration_access_token: str) -> None:
-        """Delete a registered client.
+        """Delete a registered client; idempotent for clients that are gone.
 
         Uses the per-client registration_access_token returned at registration time,
         not the realm's initial_access_token used for registration.
+
+        Keycloak's clients-registrations endpoint answers 401 both when the
+        registration access token is invalid AND when the client no longer
+        exists - a deleted client's registration token can never validate,
+        so Keycloak never gets far enough to answer 404 for it. The two
+        cases are indistinguishable from the status code alone, so on 401
+        the public authorize endpoint is probed (client_exists) to tell
+        them apart:
+
+        - client gone (404, or 401 + probe says gone): return without
+          error - deleting an already-deleted client is a no-op.
+        - client exists: raise KeycloakDeleteUnauthorizedError - the
+          registration access token is stale and the delete must NOT be
+          treated as done.
         """
-        self._raw.delete_client(
-            client_id=client_id, registration_access_token=registration_access_token
+        try:
+            self._raw.delete_client(
+                client_id=client_id, registration_access_token=registration_access_token
+            )
+        except httpx2.HTTPStatusError as e:
+            if e.response.status_code == httpx2.codes.NOT_FOUND:
+                logger.info(f"Keycloak client {client_id!r} is already deleted (404)")
+                return
+            if e.response.status_code != httpx2.codes.UNAUTHORIZED:
+                raise
+            if self.client_exists(client_id):
+                msg = (
+                    f"Keycloak refused to delete client {client_id!r} with 401 "
+                    "Unauthorized while the client still exists (verified via "
+                    "the realm's public OIDC authorize endpoint): the "
+                    "registration access token is invalid - most likely rotated "
+                    "or invalidated by an IdP migration. The client was NOT "
+                    "deleted. Delete the client in Keycloak manually or restore "
+                    "a valid registration access token, then re-run."
+                )
+                raise KeycloakDeleteUnauthorizedError(msg) from e
+            logger.info(
+                f"Keycloak client {client_id!r} is already deleted "
+                "(401, confirmed gone via the authorize endpoint)"
+            )
+
+    @invoke_with_hooks(
+        lambda self: KeycloakApiCallContext(
+            method="clients.exists", verb="GET", url=self.url
         )
+    )
+    def client_exists(self, client_id: str) -> bool:
+        """Check whether a client exists, without needing any credentials.
+
+        Probes the public browser authorize endpoint - see
+        RawKeycloakClient.client_exists for the response discrimination.
+        Raises httpx2.HTTPStatusError when the probe itself fails or returns
+        an uninterpretable response, so callers never mistake a failed probe
+        for a verified answer.
+        """
+        return self._raw.client_exists(client_id)
 
     @invoke_with_hooks(
         lambda self: KeycloakApiCallContext(

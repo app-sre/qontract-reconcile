@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from contextlib import contextmanager
-from unittest.mock import MagicMock
+from typing import TYPE_CHECKING
+from unittest.mock import MagicMock, call
 
 import pytest
 from pydantic import BaseModel
@@ -12,6 +13,9 @@ from qontract_utils.secret_reader import SecretBackend
 
 from qontract_api.cache.base import CacheBackend
 from qontract_api.secret_manager import SecretManager
+
+if TYPE_CHECKING:
+    from pytest_mock import MockerFixture
 
 
 class FakeSecret(BaseModel):
@@ -66,6 +70,35 @@ def backend() -> MagicMock:
 @pytest.fixture
 def manager(cache: InMemoryCacheBackend, backend: MagicMock) -> SecretManager:
     return SecretManager(cache=cache, secret_backends=[backend])
+
+
+def test_latest_reads_share_version_zero_cache_without_using_version_one(
+    manager: SecretManager,
+    cache: InMemoryCacheBackend,
+    backend: MagicMock,
+    mocker: MockerFixture,
+) -> None:
+    pinned = FakeSecret(field="token", version=1)
+    omitted = FakeSecret(field="token")
+    explicit_latest = FakeSecret(field="token", version=0)
+    cache_set = mocker.spy(cache, "set")
+    backend.read.side_effect = ["version-1", "current", "rotated"]
+
+    assert manager.read(pinned) == "version-1"
+    assert manager.read(omitted) == "current"
+    assert manager.read(explicit_latest) == "current"
+    latest_key = f"secret:{omitted.url}:{omitted.path}:token:0"
+    cache_set.assert_called_with(latest_key, "current", 5)
+
+    cache.delete(latest_key)
+    assert manager.read(explicit_latest) == "rotated"
+    assert manager.read(omitted) == "rotated"
+    assert manager.read(pinned) == "version-1"
+    assert backend.read.call_args_list == [
+        call(pinned),
+        call(omitted),
+        call(explicit_latest),
+    ]
 
 
 def test_write_calls_backend_and_invalidates_cache(
