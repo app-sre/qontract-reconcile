@@ -57,6 +57,26 @@ def check_pipeline_health(
     return not all(sha_failed[sha] for sha in failure_window)
 
 
+def _without_empty_push_pipelines(
+    pipelines: list[ProjectMergeRequestPipeline],
+) -> list[ProjectMergeRequestPipeline]:
+    """Drop empty push pipelines (status=skipped) from the streak rows.
+
+    An empty push row is a shell created without a verdict (a
+    CI-suppressed push or a bot rebase); its SHA must neither fail the
+    streak nor take a window slot, or fresh shells mask standing
+    Jenkins failures the same way native merge-ref rows do
+    (APPSRE-15890, PR review round 2).
+    """
+    return [
+        p
+        for p in pipelines
+        if not (
+            getattr(p, "source", None) == "push" and p.status == PipelineStatus.SKIPPED
+        )
+    ]
+
+
 def _apply_pipeline_error_state(
     dry_run: bool,
     gl: GitLabApi,
@@ -131,9 +151,10 @@ def run_error_healthcheck(
     cycling outside the pipeline-error circuit. Unlike the gates, the
     streak also counts push rows: Jenkins verdicts land on both row
     kinds, and sometimes only on a push row while the sibling external
-    row stays pending/running. When no non-native row is judgeable the
-    streak defers; the ``merge-error`` note check runs for every
-    queue-eligible MR regardless of the pipeline window.
+    row stays pending/running. Empty push rows (skipped shells) carry
+    no verdict and are dropped like the native rows. When no judgeable
+    row remains the streak defers; the ``merge-error`` note check runs
+    for every queue-eligible MR regardless of the pipeline window.
     """
     for mr in project_merge_requests:
         if mr.draft:
@@ -216,7 +237,9 @@ def run_error_healthcheck(
             gl,
             mr,
             streak_pipelines=(
-                filter_out_native_ci_pipelines(pipelines) if multi_merge else pipelines
+                _without_empty_push_pipelines(filter_out_native_ci_pipelines(pipelines))
+                if multi_merge
+                else pipelines
             ),
             consecutive_failure_limit=consecutive_failure_limit,
         )
