@@ -13,6 +13,7 @@ from reconcile.gitlab_housekeeping.helpers import (
     SQUASH_OPTION_ALWAYS,
     calculate_time_since_approval,
     clean_pipelines,
+    filter_external_ci_pipelines,
     get_timed_out_pipelines,
     is_rebased,
     merged_merge_requests,
@@ -571,6 +572,8 @@ def form_omm_group(
             for p in pipelines
             if not (p.status == PipelineStatus.SKIPPED or p.source == "push")
         ]
+        # OMM admission judges Jenkins verdicts only (APPSRE-15890).
+        visible = filter_external_ci_pipelines(visible)
         visible = _without_skip_ci_bot_pipelines(gl, mr, visible)
         if not visible:
             continue
@@ -788,15 +791,16 @@ def _process_omm_member(
                 pipelines=timed_out,
             )
 
-    # Filter pipelines that carry no CI signal:
-    # - SKIPPED: placeholder from skip_ci rebase
-    # - PUSH: empty 0-job shells from skip_ci rebase (real CI is source=external)
-    # - bot commits written while omm-pending was on: post-19.2 skip-ci Jenkins
+    # Drop rows that carry no CI signal: SKIPPED placeholders and empty
+    # push shells from skip_ci rebases, native GitLab CI rows (Jenkins
+    # verdicts only, APPSRE-15890), and skip-ci noise from bot commits
+    # written while omm-pending was on.
     pipelines = [
         p
         for p in pipelines
         if not (p.status == PipelineStatus.SKIPPED or p.source == "push")
     ]
+    pipelines = filter_external_ci_pipelines(pipelines)
     pipelines = _without_skip_ci_bot_pipelines(gl, mr, pipelines)
 
     fresh_mr = gl.get_merge_request(mr.iid)
