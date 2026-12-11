@@ -41,6 +41,7 @@ from reconcile.typed_queries.openshift_resources import (
 from reconcile.utils import (
     amtool,
     gql,
+    metrics,
     openssl,
 )
 from reconcile.utils.constants import DEFAULT_THREAD_POOL_SIZE
@@ -60,6 +61,7 @@ from reconcile.utils.oc import (
 )
 from reconcile.utils.openshift_resource import (
     ConstructResourceError,
+    OpenshiftResourceSkippedGauge,
     ResourceInventory,
     ResourceKeyExistsError,
     ResourceNotManagedError,
@@ -276,6 +278,11 @@ def _locked_debug_log(msg: str) -> None:
 def _locked_error_log(msg: str) -> None:
     with _log_lock:
         logging.error(msg)
+
+
+def _locked_warning_log(msg: str) -> None:
+    with _log_lock:
+        logging.warning(msg)
 
 
 class FetchRouteError(Exception):
@@ -625,7 +632,7 @@ def fetch_openshift_resource(
                 secret_reader=secret_reader,
             )
         except SecretVersionNotFoundError as e:
-            raise FetchSecretError(e) from None
+            raise FetchSecretError(e) from e
     elif provider == "route":
         path = resource["resource"]["path"]
         _locked_debug_log(f"Processing {provider}: {path}")
@@ -727,37 +734,13 @@ def fetch_current_state(
         )
 
 
-def fetch_desired_state(
-    oc: OCClient,
+def _add_desired_resource_to_inventory(
     ri: ResourceInventory,
     cluster: str,
     namespace: str,
-    resource: Mapping[str, Any],
-    parent: Mapping[str, Any],
+    openshift_resource: OR,
     privileged: bool,
-    cache: Jinja2TemplateCache,
-    secret_reader: SecretReaderBase,
-    repo_url: str,
 ) -> None:
-    try:
-        openshift_resource = fetch_openshift_resource(
-            resource,
-            parent,
-            repo_url=repo_url,
-            cache=cache,
-            secret_reader=secret_reader,
-        )
-    except (
-        FetchResourceError,
-        FetchSecretError,
-        FetchRouteError,
-        UnknownProviderError,
-    ) as e:
-        ri.register_error()
-        msg = f"[{cluster}/{namespace}] {e!s}"
-        _locked_error_log(msg)
-        return
-    # add to inventory
     try:
         ri.add_desired_resource(
             cluster,
@@ -773,7 +756,6 @@ def fetch_desired_state(
         ri.register_error()
         msg = f"[{cluster}/{namespace}] unknown kind: {openshift_resource.kind}. hint: is it missing from managedResourceTypes?"
         _locked_error_log(msg)
-        return
     except ResourceKeyExistsError:
         # This is failing because an attempt to add
         # a desired resource with the same name and
@@ -781,14 +763,148 @@ def fetch_desired_state(
         ri.register_error()
         msg = f"[{cluster}/{namespace}] desired item already exists: {openshift_resource.kind}/{openshift_resource.name}."
         _locked_error_log(msg)
-        return
     except ResourceNotManagedError:
         # This is failing because the resource name is
         # not in the list of resource names that are managed
         ri.register_error()
         msg = f"[{cluster}/{namespace}] desired item is not managed: {openshift_resource.kind}/{openshift_resource.name}."
         _locked_error_log(msg)
+
+
+@dataclass(frozen=True, order=True)
+class MissingVaultSecret:
+    """Identity of a vault-secret skipped because its referenced
+    version is missing in vault.
+
+    Recorded during the desired-state fetch and resolved after the
+    current-state fetch completed (see _process_missing_vault_secrets),
+    so that ordering races between the concurrent fetches can not make
+    the differ delete or apply the Secret in the run that skips it.
+    """
+
+    cluster: str
+    namespace: str
+    name: str
+    path: str
+    version: str
+
+
+def _record_missing_vault_secret(
+    missing_secrets: set[MissingVaultSecret],
+    cluster: str,
+    namespace: str,
+    resource: Mapping[str, Any],
+) -> None:
+    """Track a vault-secret whose version is missing in vault.
+
+    Called by the openshift-vault-secrets integration when a referenced
+    vault secret version is missing (e.g. after a tenant-side secret
+    deletion). Instead of failing the whole integration, the Secret is
+    skipped: it is neither deleted nor applied in this run, other
+    resources continue to be reconciled, and a warning plus a gauge
+    expose the skip. No error is registered.
+    """
+    path = resource["path"]
+    version = resource["version"]
+    rn = resource["name"]
+    name = path.split("/")[-1] if rn is None else rn
+    _locked_warning_log(
+        f"[{cluster}/{namespace}] vault secret version '{version}' not found "
+        f"for path '{path}'. skipping Secret '{name}': it is left unchanged "
+        "in this run."
+    )
+    metrics.set_gauge(
+        OpenshiftResourceSkippedGauge(
+            integration=QONTRACT_INTEGRATION.replace("_", "-"),
+            cluster=cluster,
+            namespace=namespace,
+            path=path,
+            version=str(version),
+        ),
+        1,
+    )
+    missing_secrets.add(
+        MissingVaultSecret(
+            cluster=cluster,
+            namespace=namespace,
+            name=name,
+            path=path,
+            version=str(version),
+        )
+    )
+
+
+def _process_missing_vault_secrets(
+    ri: ResourceInventory,
+    missing_secrets: set[MissingVaultSecret],
+) -> None:
+    """Resolve skipped vault-secrets after all states were fetched.
+
+    Remove the skipped Secrets from the current-state inventory, so the
+    differ treats them as not existing on the cluster: they are neither
+    deleted nor applied in this run.
+    """
+    for skipped in sorted(missing_secrets):
+        ri.remove_current(skipped.cluster, skipped.namespace, "Secret", skipped.name)
+
+
+def fetch_desired_state(
+    oc: OCClient,
+    ri: ResourceInventory,
+    cluster: str,
+    namespace: str,
+    resource: Mapping[str, Any],
+    parent: Mapping[str, Any],
+    privileged: bool,
+    cache: Jinja2TemplateCache,
+    secret_reader: SecretReaderBase,
+    repo_url: str,
+    missing_secrets: set[MissingVaultSecret] | None = None,
+    skip_missing_vault_secret: bool = False,
+) -> None:
+    try:
+        openshift_resource = fetch_openshift_resource(
+            resource,
+            parent,
+            repo_url=repo_url,
+            cache=cache,
+            secret_reader=secret_reader,
+        )
+    except (
+        FetchResourceError,
+        FetchRouteError,
+        UnknownProviderError,
+    ) as e:
+        ri.register_error()
+        msg = f"[{cluster}/{namespace}] {e!s}"
+        _locked_error_log(msg)
         return
+    except FetchSecretError as e:
+        # an opt-in caller (openshift-vault-secrets) decides that a
+        # missing vault secret version should not hard-fail its run:
+        # the affected Secret is skipped and the other resources keep
+        # reconciling. the missing version stays an error for every
+        # other caller (fail-closed default).
+        if (
+            skip_missing_vault_secret
+            and resource["provider"] == "vault-secret"
+            and isinstance(e.__cause__, SecretVersionNotFoundError)
+        ):
+            _record_missing_vault_secret(
+                missing_secrets if missing_secrets is not None else set(),
+                cluster,
+                namespace,
+                resource,
+            )
+            return
+        ri.register_error()
+        msg = f"[{cluster}/{namespace}] {e!s}"
+        _locked_error_log(msg)
+        return
+    # add to inventory
+    _add_desired_resource_to_inventory(
+        ri, cluster, namespace, openshift_resource, privileged
+    )
 
 
 def fetch_states(
@@ -797,6 +913,8 @@ def fetch_states(
     cache: Jinja2TemplateCache,
     secret_reader: SecretReaderBase,
     repo_url: str,
+    missing_secrets: set[MissingVaultSecret] | None = None,
+    skip_missing_vault_secret: bool = False,
 ) -> None:
     try:
         if isinstance(spec, ob.CurrentStateSpec):
@@ -820,6 +938,8 @@ def fetch_states(
                 cache=cache,
                 secret_reader=secret_reader,
                 repo_url=repo_url,
+                missing_secrets=missing_secrets,
+                skip_missing_vault_secret=skip_missing_vault_secret,
             )
 
     except StatusCodeError as e:
@@ -836,6 +956,7 @@ def fetch_data(
     secret_reader: SecretReaderBase,
     init_api_resources: bool = False,
     overrides: Iterable[str] | None = None,
+    skip_missing_vault_secret: bool = False,
 ) -> tuple[OC_Map, ResourceInventory]:
     ri = ResourceInventory()
     logging.debug(f"Overriding keys {overrides}")
@@ -854,6 +975,7 @@ def fetch_data(
         override_managed_types=overrides,
         cluster_scope_resource_validation=True,
     )
+    missing_secrets: set[MissingVaultSecret] = set()
     threaded.run(
         fetch_states,
         state_specs,
@@ -862,7 +984,13 @@ def fetch_data(
         repo_url=repo_url,
         secret_reader=secret_reader,
         cache=cache,
+        missing_secrets=missing_secrets,
+        skip_missing_vault_secret=skip_missing_vault_secret,
     )
+    # resolve skipped vault-secrets only after the concurrent state
+    # fetches completed: removing them from the current-state inventory
+    # earlier would race with the current-state fetch of the same Secret
+    _process_missing_vault_secrets(ri, missing_secrets)
 
     return oc_map, ri
 
@@ -965,6 +1093,7 @@ def run(
     namespace_name: str | None = None,
     init_api_resources: bool = False,
     defer: Callable | None = None,
+    skip_missing_vault_secret: bool = False,
 ) -> ResourceInventory | None:
     # https://click.palletsprojects.com/en/8.1.x/options/#multiple-options
     cluster_names = cluster_name
@@ -1005,6 +1134,7 @@ def run(
         cache=Jinja2TemplateCache(),
         repo_url=settings.repo_url,
         secret_reader=create_secret_reader(use_vault=settings.vault),
+        skip_missing_vault_secret=skip_missing_vault_secret,
     )
     if defer:
         defer(oc_map.cleanup)
