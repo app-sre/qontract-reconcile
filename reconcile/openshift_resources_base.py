@@ -61,7 +61,7 @@ from reconcile.utils.oc import (
 )
 from reconcile.utils.openshift_resource import (
     ConstructResourceError,
-    OpenshiftVaultSecretMissingGauge,
+    OpenshiftResourceSkippedGauge,
     ResourceInventory,
     ResourceKeyExistsError,
     ResourceNotManagedError,
@@ -814,7 +814,7 @@ def _record_missing_vault_secret(
         "in this run."
     )
     metrics.set_gauge(
-        OpenshiftVaultSecretMissingGauge(
+        OpenshiftResourceSkippedGauge(
             integration=QONTRACT_INTEGRATION.replace("_", "-"),
             cluster=cluster,
             namespace=namespace,
@@ -860,6 +860,7 @@ def fetch_desired_state(
     secret_reader: SecretReaderBase,
     repo_url: str,
     missing_secrets: set[MissingVaultSecret] | None = None,
+    skip_missing_vault_secret: bool = False,
 ) -> None:
     try:
         openshift_resource = fetch_openshift_resource(
@@ -879,12 +880,13 @@ def fetch_desired_state(
         _locked_error_log(msg)
         return
     except FetchSecretError as e:
-        # a missing vault secret version should not hard-fail the
-        # openshift-vault-secrets integration: skip the affected Secret
-        # and keep reconciling the other resources. the missing version
-        # is still an error for every other integration.
+        # an opt-in caller (openshift-vault-secrets) decides that a
+        # missing vault secret version should not hard-fail its run:
+        # the affected Secret is skipped and the other resources keep
+        # reconciling. the missing version stays an error for every
+        # other caller (fail-closed default).
         if (
-            QONTRACT_INTEGRATION == "openshift-vault-secrets"
+            skip_missing_vault_secret
             and resource["provider"] == "vault-secret"
             and isinstance(e.__cause__, SecretVersionNotFoundError)
         ):
@@ -912,6 +914,7 @@ def fetch_states(
     secret_reader: SecretReaderBase,
     repo_url: str,
     missing_secrets: set[MissingVaultSecret] | None = None,
+    skip_missing_vault_secret: bool = False,
 ) -> None:
     try:
         if isinstance(spec, ob.CurrentStateSpec):
@@ -936,6 +939,7 @@ def fetch_states(
                 secret_reader=secret_reader,
                 repo_url=repo_url,
                 missing_secrets=missing_secrets,
+                skip_missing_vault_secret=skip_missing_vault_secret,
             )
 
     except StatusCodeError as e:
@@ -952,6 +956,7 @@ def fetch_data(
     secret_reader: SecretReaderBase,
     init_api_resources: bool = False,
     overrides: Iterable[str] | None = None,
+    skip_missing_vault_secret: bool = False,
 ) -> tuple[OC_Map, ResourceInventory]:
     ri = ResourceInventory()
     logging.debug(f"Overriding keys {overrides}")
@@ -980,6 +985,7 @@ def fetch_data(
         secret_reader=secret_reader,
         cache=cache,
         missing_secrets=missing_secrets,
+        skip_missing_vault_secret=skip_missing_vault_secret,
     )
     # resolve skipped vault-secrets only after the concurrent state
     # fetches completed: removing them from the current-state inventory
@@ -1087,6 +1093,7 @@ def run(
     namespace_name: str | None = None,
     init_api_resources: bool = False,
     defer: Callable | None = None,
+    skip_missing_vault_secret: bool = False,
 ) -> ResourceInventory | None:
     # https://click.palletsprojects.com/en/8.1.x/options/#multiple-options
     cluster_names = cluster_name
@@ -1127,6 +1134,7 @@ def run(
         cache=Jinja2TemplateCache(),
         repo_url=settings.repo_url,
         secret_reader=create_secret_reader(use_vault=settings.vault),
+        skip_missing_vault_secret=skip_missing_vault_secret,
     )
     if defer:
         defer(oc_map.cleanup)

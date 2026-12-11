@@ -566,8 +566,9 @@ class OpenshiftResourceInventoryGauge(OpenshiftResourceBaseMetric, GaugeMetric):
         return "qontract_reconcile_openshift_resource_inventory"
 
 
-class OpenshiftVaultSecretMissingGauge(OpenshiftResourceBaseMetric, GaugeMetric):
-    "Gauge marking a vault-secret skipped due to a missing vault secret version"
+class OpenshiftResourceSkippedGauge(OpenshiftResourceBaseMetric, GaugeMetric):
+    """Gauge marking an OpenShift resource skipped during reconciliation,
+    e.g. a vault-secret whose referenced vault secret version is missing."""
 
     cluster: str
     namespace: str
@@ -576,7 +577,7 @@ class OpenshiftVaultSecretMissingGauge(OpenshiftResourceBaseMetric, GaugeMetric)
 
     @classmethod
     def name(cls) -> str:
-        return "qontract_reconcile_openshift_vault_secret_missing"
+        return "qontract_reconcile_openshift_resource_skipped"
 
 
 class ResourceInventory:

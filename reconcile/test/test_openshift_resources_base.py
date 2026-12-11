@@ -266,9 +266,22 @@ def test_run_creates_reader_at_boundary(
     create_reader.assert_called_once_with(use_vault=True)
     assert fetch.call_args.kwargs["secret_reader"] is secret_reader
     assert fetch.call_args.kwargs["repo_url"] == REPO_URL
+    # fail-closed default: skipping missing vault secret versions is
+    # opt-in at the call boundary, not derived from the integration name
+    assert fetch.call_args.kwargs["skip_missing_vault_secret"] is False
     realize.assert_called_once_with(
         dry_run, oc_map, ri, 2, privilege_resolver=mocker.ANY
     )
+
+
+def test_vault_secrets_integration_opts_into_skip_behavior(
+    mocker: MockerFixture,
+) -> None:
+    import reconcile.openshift_vault_secrets as ovs
+
+    run = mocker.patch.object(orb, "run")
+    ovs.run(dry_run=True)
+    assert run.call_args.kwargs["skip_missing_vault_secret"] is True
 
 
 def test_early_exit_templates_do_not_read_secrets(secret_reader: MagicMock) -> None:
@@ -391,6 +404,7 @@ def test_desired_state_missing_vault_version_skips_secret(
             repo_url=REPO_URL,
             secret_reader=secret_reader,
             missing_secrets=missing_secrets,
+            skip_missing_vault_secret=True,
         )
 
     # no error registered: the integration keeps reconciling
@@ -413,7 +427,7 @@ def test_desired_state_missing_vault_version_skips_secret(
         "vault secret version '1' not found" in message for message in caplog.messages
     )
     set_gauge_mock.assert_called_once_with(
-        orb.OpenshiftVaultSecretMissingGauge(
+        orb.OpenshiftResourceSkippedGauge(
             integration="openshift-vault-secrets",
             cluster="cs1",
             namespace="ns1",
@@ -440,7 +454,6 @@ def test_desired_state_missing_vault_version_secret_not_deployed(
     mocker: MockerFixture,
 ) -> None:
     mocker.patch("reconcile.openshift_resources_base.metrics.set_gauge")
-    mocker.patch.object(orb, "QONTRACT_INTEGRATION", "openshift-vault-secrets")
     secret_reader.read_all.side_effect = SecretVersionNotFoundError("not found")
     ri = ResourceInventory()
     ri.initialize_resource_type("cs1", "ns1", "Secret")
@@ -459,6 +472,7 @@ def test_desired_state_missing_vault_version_secret_not_deployed(
         repo_url=REPO_URL,
         secret_reader=secret_reader,
         missing_secrets=missing_secrets,
+        skip_missing_vault_secret=True,
     )
 
     assert not ri.has_error_registered()
@@ -478,7 +492,9 @@ def test_desired_state_missing_vault_version_still_fails_other_integrations(
     vault_resource: Mapping[str, str | None],
     mocker: MockerFixture,
 ) -> None:
-    mocker.patch.object(orb, "QONTRACT_INTEGRATION", "openshift-resources")
+    # without the explicit opt-in, a missing vault secret version
+    # registers an error regardless of the running integration
+    mocker.patch("reconcile.openshift_resources_base.metrics.set_gauge")
     secret_reader.read_all.side_effect = SecretVersionNotFoundError("not found")
     ri = ResourceInventory()
     ri.initialize_resource_type("cs1", "ns1", "Secret")

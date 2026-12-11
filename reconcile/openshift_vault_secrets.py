@@ -36,6 +36,10 @@ def run(
         providers=PROVIDERS,
         cluster_name=cluster_name,
         namespace_name=namespace_name,
+        # a missing vault secret version skips the affected Secret
+        # instead of failing the whole run; every other integration
+        # keeps the fail-closed default
+        skip_missing_vault_secret=True,
     )
 
 
