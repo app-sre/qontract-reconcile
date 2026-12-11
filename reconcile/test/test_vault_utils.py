@@ -4,6 +4,10 @@ import importlib
 import json
 import logging
 import os
+import socket
+import threading
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import (
@@ -19,7 +23,7 @@ import requests
 from reconcile.utils import vault
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator, Iterator
 
 
 class SleepCalledError(Exception):
@@ -188,7 +192,7 @@ def test_refresh_client_auth_collapses_multiline_exception_message(
     )
 
     # the kube-login failure is logged as a single line and then
-    # re-raised so the auth retry loop can record and report it
+    # re-raised so the constructor can wrap it in VaultConnectionError
     with (
         caplog.at_level(logging.ERROR),
         pytest.raises(Exception, match="504 Gateway Time-out"),
@@ -270,35 +274,11 @@ def _auth_client_with_flaky_refresh(
     return calls, client, sleep
 
 
-@pytest.mark.parametrize(
-    "error",
-    [
-        hvac.exceptions.BadGateway,
-        hvac.exceptions.VaultDown,
-        hvac.exceptions.InternalServerError,
-        hvac.exceptions.RateLimitExceeded,
-    ],
-)
-def test_auth_retries_transient_vault_gateway_errors(
-    monkeypatch: pytest.MonkeyPatch,
-    error: type[Exception],
-) -> None:
-    """hvac raises status-mapped exceptions (502 BadGateway, 503 VaultDown,
-    500 InternalServerError, 429 RateLimitExceeded) from kube/approle
-    login when Vault sits behind a flapping gateway. These enter the same
-    retry and backoff path as connection errors instead of aborting the
-    constructor on the first attempt."""
-    calls, _, sleep = _auth_client_with_flaky_refresh(monkeypatch, error("gateway"))
-
-    assert calls["n"] == 2
-    sleep.assert_called_once()
-
-
 def test_auth_fails_fast_on_credential_errors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Permanent auth failures (403 Forbidden) must not be retried: the
-    original error propagates after the first attempt with no backoff,
+    original error propagates on the first attempt, without backoff,
     instead of being retried or wrapped."""
     calls, outcome, sleep = _auth_client_with_flaky_refresh(
         monkeypatch, hvac.exceptions.Forbidden("denied"), failures=99
@@ -309,105 +289,264 @@ def test_auth_fails_fast_on_credential_errors(
     sleep.assert_not_called()
 
 
-def _http_response(status: int, body: dict) -> requests.Response:
-    """A real requests.Response with canned status and JSON body, so the
-    session's response hook and hvac's status mapping behave exactly as
-    against a live server."""
-    resp = requests.Response()
-    resp.status_code = status
-    resp.headers["Content-Type"] = "application/json"
-    resp._content = json.dumps(body).encode()
-    resp.url = "https://vault.example.com/v1/auth/approle/login"
-    resp.request = requests.Request("POST", resp.url).prepare()
-    return resp
-
-
-def _patch_adapter_send(
-    monkeypatch: pytest.MonkeyPatch,
-    plan: dict[str, list[tuple[int, dict]]],
-) -> dict[str, int]:
-    """Patch HTTPAdapter.send to return canned HTTP responses per URL
-    suffix, consuming each suffix's plan left to right (last entry
-    repeats). Returns the per-suffix call counter."""
-    counters: dict[str, int] = {}
-
-    def fake_send(
-        self: object, request: requests.Request, **_: object
-    ) -> requests.Response:
-        url = str(getattr(request, "url", ""))
-        for suffix, responses in plan.items():
-            if url.endswith(suffix):
-                idx = counters.get(suffix, 0)
-                counters[suffix] = idx + 1
-                return _http_response(*responses[min(idx, len(responses) - 1)])
-        raise AssertionError(f"unexpected request url: {url}")
-
-    monkeypatch.setattr(vault.HTTPAdapter, "send", fake_send)
-    return counters
-
-
 _LOGIN_OK = {"auth": {"client_token": "tok", "lease_duration": 60}}
 _LOOKUP_OK = {"data": {"id": "tok", "ttl": 60, "policies": []}}
 
 
-def test_auth_retries_504_http_response(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A real 504 from Vault's login endpoint (hvac raises
-    UnexpectedError, the unmapped-status fallback) retries with backoff
-    and succeeds on the second attempt."""
-    monkeypatch.setattr(vault, "get_config", lambda: {"vault": {}})
+def _stub_urllib3_sleep(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    """Stub the sleep used by urllib3's Retry backoff so retries are
+    instant. The module's own `time` binding is replaced rather than the
+    shared `time` module."""
     sleep = MagicMock()
-    monkeypatch.setattr(vault, "time", SimpleNamespace(sleep=sleep))
-    counters = _patch_adapter_send(
-        monkeypatch,
-        {
-            "auth/approle/login": [
-                (504, {"errors": ["request timed out"]}),
-                (200, _LOGIN_OK),
-            ],
-            "auth/token/lookup-self": [(200, _LOOKUP_OK)],
-        },
-    )
+    monkeypatch.setattr("urllib3.util.retry.time", SimpleNamespace(sleep=sleep))
+    return sleep
 
-    client = vault.VaultClient(
-        server="https://vault.example.com",
+
+class _FakeVaultServer:
+    """A local HTTP server playing Vault. Login requests are answered
+    from a (status, json-body) plan consumed left to right, with the
+    last entry repeating; every other request (e.g. token lookup-self)
+    gets a 200 success body. Serves plain HTTP so tests exercise the
+    real requests/urllib3/hvac stack, including the Retry policy."""
+
+    def __init__(self, login_plan: list[tuple[int, dict]]) -> None:
+        self.login_requests = 0
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _respond(self) -> None:
+                if "login" in self.path:
+                    outer.login_requests += 1
+                    status, body = login_plan[
+                        min(outer.login_requests - 1, len(login_plan) - 1)
+                    ]
+                else:
+                    status, body = 200, _LOOKUP_OK
+                payload = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            do_GET = do_POST = _respond  # ruff: ignore[mixed-case-variable-in-class-scope] - http.server entry points
+
+            def log_message(self, *_: object) -> None:
+                pass
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(
+            target=self.httpd.serve_forever, daemon=True, name="fake-vault"
+        ).start()
+
+    @property
+    def url(self) -> str:
+        host_bytes, port = self.httpd.server_address[:2]
+        host = host_bytes.decode() if isinstance(host_bytes, bytes) else host_bytes
+        return f"http://{host}:{port}"
+
+    def stop(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+@contextmanager
+def _fake_vault(
+    monkeypatch: pytest.MonkeyPatch, login_plan: list[tuple[int, dict]]
+) -> Generator[_FakeVaultServer]:
+    _stub_urllib3_sleep(monkeypatch)
+    monkeypatch.setattr(vault, "get_config", lambda: {"vault": {}})
+    server = _FakeVaultServer(login_plan)
+    try:
+        yield server
+    finally:
+        server.stop()
+
+
+def _approle_client(url: str) -> vault.VaultClient:
+    return vault.VaultClient(
+        server=url,
         role_id="role",
         secret_id="secret",
         auto_refresh=False,
     )
 
-    assert counters["auth/approle/login"] == 2
-    sleep.assert_called_once()
-    assert client._client.is_authenticated()
 
-
-@pytest.mark.parametrize("status", [405, 422])
-def test_auth_fails_fast_on_permanent_unmapped_statuses(
+@pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
+def test_auth_retries_transient_gateway_statuses(
     monkeypatch: pytest.MonkeyPatch, status: int
 ) -> None:
-    """Unmapped statuses that are NOT gateway transients (405, 422 --
-    also UnexpectedError in hvac) must fail fast on the first attempt
-    with no backoff."""
-    monkeypatch.setattr(vault, "get_config", lambda: {"vault": {}})
-    sleep = MagicMock()
-    monkeypatch.setattr(vault, "time", SimpleNamespace(sleep=sleep))
-    counters = _patch_adapter_send(
+    """Transient responses to login (throttling, Vault down, and the
+    5xx gateway statuses proxies emit) are retried transparently by the
+    urllib3 Retry inside HTTPAdapter.send -- hvac only sees the final
+    200, exactly as against a flapping server that recovers."""
+    with _fake_vault(
         monkeypatch,
-        {"auth/approle/login": [(status, {"errors": ["nope"]})]},
-    )
+        [
+            (status, {"errors": ["transient"]}),
+            (status, {"errors": ["transient"]}),
+            (200, _LOGIN_OK),
+        ],
+    ) as server:
+        client = _approle_client(server.url)
+        assert client._client.is_authenticated()
 
+    assert server.login_requests == 3
+
+
+def test_auth_exhaustion_raises_vault_connection_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """When every transport retry is spent (VAULT_AUTH_MAX_ATTEMPTS
+    login requests in total) the constructor raises
+    VaultConnectionError, chains the concrete final error, and logs an
+    explicit 'retries exhausted' message naming it."""
+    with (
+        _fake_vault(monkeypatch, [(503, {"errors": ["down"]})]) as server,
+        caplog.at_level(logging.ERROR),
+        pytest.raises(vault.VaultConnectionError) as raised,
+    ):
+        _approle_client(server.url)
+
+    assert server.login_requests == vault.VAULT_AUTH_MAX_ATTEMPTS
+    # urllib3 surfaces exhausted status retries as requests RetryError
+    # ("too many 503 error responses")
+    assert isinstance(raised.value.__cause__, requests.exceptions.RetryError)
+    assert "503" in str(raised.value.__cause__)
+    assert "retries exhausted" in caplog.text
+
+
+def test_auth_connection_error_exhaustion(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Connection failures are retried by urllib3 just like status
+    errors; once spent, the concrete requests exception is logged and
+    chained into VaultConnectionError."""
+    # a port with nothing listening: every connect is refused
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    monkeypatch.setattr(vault, "get_config", lambda: {"vault": {}})
+    with (
+        caplog.at_level(logging.ERROR),
+        pytest.raises(vault.VaultConnectionError) as raised,
+    ):
+        _approle_client(f"http://127.0.0.1:{port}")
+
+    assert isinstance(raised.value.__cause__, requests.exceptions.ConnectionError)
+    assert "retries exhausted" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "status, expected_error",
+    [
+        (403, hvac.exceptions.Forbidden),
+        (405, hvac.exceptions.UnexpectedError),
+        (422, hvac.exceptions.UnexpectedError),
+    ],
+)
+def test_auth_fails_fast_on_permanent_statuses(
+    monkeypatch: pytest.MonkeyPatch, status: int, expected_error: type[Exception]
+) -> None:
+    """Permanent login failures -- credential errors (403) and unmapped
+    non-gateway statuses (405, 422) -- are not in the retry forcelist:
+    the hvac error propagates after exactly one request, not wrapped in
+    VaultConnectionError."""
+    with (
+        _fake_vault(monkeypatch, [(status, {"errors": ["nope"]})]) as server,
+        pytest.raises(expected_error),
+    ):
+        _approle_client(server.url)
+
+    assert server.login_requests == 1
+
+
+def test_transport_retry_policy() -> None:
+    """The urllib3 Retry that owns transport retries is built strictly
+    from the validated env settings: retry counts mean total requests
+    minus one, login POSTs are retryable (urllib3 excludes POST by
+    default), the sleeps are the configured exponential backoff, and
+    the forcelist covers exactly the transient statuses."""
+    retry = vault._auth_transport_retry()
+
+    assert retry.total == vault.VAULT_AUTH_MAX_ATTEMPTS - 1
+    assert set(retry.status_forcelist) == {429, 500, 502, 503, 504}
+    assert retry.allowed_methods is not None
+    assert "POST" in retry.allowed_methods
+    assert retry.backoff_max == vault.VAULT_AUTH_BACKOFF_MAX
+
+
+_ENV_NAMES = (
+    "VAULT_AUTO_REFRESH_INTERVAL",
+    "VAULT_AUTH_MAX_ATTEMPTS",
+    "VAULT_AUTH_BACKOFF_BASE",
+    "VAULT_AUTH_BACKOFF_MAX",
+)
+
+
+def _reload_vault_clean(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reload the vault module without any of the retry-related env
+    vars set, leaving it in its default state for later tests."""
+    for name in _ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    importlib.reload(vault)
+
+
+@pytest.mark.parametrize("value", ["0", "-3", "two"])
+def test_env_max_attempts_must_be_valid(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("VAULT_AUTH_MAX_ATTEMPTS", value)
     try:
-        vault.VaultClient(
-            server="https://vault.example.com",
-            role_id="role",
-            secret_id="secret",
-            auto_refresh=False,
-        )
-        outcome: Exception | None = None
-    except Exception as exc:
-        outcome = exc
+        with pytest.raises(ValueError, match="VAULT_AUTH_MAX_ATTEMPTS"):
+            importlib.reload(vault)
+    finally:
+        _reload_vault_clean(monkeypatch)
 
-    assert isinstance(outcome, hvac.exceptions.UnexpectedError)
-    assert counters["auth/approle/login"] == 1
-    sleep.assert_not_called()
+
+@pytest.mark.parametrize("name", ["VAULT_AUTH_BACKOFF_BASE", "VAULT_AUTH_BACKOFF_MAX"])
+@pytest.mark.parametrize("value", ["0", "-1", "fast"])
+def test_env_backoff_must_be_positive(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    monkeypatch.setenv(name, value)
+    try:
+        with pytest.raises(ValueError, match=name):
+            importlib.reload(vault)
+    finally:
+        _reload_vault_clean(monkeypatch)
+
+
+def test_env_backoff_max_must_be_at_least_base(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VAULT_AUTH_BACKOFF_BASE", "60")
+    monkeypatch.setenv("VAULT_AUTH_BACKOFF_MAX", "30")
+    try:
+        with pytest.raises(ValueError, match="VAULT_AUTH_BACKOFF_MAX"):
+            importlib.reload(vault)
+    finally:
+        _reload_vault_clean(monkeypatch)
+
+
+def test_env_attempts_override_is_honored(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VAULT_AUTH_MAX_ATTEMPTS", "3")
+    try:
+        importlib.reload(vault)
+        assert vault.VAULT_AUTH_MAX_ATTEMPTS == 3
+        assert vault._auth_transport_retry().total == 2
+    finally:
+        _reload_vault_clean(monkeypatch)
+
+
+def test_env_auto_refresh_interval_must_be_valid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VAULT_AUTO_REFRESH_INTERVAL", "never")
+    try:
+        with pytest.raises(ValueError, match="VAULT_AUTO_REFRESH_INTERVAL"):
+            importlib.reload(vault)
+    finally:
+        _reload_vault_clean(monkeypatch)

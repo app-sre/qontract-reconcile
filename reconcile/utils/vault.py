@@ -3,7 +3,6 @@ from __future__ import annotations
 import base64
 import logging
 import os
-import random
 import threading
 import time
 from functools import lru_cache
@@ -24,31 +23,90 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
 LOG = logging.getLogger(__name__)
-VAULT_AUTO_REFRESH_INTERVAL = int(os.getenv("VAULT_AUTO_REFRESH_INTERVAL") or 600)
-VAULT_AUTH_MAX_ATTEMPTS = int(os.getenv("VAULT_AUTH_MAX_ATTEMPTS") or 5)
-VAULT_AUTH_BACKOFF_BASE = float(os.getenv("VAULT_AUTH_BACKOFF_BASE") or 2.0)
-VAULT_AUTH_BACKOFF_MAX = float(os.getenv("VAULT_AUTH_BACKOFF_MAX") or 30.0)
 
-_VAULT_RETRYABLE_EXCEPTIONS = (
-    requests.exceptions.ConnectionError,
-    requests.exceptions.Timeout,
-    requests.exceptions.TooManyRedirects,
-    # hvac raises these exact classes for the mapped transient statuses
-    # (502 BadGateway, 503 VaultDown, 500 InternalServerError, 429
-    # RateLimitExceeded). Credential errors (Unauthorized, Forbidden,
-    # InvalidRequest, InvalidPath) stay fail-fast by omission.
-    # UnexpectedError, hvac's fallback for EVERY unmapped status (504 but
-    # also 405/422), is handled by the auth loop via the response status
-    # the session hook stashes, because the exception carries no status.
-    hvac.exceptions.BadGateway,
-    hvac.exceptions.VaultDown,
-    hvac.exceptions.InternalServerError,
-    hvac.exceptions.RateLimitExceeded,
-)
 
-# Among hvac's unmapped statuses, only these are transient gateway
-# responses worth retrying; 405/422 etc. must fail fast.
-_VAULT_RETRYABLE_GATEWAY_STATUSES = frozenset({504})
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    """Read an int env var, failing fast with a clear message.
+
+    urllib3's retry counts mean *total requests minus one*, so a zero or
+    negative attempt count is meaningless; catch it at init, not at
+    retry time.
+    """
+    raw = os.getenv(name)
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(
+            f"{name} must be an integer >= {minimum}, got {raw!r}"
+        ) from None
+    if value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}, got {raw!r}")
+    return value
+
+
+def _env_positive_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a number > 0, got {raw!r}") from None
+    if value <= 0:
+        raise ValueError(f"{name} must be a number > 0, got {raw!r}")
+    return value
+
+
+VAULT_AUTO_REFRESH_INTERVAL = _env_int("VAULT_AUTO_REFRESH_INTERVAL", 600)
+# Total number of login requests per authentication; urllib3's retry
+# counts are total requests minus one.
+VAULT_AUTH_MAX_ATTEMPTS = _env_int("VAULT_AUTH_MAX_ATTEMPTS", 5)
+VAULT_AUTH_BACKOFF_BASE = _env_positive_float("VAULT_AUTH_BACKOFF_BASE", 2.0)
+VAULT_AUTH_BACKOFF_MAX = _env_positive_float("VAULT_AUTH_BACKOFF_MAX", 30.0)
+if VAULT_AUTH_BACKOFF_MAX < VAULT_AUTH_BACKOFF_BASE:
+    raise ValueError(
+        "VAULT_AUTH_BACKOFF_MAX must be >= VAULT_AUTH_BACKOFF_BASE "
+        f"({VAULT_AUTH_BACKOFF_MAX} < {VAULT_AUTH_BACKOFF_BASE}): a cap "
+        "below the first backoff interval makes the cap the only interval"
+    )
+
+# Statuses urllib3 retries transparently inside HTTPAdapter.send, before
+# requests or hvac ever see the response: the transient gateway responses
+# Vault (or a proxy in front of it) emits. Credential errors (400, 401,
+# 403, 404) and permanent unmapped statuses (405, 422) stay fail-fast by
+# omission. When retries are exhausted, urllib3 raises MaxRetryError,
+# which requests surfaces as ConnectionError (connect errors) or RetryError
+# (status errors) -- hvac never sees the individual 429/5xx responses at
+# all, so its mapped transient exceptions cannot escape this session.
+_VAULT_RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
+
+
+def _auth_transport_retry() -> Urllib3Retry:
+    """The urllib3 Retry that owns all Vault transport-level retries
+    (connect, read and transient response statuses) for a session.
+
+    urllib3 evaluates this inside HTTPAdapter.send, so connect errors and
+    status_forcelist responses are retried transparently, with the
+    exponential sleeps below, before requests or hvac see anything.
+    """
+    retries = VAULT_AUTH_MAX_ATTEMPTS - 1
+    return Urllib3Retry(
+        total=retries,
+        connect=retries,
+        read=retries,
+        status=retries,
+        # sleeps: VAULT_AUTH_BACKOFF_BASE, then doubling, capped at
+        # VAULT_AUTH_BACKOFF_MAX (urllib3 scales by 2**(n-1) * factor)
+        backoff_factor=VAULT_AUTH_BACKOFF_BASE / 2,
+        backoff_max=VAULT_AUTH_BACKOFF_MAX,
+        status_forcelist=_VAULT_RETRYABLE_STATUSES,
+        # Vault login is a POST and urllib3 only retries allowlisted
+        # methods; add POST so login gets the same transport retries.
+        # The 429/503 Retry-After header is respected by default.
+        allowed_methods=Urllib3Retry.DEFAULT_ALLOWED_METHODS | {"POST"},
+    )
 
 
 class PathAccessForbiddenError(Exception):
@@ -142,70 +200,35 @@ class VaultClient:
         self._get_mount_version = lru_cache(maxsize=128)(self.__get_mount_version)
         self._read_pinned_v2 = lru_cache(maxsize=2048)(self._fetch_all_v2)
 
-        self._response_status = threading.local()
         session = requests.Session()
-        session.hooks["response"].append(self._stash_response_status)
-        transport_retry = Urllib3Retry(
-            total=3,
-            connect=3,
-            backoff_factor=0.5,
-        )
-        adapter = HTTPAdapter(pool_maxsize=11, max_retries=transport_retry)
+        adapter = HTTPAdapter(pool_maxsize=11, max_retries=_auth_transport_retry())
         session.mount("https://", adapter)
+        session.mount("http://", adapter)
         self._client = hvac.Client(url=server, session=session)
         self._close_lock = threading.Lock()
         self._closed = False
 
-        authenticated = False
-        last_error: Exception | None = None
-        for attempt in range(VAULT_AUTH_MAX_ATTEMPTS):
-            try:
-                self._refresh_client_auth()
-                authenticated = self._client.is_authenticated()
-                if authenticated:
-                    break
-                LOG.warning(
-                    "Vault auth attempt %d/%d: server responded but "
-                    "is_authenticated() returned False (token may be "
-                    "invalid or session rejected)",
-                    attempt + 1,
-                    VAULT_AUTH_MAX_ATTEMPTS,
-                )
-            except Exception as exc:
-                if not self._is_retryable_auth_error(exc):
-                    raise
-                last_error = exc
-                LOG.warning(
-                    "Vault auth attempt %d/%d hit retryable error: %s",
-                    attempt + 1,
-                    VAULT_AUTH_MAX_ATTEMPTS,
-                    exc,
-                )
-
-            if attempt < VAULT_AUTH_MAX_ATTEMPTS - 1:
-                backoff = min(VAULT_AUTH_BACKOFF_BASE**attempt, VAULT_AUTH_BACKOFF_MAX)
-                # equal jitter: half the backoff guaranteed, half random, so
-                # concurrent clients don't retry in lockstep (thundering herd)
-                sleep_for = backoff / 2 + random.uniform(0, backoff / 2)
-                LOG.warning(
-                    "retrying in %.1fs",
-                    sleep_for,
-                )
-                time.sleep(sleep_for)
+        # urllib3 owns every transport retry (connect errors and the
+        # 429/5xx statuses in _VAULT_RETRYABLE_STATUSES) inside
+        # HTTPAdapter.send, so the first transport exception the login
+        # can raise here already means those retries are exhausted.
+        try:
+            self._refresh_client_auth()
+            authenticated = self._client.is_authenticated()
+        except requests.exceptions.RequestException as exc:
+            LOG.error(
+                "all Vault auth retries exhausted after %d attempts: %s",
+                VAULT_AUTH_MAX_ATTEMPTS,
+                exc,
+            )
+            raise VaultConnectionError() from exc
 
         if not authenticated:
-            failure_reason = (
-                f"retryable transport error: {last_error}"
-                if last_error
-                else "is_authenticated() returned False on every attempt"
-            )
             LOG.error(
-                "Vault auth failed after %d/%d attempts; last failure: %s",
-                VAULT_AUTH_MAX_ATTEMPTS,
-                VAULT_AUTH_MAX_ATTEMPTS,
-                failure_reason,
+                "Vault auth failed: server responded but is_authenticated() "
+                "returned False (token may be invalid or session rejected)"
             )
-            raise VaultConnectionError() from last_error
+            raise VaultConnectionError()
 
         if auto_refresh:
             t = threading.Thread(target=self._auto_refresh_client_auth, daemon=True)
@@ -247,29 +270,6 @@ class VaultClient:
                         VAULT_AUTO_REFRESH_INTERVAL,
                         exc_info=True,
                     )
-
-    def _stash_response_status(
-        self, response: requests.Response, **_: Any
-    ) -> requests.Response:
-        """Record the status of the last Vault response on this thread.
-
-        hvac's UnexpectedError (raised for every unmapped HTTP status)
-        does not carry the status code, so the auth retry loop reads it
-        from here to tell 504 (transient gateway) from 405/422
-        (permanent). Requests dispatches this hook before hvac raises.
-        """
-        self._response_status.status = response.status_code
-        return response
-
-    def _is_retryable_auth_error(self, exc: Exception) -> bool:
-        if isinstance(exc, _VAULT_RETRYABLE_EXCEPTIONS):
-            return True
-        if isinstance(exc, hvac.exceptions.UnexpectedError):
-            return (
-                getattr(self._response_status, "status", None)
-                in _VAULT_RETRYABLE_GATEWAY_STATUSES
-            )
-        return False
 
     def _refresh_client_auth(self) -> None:
         if self.kube_auth_enabled:
