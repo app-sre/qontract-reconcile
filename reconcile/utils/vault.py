@@ -52,6 +52,15 @@ def _parse_secret_version(version: int | str | None) -> int | None:
     return int(version) if version else None
 
 
+# Vault reports "not deleted" either as an empty deletion_time or as the
+# zero timestamp, depending on the API version.
+_VAULT_ZERO_DELETION_TIME = "0001-01-01T00:00:00Z"
+
+
+def _is_deleted(deletion_time: Any) -> bool:
+    return bool(deletion_time) and deletion_time != _VAULT_ZERO_DELETION_TIME
+
+
 class VaultClient:
     """Read and write Vault secrets, caching reads pinned to a KV v2 version."""
 
@@ -255,7 +264,12 @@ class VaultClient:
                 version=version,
             )
         except InvalidPath:
-            msg = f"version '{version}' not found for secret with path '{path}'."
+            details = self.__v2_version_not_found_details(
+                mount_point, read_path, version
+            )
+            msg = (
+                f"version '{version}' not found for secret with path '{path}'.{details}"
+            )
             raise SecretVersionNotFoundError(msg) from None
         except hvac.exceptions.Forbidden:
             msg = f"permission denied accessing secret '{path}'"
@@ -266,6 +280,62 @@ class VaultClient:
         data = secret["data"]["data"]
         secret_version = secret["data"]["metadata"]["version"]
         return data, secret_version
+
+    def __v2_version_not_found_details(
+        self, mount_point: str, read_path: str, version: int
+    ) -> str:
+        """Best-effort diagnostic details for a version-not-found error.
+
+        Reads the secret's metadata to report the state of the
+        requested version (missing, destroyed or soft-deleted) and the
+        current version. A flat "version not found" is otherwise
+        indistinguishable across a soft-deleted version, a destroyed
+        version, a version that never existed and a secret whose
+        metadata is gone entirely.
+
+        The version arrives as 0 for latest reads and as a positive
+        int for pinned reads.
+
+        This is diagnostic-only enrichment: any failure while reading
+        or parsing the metadata degrades to a note about it, so it can
+        never mask the original error.
+        """
+        try:
+            metadata = self._client.secrets.kv.v2.read_metadata(
+                mount_point=mount_point, path=read_path
+            )
+        except InvalidPath:
+            return (
+                " the secret's metadata was not found either: the secret,"
+                " its mount, or its path does not exist in vault"
+            )
+        except Exception as e:
+            return f" the secret's metadata could not be read: {e!s}"
+
+        try:
+            return self.__format_v2_metadata_details(version, metadata)
+        except Exception as e:
+            return f" the secret's metadata could not be parsed: {e!s}"
+
+    @staticmethod
+    def __format_v2_metadata_details(version: int, metadata: Any) -> str:
+        data = (metadata or {}).get("data") or {}
+        versions: dict[str, Any] = data.get("versions") or {}
+
+        state = "exists but was not returned"
+        if version != 0:
+            requested = versions.get(str(version))
+            if requested is None:
+                state = "does not exist"
+            elif requested.get("destroyed"):
+                state = "is destroyed"
+            elif _is_deleted(requested.get("deletion_time")):
+                state = f"is soft-deleted at {requested.get('deletion_time')}"
+
+        return (
+            f" requested version {version} {state}."
+            f" current version {data.get('current_version')}."
+        )
 
     def _read_all_v1(self, path: str) -> Any:
         try:

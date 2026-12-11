@@ -3,8 +3,9 @@ from __future__ import annotations
 import importlib
 import logging
 import os
+from functools import lru_cache
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import (
     MagicMock,
     call,
@@ -225,3 +226,228 @@ def test_empty_kv2_engine(
     ):
         result = getattr(kv2_client_invalid_path, method_name)("engine/some/path")
         assert result == expected
+
+
+def make_kv2_client(
+    read_metadata: Any = None,
+    read_metadata_side_effect: Exception | None = None,
+) -> vault.VaultClient:
+    """VaultClient with a mocked hvac client whose version read 404s.
+
+    read_secret_version always raises InvalidPath; read_metadata returns
+    the given payload or raises the given side effect.
+    """
+    with patch("reconcile.utils.vault.VaultClient.__init__", return_value=None):
+        client = vault.VaultClient()
+        client._client = MagicMock()
+        client._client.secrets.kv.v2.read_secret_version.side_effect = (
+            hvac.exceptions.InvalidPath()
+        )
+        if read_metadata_side_effect is not None:
+            client._client.secrets.kv.v2.read_metadata.side_effect = (
+                read_metadata_side_effect
+            )
+        else:
+            client._client.secrets.kv.v2.read_metadata.return_value = read_metadata
+        client._read_pinned_v2 = lru_cache(maxsize=2048)(client._fetch_all_v2)
+    return client
+
+
+def read_all_v2(client: vault.VaultClient, version: int | None) -> str:
+    """Trigger a version-not-found error and return the raised message."""
+    with pytest.raises(vault.SecretVersionNotFoundError) as exc_info:
+        client._read_all_v2("app/secret", version)
+    return str(exc_info.value)
+
+
+def test_version_not_found_reports_missing_version() -> None:
+    client = make_kv2_client(
+        read_metadata={
+            "data": {
+                "current_version": 2,
+                "versions": {
+                    "1": {"deletion_time": "", "destroyed": False},
+                    "2": {"deletion_time": "", "destroyed": False},
+                },
+            }
+        }
+    )
+
+    msg = read_all_v2(client, 3)
+
+    assert "requested version 3 does not exist." in msg
+    assert "current version 2." in msg
+
+
+def test_version_not_found_reports_destroyed_version() -> None:
+    client = make_kv2_client(
+        read_metadata={
+            "data": {
+                "current_version": 2,
+                "versions": {
+                    "1": {"deletion_time": "", "destroyed": False},
+                    "2": {"deletion_time": "", "destroyed": True},
+                },
+            }
+        }
+    )
+
+    msg = read_all_v2(client, 2)
+
+    assert "requested version 2 is destroyed." in msg
+    assert "current version 2." in msg
+
+
+def test_version_not_found_int_version_matches_string_keys() -> None:
+    """Regression: Vault metadata keys versions by string ("1"), while the
+    requested version arrives as an int from GQL. A destroyed version must
+    not be misreported as "does not exist"."""
+    client = make_kv2_client(
+        read_metadata={
+            "data": {
+                "current_version": 2,
+                "versions": {"1": {"destroyed": True}, "2": {}},
+            }
+        }
+    )
+
+    msg = read_all_v2(client, 1)
+
+    assert "requested version 1 is destroyed." in msg
+    assert "does not exist" not in msg
+
+
+def test_version_not_found_reports_soft_deleted_version() -> None:
+    client = make_kv2_client(
+        read_metadata={
+            "data": {
+                "current_version": 2,
+                "versions": {
+                    "1": {
+                        "deletion_time": "2026-12-01T09:00:00Z",
+                        "destroyed": False,
+                    },
+                    "2": {"deletion_time": "", "destroyed": False},
+                },
+            }
+        }
+    )
+
+    msg = read_all_v2(client, 1)
+
+    assert "requested version 1 is soft-deleted at 2026-12-01T09:00:00Z." in msg
+    assert "current version 2." in msg
+
+
+def test_version_not_found_zero_deletion_time_is_not_deleted() -> None:
+    client = make_kv2_client(
+        read_metadata={
+            "data": {
+                "current_version": 1,
+                "total_versions": 1,
+                "versions": {
+                    "1": {
+                        "deletion_time": "0001-01-01T00:00:00Z",
+                        "destroyed": False,
+                    }
+                },
+            }
+        }
+    )
+
+    msg = read_all_v2(client, 2)
+
+    assert "soft-deleted" not in msg
+    assert "requested version 2 does not exist." in msg
+    assert "current version 1." in msg
+
+
+def test_version_not_found_secret_metadata_gone() -> None:
+    client = make_kv2_client(read_metadata_side_effect=hvac.exceptions.InvalidPath())
+
+    msg = read_all_v2(client, 1)
+
+    assert "metadata was not found either" in msg
+
+
+def test_version_not_found_metadata_unreadable() -> None:
+    client = make_kv2_client(read_metadata_side_effect=hvac.exceptions.Forbidden())
+
+    msg = read_all_v2(client, 1)
+
+    assert "metadata could not be read" in msg
+
+
+def test_version_not_found_metadata_unparseable() -> None:
+    # a non-dict metadata payload degrades gracefully
+    client = make_kv2_client(read_metadata=["not", "a", "dict"])
+
+    msg = read_all_v2(client, 1)
+
+    assert "metadata could not be parsed" in msg
+
+
+def test_version_not_found_latest_reports_metadata_without_version_state() -> None:
+    client = make_kv2_client(
+        read_metadata={
+            "data": {
+                "current_version": 1,
+                "versions": {"1": {"deletion_time": "", "destroyed": False}},
+            }
+        }
+    )
+
+    msg = read_all_v2(client, None)
+
+    assert "requested version 0 exists but was not returned." in msg
+    assert "current version 1." in msg
+
+
+def test_successful_read_does_not_read_metadata() -> None:
+    with patch("reconcile.utils.vault.VaultClient.__init__", return_value=None):
+        client = vault.VaultClient()
+        client._client = MagicMock()
+        client._client.secrets.kv.v2.read_secret_version.return_value = {
+            "data": {"data": {"key": "value"}, "metadata": {"version": 1}}
+        }
+        client._read_pinned_v2 = lru_cache(maxsize=2048)(client._fetch_all_v2)
+
+    result = client._read_all_v2("app/secret", 1)
+
+    assert result == ({"key": "value"}, 1)
+    client._client.secrets.kv.v2.read_metadata.assert_not_called()
+
+
+def make_v1_client(read_return: Any = None) -> vault.VaultClient:
+    with patch("reconcile.utils.vault.VaultClient.__init__", return_value=None):
+        client = vault.VaultClient()
+        client._client = MagicMock()
+        client._client.read.return_value = read_return
+    return client
+
+
+def read_all_v1(client: vault.VaultClient) -> str:
+    with pytest.raises(vault.SecretNotFoundError) as exc_info:
+        client._read_all_v1("app/folder/secret")
+    return str(exc_info.value)
+
+
+def test_v1_not_found_raises_plain_error_without_listing() -> None:
+    """The v1 not-found error keeps its historical shape: a plain
+    SecretNotFoundError raised with the path, and the parent path is never
+    listed (the production approle policy grants no list capability)."""
+    client = make_v1_client(read_return=None)
+
+    msg = read_all_v1(client)
+
+    assert msg == "app/folder/secret"
+    client._client.list.assert_not_called()
+
+
+def test_v1_successful_read_does_not_list() -> None:
+    client = make_v1_client(read_return={"data": {"key": "value"}})
+
+    result = client._read_all_v1("app/folder/secret")
+
+    assert result == {"key": "value"}
+    client._client.list.assert_not_called()
