@@ -176,21 +176,21 @@ objects:
               livenessProbe:
                 httpGet:
                   path: /health
-                  port: 8282
+                  port: opa-diag
                 initialDelaySeconds: 5
                 periodSeconds: 60
                 timeoutSeconds: 5
               readinessProbe:
                 httpGet:
                   path: /health?bundle=true
-                  port: 8282
+                  port: opa-diag
                 initialDelaySeconds: 5
                 periodSeconds: 10
                 timeoutSeconds: 5
               startupProbe:
                 httpGet:
                   path: /health
-                  port: 8282
+                  port: opa-diag
                 initialDelaySeconds: 1
                 periodSeconds: 5
                 timeoutSeconds: 5
