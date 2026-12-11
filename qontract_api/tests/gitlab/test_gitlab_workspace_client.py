@@ -16,6 +16,7 @@ from qontract_utils.gitlab_api import (
 
 from qontract_api.gitlab.gitlab_workspace_client import (
     CachedGroup,
+    CachedGroupExists,
     CachedGroupMembers,
     GitlabWorkspaceClient,
 )
@@ -132,6 +133,33 @@ def test_get_group_cache_hit_skips_lock(
     client.get_group("team")
 
     mock_cache.lock.assert_not_called()
+
+
+def test_group_members_cache_hit_does_not_revalidate(
+    client: GitlabWorkspaceClient, mock_cache: MagicMock
+) -> None:
+    """A cached member list is used without checking current membership."""
+    mock_cache.get_obj.return_value = CachedGroupMembers(members=[_member()])
+
+    members = client.get_group_members("team")
+
+    assert members[0].username == "jsmith"
+    client.gitlab_api.get_group_members.assert_not_called()  # type: ignore[attr-defined]
+
+
+def test_group_members_can_bypass_cache(
+    client: GitlabWorkspaceClient, mock_cache: MagicMock
+) -> None:
+    """Approval checks can force a current membership read."""
+    mock_cache.get_obj.return_value = CachedGroupMembers(
+        members=[_member(username="removed-user")]
+    )
+    client.gitlab_api.get_group_members.return_value = [_member()]  # type: ignore[attr-defined]
+
+    members = client.get_group_members("team", use_cache=False)
+
+    assert members[0].username == "jsmith"
+    client.gitlab_api.get_group_members.assert_called_once_with("team")  # type: ignore[attr-defined]
 
 
 # ---------------------------------------------------------------------------
@@ -460,3 +488,79 @@ def test_context_manager_closes_gitlab_api(
         pass
 
     mock_gitlab_api.close.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# group_exists
+# ---------------------------------------------------------------------------
+
+
+def test_group_exists_cache_hit_true(
+    client: GitlabWorkspaceClient,
+    mock_gitlab_api: MagicMock,
+    mock_cache: MagicMock,
+) -> None:
+    mock_cache.get_obj.return_value = CachedGroupExists(exists=True)
+
+    assert client.group_exists("team") is True
+    mock_gitlab_api.group_exists.assert_not_called()
+
+
+def test_group_exists_cache_hit_false(
+    client: GitlabWorkspaceClient,
+    mock_gitlab_api: MagicMock,
+    mock_cache: MagicMock,
+) -> None:
+    mock_cache.get_obj.return_value = CachedGroupExists(exists=False)
+
+    assert client.group_exists("not-a-group") is False
+    mock_gitlab_api.group_exists.assert_not_called()
+
+
+def test_group_exists_cache_miss_true_calls_api_and_stores(
+    client: GitlabWorkspaceClient,
+    mock_gitlab_api: MagicMock,
+    mock_cache: MagicMock,
+    mock_settings: Settings,
+) -> None:
+    mock_cache.get_obj.return_value = None
+    mock_gitlab_api.group_exists.return_value = True
+
+    assert client.group_exists("team") is True
+
+    mock_gitlab_api.group_exists.assert_called_once_with("team")
+    mock_cache.set_obj.assert_called_once_with(
+        "gitlab:https://gitlab.example.com:group:team:exists",
+        CachedGroupExists(exists=True),
+        mock_settings.gitlab_projects.group_members_cache_ttl,
+    )
+
+
+def test_group_exists_cache_miss_false_uses_negative_ttl(
+    client: GitlabWorkspaceClient,
+    mock_gitlab_api: MagicMock,
+    mock_cache: MagicMock,
+    mock_settings: Settings,
+) -> None:
+    mock_cache.get_obj.return_value = None
+    mock_gitlab_api.group_exists.return_value = False
+
+    assert client.group_exists("not-a-group") is False
+
+    mock_cache.set_obj.assert_called_once_with(
+        "gitlab:https://gitlab.example.com:group:not-a-group:exists",
+        CachedGroupExists(exists=False),
+        mock_settings.gitlab_projects.group_not_found_cache_ttl,
+    )
+
+
+def test_group_exists_double_check_inside_lock(
+    client: GitlabWorkspaceClient,
+    mock_gitlab_api: MagicMock,
+    mock_cache: MagicMock,
+) -> None:
+    mock_cache.get_obj.side_effect = [None, CachedGroupExists(exists=True)]
+
+    assert client.group_exists("team") is True
+    mock_gitlab_api.group_exists.assert_not_called()
+    mock_cache.set_obj.assert_not_called()

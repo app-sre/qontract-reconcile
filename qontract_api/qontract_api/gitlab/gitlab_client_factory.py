@@ -24,6 +24,7 @@ def create_gitlab_workspace_client(
     settings: Settings,
     *,
     ssl_verify: bool = True,
+    resolved_token: str | None = None,
 ) -> GitlabWorkspaceClient:
     """Create a GitlabWorkspaceClient with credentials resolved from the secret backend.
 
@@ -34,11 +35,15 @@ def create_gitlab_workspace_client(
         secret_manager: Secret backend for resolving the token
         settings: Application settings
         ssl_verify: Whether to verify SSL certificates for this instance
+        resolved_token: Token already resolved by the caller. When set, the
+            secret backend is not read again.
 
     Returns:
         GitlabWorkspaceClient instance with caching layer
     """
-    token = secret_manager.read(secret)
+    token = (
+        resolved_token if resolved_token is not None else secret_manager.read(secret)
+    )
 
     gitlab_api = GitlabApi(
         url=url,
