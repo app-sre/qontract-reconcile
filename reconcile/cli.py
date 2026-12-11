@@ -1196,6 +1196,52 @@ def openshift_upgrade_watcher(
     )
 
 
+@integration.command(
+    short_help="Diffs app-interface vault secret pins against vault and notifies owners of misses."
+)
+@threaded()
+@click.option(
+    "--remind-after-days",
+    type=int,
+    default=7,
+    help="Re-notify about an unchanged miss set after this many days.",
+    show_default=True,
+)
+@click.option(
+    "--max-notifications",
+    type=int,
+    default=25,
+    help="Maximum number of app digests sent per run. Overflow is consolidated "
+    "into a single summary message.",
+    show_default=True,
+)
+@click.option(
+    "--max-secrets-per-message",
+    type=int,
+    default=15,
+    help="Maximum number of secrets listed per app digest.",
+    show_default=True,
+)
+@click.pass_context
+def vault_secret_pin_liveness(
+    ctx: click.Context,
+    thread_pool_size: int,
+    remind_after_days: int,
+    max_notifications: int,
+    max_secrets_per_message: int,
+) -> None:
+    import reconcile.vault_secret_pin_liveness
+
+    run_integration(
+        reconcile.vault_secret_pin_liveness,
+        ctx,
+        thread_pool_size,
+        remind_after_days=remind_after_days,
+        max_notifications=max_notifications,
+        max_secrets_per_message=max_secrets_per_message,
+    )
+
+
 @integration.command(short_help="Manage Slack User Groups (channels and users).")
 @workspace_name
 @usergroup_name

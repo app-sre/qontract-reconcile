@@ -1,0 +1,36 @@
+# qenerate: plugin=pydantic_v2
+
+query VaultSecretPinLivenessNamespaces {
+  namespaces: namespaces_v1 {
+    name
+    delete
+    cluster {
+      name
+    }
+    app {
+      name
+      serviceOwners {
+        name
+        email
+      }
+      escalationPolicy {
+        channels {
+          slackUserGroup {
+            handle
+          }
+        }
+      }
+    }
+    openshiftResources {
+      provider
+      ... on NamespaceOpenshiftResourceVaultSecret_v1 {
+        path
+        version
+      }
+      ... on NamespaceOpenshiftResourceRoute_v1 {
+        vault_tls_secret_path
+        vault_tls_secret_version
+      }
+    }
+  }
+}
