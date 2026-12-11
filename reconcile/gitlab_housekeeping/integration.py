@@ -538,6 +538,7 @@ def run(dry_run: bool, wait_for_pipeline: bool) -> None:
                     project_merge_requests=project_merge_requests,
                     consecutive_failure_limit=consecutive_failure_limit,
                     pipeline_cache=pipeline_cache,
+                    multi_merge=multi_merge,
                 )
             except Exception:
                 logging.exception(
