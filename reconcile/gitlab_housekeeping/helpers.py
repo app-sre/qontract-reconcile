@@ -113,16 +113,34 @@ SKIP_CI_FILTER_UNAVAILABLE_STAGES = ("label_events", "bot_email", "commit")
 def filter_external_ci_pipelines(pipelines: list[Any]) -> list[Any]:
     """Keep only Jenkins-verdict rows (source=external).
 
-    The merge gates and the pipeline-error healthcheck streak of
-    OMM-active repos judge filtered rows: a green native GitLab CI
-    pipeline (e.g. on the MR's merge ref, a SHA Jenkins never reports
-    on) must not authorize a merge Jenkins would reject nor keep a
-    persistently red MR outside the pipeline-error circuit (APPSRE-15890,
-    the 2026-12-07 red merge). Worst status among the kept rows is
-    unchanged (APPSRE-15816). Repos without ``multi_merge`` never call
-    this, so native-CI-only repos keep gating on their own verdicts.
+    The merge gates of OMM-active repos judge filtered rows: a green
+    native GitLab CI pipeline (e.g. on the MR's merge ref, a SHA Jenkins
+    never reports on) must not authorize a merge Jenkins would reject
+    (APPSRE-15890, the 2026-12-07 red merge). Worst status among the
+    kept rows is unchanged (APPSRE-15816). Repos without ``multi_merge``
+    never call this, so native-CI-only repos keep gating on their own
+    verdicts. The error-label healthcheck uses the broader
+    ``filter_out_native_ci_pipelines`` instead: for a label, discarding
+    a real failure is worse than counting a noisy one.
     """
     return [p for p in pipelines if getattr(p, "source", None) == "external"]
+
+
+def filter_out_native_ci_pipelines(pipelines: list[Any]) -> list[Any]:
+    """Drop only the native GitLab CI shadow rows (source=merge_request_event).
+
+    The pipeline-error healthcheck streak of OMM-active repos judges
+    filtered rows: the shadow pipeline reports on merge-ref SHAs Jenkins
+    never runs on, so its green/skipped rows must not mask a Jenkins
+    failure (APPSRE-15890). Every other row keeps counting: Jenkins
+    verdicts land on external rows and on push rows -- and sometimes only
+    on a push row, while the sibling external row stays pending/running
+    (GitLab 19.2 source drift, APPSRE-15342; observed on app-interface
+    !223128, where 12 of 48 CI-reported SHAs had their only verdict on
+    a push row). For a label, dropping a standing failure is worse than
+    counting a noisy row.
+    """
+    return [p for p in pipelines if getattr(p, "source", None) != "merge_request_event"]
 
 
 def init_skip_ci_metrics(project_id: int | str) -> None:
