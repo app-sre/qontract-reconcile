@@ -667,7 +667,30 @@ def test_filter_metrics_rows_and_markdown() -> None:
     md = render_markdown_report(records, vault_instance="https://vault.devshift.net")
     assert "# Vault Secret Inventory Report" in md
     assert "Internal use only" in md
-    assert "`osd-sre/ims/ims-prod`" in md
+    tables = _extract_json_tables(md)
+    assert any(
+        item["vault_path"] == "osd-sre/ims/ims-prod"
+        for item in tables["Secret Paths"]["items"]
+    )
+    for section_name, table in tables.items():
+        assert table["fields"], section_name
+        assert all(f["sortable"] is True for f in table["fields"]), section_name
+    for filterable_section in (
+        "Coverage by Vault Mount",
+        "Service / AppCode Scorecard",
+        "Secret Paths",
+    ):
+        assert tables[filterable_section]["filter"] is True
+
+
+def _extract_json_tables(md: str) -> dict[str, dict[str, Any]]:
+    pattern = re.compile(
+        r"^## (?P<section>[^\n]+)\n\n```json:table\n(?P<body>[\s\S]*?)\n```",
+        re.MULTILINE,
+    )
+    return {
+        m.group("section"): json.loads(m.group("body")) for m in pattern.finditer(md)
+    }
 
 
 def test_shared_blast_radius_section_and_all_human_writers() -> None:
@@ -727,11 +750,22 @@ def test_shared_blast_radius_section_and_all_human_writers() -> None:
     assert ims.write_rbac_roles == ("app-sre", "sre", "tenant-superuser")
 
     md = render_markdown_report(records, vault_instance="https://vault.devshift.net")
-    assert "## Top Shared Secrets (Blast Radius)" in md
-    assert re.search(
-        r"\|\s*`app-sre/creds/sast`\s*\|\s*kv-v1\s*\|\s*`prod-only`\s*\|\s*app-sre\s*\|\s*2\s*\|\s*2\s*\|\s*2\s*\|\s*`unknown`\s*\|",
-        md,
-    )
+    tables = _extract_json_tables(md)
+    assert "Top Shared Secrets (Blast Radius)" in tables
+    shared_table = tables["Top Shared Secrets (Blast Radius)"]
+    assert shared_table["filter"] is True
+    assert shared_table["items"] == [
+        {
+            "vault_path": "app-sre/creds/sast",
+            "kv_version": "kv-v1",
+            "env_scope": "prod-only",
+            "owners": "app-sre",
+            "consuming_apps": 2,
+            "clusters": 2,
+            "total_refs": 2,
+            "credential_type": "unknown",
+        }
+    ]
 
 
 def test_environment_scope_cluster_blast_radius_and_service_scorecard() -> None:
@@ -797,42 +831,97 @@ def test_environment_scope_cluster_blast_radius_and_service_scorecard() -> None:
     assert rows["osd-sre/ims/stage-only"]["cluster_count"] == "1"
 
     md = render_markdown_report(records, vault_instance="https://vault.devshift.net")
-    assert "## Coverage by Environment Scope" in md
     assert re.search(r"\|\s*Distinct clusters affected\s*\|\s*2\s*\|\s*-\s*\|", md)
-    assert re.search(
-        r"\|\s*`prod-only`\s*\|\s*3\s*\|\s*60\.0%\s*\|\s*1\s*\|\s*1\s*\|\s*3\s*\|",
-        md,
-    )
-    assert re.search(
-        r"\|\s*`prod\+non-prod`\s*\|\s*1\s*\|\s*20\.0%\s*\|\s*2\s*\|\s*2\s*\|\s*0\s*\|",
-        md,
-    )
-    assert re.search(
-        r"\|\s*`non-prod`\s*\|\s*1\s*\|\s*20\.0%\s*\|\s*1\s*\|\s*1\s*\|\s*0\s*\|",
-        md,
-    )
+    tables = _extract_json_tables(md)
 
-    assert "## Service / AppCode Scorecard" in md
+    env_table = tables["Coverage by Environment Scope"]
+    assert all(f["sortable"] is True for f in env_table["fields"])
+    assert env_table["items"] == [
+        {
+            "env_scope": "prod-only",
+            "paths": 3,
+            "share_pct": 60.0,
+            "clusters": 1,
+            "apps": 1,
+            "kv1": 3,
+            "opaque": 1,
+            "opaque_pct": 33.3,
+            "unknown_pickup": 3,
+        },
+        {
+            "env_scope": "prod+non-prod",
+            "paths": 1,
+            "share_pct": 20.0,
+            "clusters": 2,
+            "apps": 2,
+            "kv1": 0,
+            "opaque": 1,
+            "opaque_pct": 100.0,
+            "unknown_pickup": 1,
+        },
+        {
+            "env_scope": "non-prod",
+            "paths": 1,
+            "share_pct": 20.0,
+            "clusters": 1,
+            "apps": 1,
+            "kv1": 0,
+            "opaque": 1,
+            "opaque_pct": 100.0,
+            "unknown_pickup": 1,
+        },
+    ]
+
+    service_table = tables["Service / AppCode Scorecard"]
+    assert service_table["filter"] is True
+    assert all(f["sortable"] is True for f in service_table["fields"])
     # backplane has 4 prod paths vs billing 0 prod paths -> backplane must appear first
-    bp_idx = md.index("`backplane`")
-    bl_idx = md.index("`billing`")
-    assert bp_idx < bl_idx
-    assert "APP-BP01" in md
-    assert "Backplane Team (bp@example.com)" in md
-    assert "bp-escalation" in md
-    assert "APP-BL01" in md
-    assert "Billing Owners (billing@example.com)" in md
-    assert "billing-esc" in md
+    assert [item["app"] for item in service_table["items"]] == [
+        "backplane",
+        "billing",
+    ]
+    assert service_table["items"][0] == {
+        "app": "backplane",
+        "app_code": "APP-BP01",
+        "service_owners": "Backplane Team (bp@example.com)",
+        "escalation_policy": "bp-escalation",
+        "paths": 4,
+        "prod_paths": 4,
+        "clusters": 1,
+        "shared": 3,
+        "kv1": 3,
+        "opaque": 2,
+        "opaque_pct": 50.0,
+    }
+    assert service_table["items"][1] == {
+        "app": "billing",
+        "app_code": "APP-BL01",
+        "service_owners": "Billing Owners (billing@example.com)",
+        "escalation_policy": "billing-esc",
+        "paths": 2,
+        "prod_paths": 0,
+        "clusters": 1,
+        "shared": 1,
+        "kv1": 0,
+        "opaque": 2,
+        "opaque_pct": 100.0,
+    }
 
 
-def test_markdown_escapes_pipe_characters() -> None:
+def test_markdown_escapes_pipe_characters_and_serializes_json_tables() -> None:
     raw = _sample_raw_gql_data()
-    raw["roles"][1]["name"] = "sre|ops"
+    raw["roles"][1]["name"] = 'sre|ops "quoted"'
     records = build_inventory(
         _sample_gql_data(raw), vault_instance="https://vault.devshift.net"
     )
     md = render_markdown_report(records, vault_instance="https://vault.devshift.net")
-    assert r"sre\|ops" in md
+    tables = _extract_json_tables(md)
+    ims_row = next(
+        item
+        for item in tables["Secret Paths"]["items"]
+        if item["vault_path"] == "osd-sre/ims/ims-prod"
+    )
+    assert 'sre|ops "quoted"' in ims_row["owners"]
 
 
 def test_empty_inventory_reports_zero_percent() -> None:
@@ -1351,7 +1440,7 @@ def test_qontract_cli_get_secret_inventory_smoke(mocker: MockerFixture) -> None:
     assert "**Vault Instance Scope:** `https://vault.devshift.net`" in md_res.output
     assert "## Coverage Summary" in md_res.output
     assert "## Secret Paths" in md_res.output
-    assert "`osd-sre/ims/ims-prod`" in md_res.output
+    assert '"osd-sre/ims/ims-prod"' in md_res.output
 
     json_res = runner.invoke(
         qontract_cli.get,
