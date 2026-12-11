@@ -289,23 +289,43 @@ def state_key(cluster: str, namespace: str) -> str:
     return f"{cluster}/{namespace}-managed-labels"
 
 
-def get_managed(inventory: LabelInventory, state: State) -> None:
+def get_managed(inventory: LabelInventory, state: State, thread_pool_size: int) -> None:
     """
     Fill the label inventory with the list of currently managed labels
     for each cluster & namespace. This information is retrieved from the state
     store provided in input
     """
-    keys = state.ls()
-    # We could run threaded here: probably faster but more parallel requests.
-    for cluster, ns_name, types in inventory:
-        if types.get(DESIRED) is None:
+    keys = set(state.ls())
+    results = threaded.run(
+        _get_managed_labels,
+        inventory,
+        thread_pool_size,
+        state=state,
+        keys=keys,
+    )
+    for cluster, ns_name, managed in results:
+        if managed is None:
             continue
-        # cluster, ns_name = get_names_for_namespace(namespace)
-        key = state_key(cluster, ns_name)
-        if f"/{key}" not in keys:
-            continue
-        managed = state.get(key, [])
         inventory.set(cluster=cluster, namespace=ns_name, type=MANAGED, labels=managed)
+
+
+def _get_managed_labels(
+    inv_item: tuple[str, str, Types],
+    state: State,
+    keys: set[str],
+) -> tuple[str, str, LabelsOrKeys | None]:
+    """Read the managed labels state of a single cluster / namespace.
+
+    Returns None when there is nothing to register in the inventory: either
+    the namespace has no desired state, or it has no state entry yet.
+    """
+    cluster, ns_name, types = inv_item
+    if types.get(DESIRED) is None:
+        return cluster, ns_name, None
+    key = state_key(cluster, ns_name)
+    if f"/{key}" not in keys:
+        return cluster, ns_name, None
+    return cluster, ns_name, state.get(key, [])
 
 
 def lookup_namespaces(
@@ -442,7 +462,6 @@ def run(
         secret_reader=secret_reader,
         internal=internal,
         thread_pool_size=thread_pool_size,
-        init_projects=True,
     )
 
     if defer:
@@ -455,7 +474,7 @@ def run(
     if defer:
         defer(state.cleanup)
     _LOG.debug("Collecting managed state ...")
-    get_managed(inventory, state)
+    get_managed(inventory, state, thread_pool_size)
 
     _LOG.debug("Collecting current state ...")
     get_current(inventory, oc_map, thread_pool_size)
