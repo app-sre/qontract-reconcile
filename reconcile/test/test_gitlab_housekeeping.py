@@ -1723,6 +1723,206 @@ def test_pipeline_error_not_removed_while_pipeline_running(
     mocked_gl.add_label_to_merge_request.assert_not_called()
 
 
+def test_pipeline_error_label_applied_when_native_rows_mask_jenkins_streak(
+    project: Project,
+) -> None:
+    """The 2026-12-10 MR shape: native GitLab CI rows (green, or skipped
+    by an OMM skip-ci rebase, on merge-ref SHAs Jenkins never reports
+    on) hold the newest window positions while every Jenkins verdict
+    row failed. On OMM-active repos the streak is judged on external
+    rows only, so the label still applies (APPSRE-15890); the cache
+    keeps raw rows for consumers that re-filter."""
+    mr = _make_healthcheck_mr(labels=["lgtm"])
+    mocked_gl = create_autospec(GitLabApi)
+    mocked_gl.project = project
+    rows = [
+        _pipeline(PipelineStatus.SKIPPED, "mergeref-3", source="merge_request_event"),
+        _pipeline(PipelineStatus.SKIPPED, "mergeref-2", source="merge_request_event"),
+        _pipeline(PipelineStatus.FAILED, "branch-4", source="push"),
+        _pipeline(PipelineStatus.SUCCESS, "mergeref-1", source="merge_request_event"),
+        _pipeline(PipelineStatus.FAILED, "branch-3", source="push"),
+        _pipeline(PipelineStatus.FAILED, "branch-2", source="external"),
+        _pipeline(PipelineStatus.FAILED, "branch-1", source="external"),
+        _pipeline(PipelineStatus.FAILED, "branch-0", source="external"),
+    ]
+    mocked_gl.get_merge_request_pipelines.return_value = rows
+    pipeline_cache: dict[int, list[ProjectMergeRequestPipeline]] = {}
+
+    run_error_healthcheck(
+        dry_run=False,
+        gl=mocked_gl,
+        project_merge_requests=[mr],
+        consecutive_failure_limit=3,
+        pipeline_cache=pipeline_cache,
+        multi_merge=True,
+    )
+
+    mocked_gl.add_label_to_merge_request.assert_called_once_with(mr, "pipeline-error")
+    mocked_gl.remove_label.assert_not_called()
+    assert pipeline_cache[1] == rows
+
+
+def test_pipeline_error_native_rows_still_mask_streak_without_multi_merge(
+    project: Project,
+) -> None:
+    """Same rows on a non-OMM repo: the raw streak keeps counting native
+    merge-ref SHAs alongside Jenkins branch SHAs, so the label is not
+    applied. Repos without multi_merge are untouched by the filter --
+    native-CI-only repos keep gating on their own verdicts."""
+    mr = _make_healthcheck_mr(labels=["lgtm"])
+    mocked_gl = create_autospec(GitLabApi)
+    mocked_gl.project = project
+    mocked_gl.get_merge_request_pipelines.return_value = [
+        _pipeline(PipelineStatus.SKIPPED, "mergeref-3", source="merge_request_event"),
+        _pipeline(PipelineStatus.SKIPPED, "mergeref-2", source="merge_request_event"),
+        _pipeline(PipelineStatus.FAILED, "branch-4", source="push"),
+        _pipeline(PipelineStatus.SUCCESS, "mergeref-1", source="merge_request_event"),
+        _pipeline(PipelineStatus.FAILED, "branch-3", source="push"),
+        _pipeline(PipelineStatus.FAILED, "branch-2", source="external"),
+        _pipeline(PipelineStatus.FAILED, "branch-1", source="external"),
+        _pipeline(PipelineStatus.FAILED, "branch-0", source="external"),
+    ]
+
+    run_error_healthcheck(
+        dry_run=False,
+        gl=mocked_gl,
+        project_merge_requests=[mr],
+        consecutive_failure_limit=3,
+        pipeline_cache={},
+    )
+
+    mocked_gl.add_label_to_merge_request.assert_not_called()
+    mocked_gl.remove_label.assert_not_called()
+
+
+def test_pipeline_error_removed_on_jenkins_recovery_omm_active(
+    project: Project,
+) -> None:
+    """On an OMM-active repo the label is removed once the 3 most recent
+    Jenkins-verdict SHAs are green, while a fresh external run is still
+    in flight and native rows carry no signal."""
+    mr = _make_healthcheck_mr(labels=["lgtm", "pipeline-error"])
+    mocked_gl = create_autospec(GitLabApi)
+    mocked_gl.project = project
+    mocked_gl.get_merge_request_pipelines.return_value = [
+        _pipeline(PipelineStatus.RUNNING, "branch-3", source="external"),
+        _pipeline(PipelineStatus.SUCCESS, "mergeref-2", source="merge_request_event"),
+        _pipeline(PipelineStatus.SKIPPED, "mergeref-1", source="merge_request_event"),
+        _pipeline(PipelineStatus.SUCCESS, "branch-2", source="external"),
+        _pipeline(PipelineStatus.SUCCESS, "branch-1", source="external"),
+        _pipeline(PipelineStatus.SUCCESS, "branch-0", source="external"),
+    ]
+
+    run_error_healthcheck(
+        dry_run=False,
+        gl=mocked_gl,
+        project_merge_requests=[mr],
+        consecutive_failure_limit=3,
+        pipeline_cache={},
+        multi_merge=True,
+    )
+
+    mocked_gl.remove_label.assert_called_once_with(mr, "pipeline-error")
+    mocked_gl.add_label_to_merge_request.assert_not_called()
+
+
+def test_pipeline_error_deferred_without_external_rows_omm_active(
+    project: Project,
+) -> None:
+    """No external rows in the window: the raw streak would look green
+    and remove the label -- instead judgment is deferred and the label
+    stays until a Jenkins verdict exists."""
+    mr = _make_healthcheck_mr(labels=["lgtm", "pipeline-error"])
+    mocked_gl = create_autospec(GitLabApi)
+    mocked_gl.project = project
+    mocked_gl.get_merge_request_pipelines.return_value = [
+        _pipeline(PipelineStatus.SUCCESS, "mergeref-2", source="merge_request_event"),
+        _pipeline(PipelineStatus.SUCCESS, "mergeref-1", source="merge_request_event"),
+    ]
+
+    run_error_healthcheck(
+        dry_run=False,
+        gl=mocked_gl,
+        project_merge_requests=[mr],
+        consecutive_failure_limit=3,
+        pipeline_cache={},
+        multi_merge=True,
+    )
+
+    mocked_gl.add_label_to_merge_request.assert_not_called()
+    mocked_gl.remove_label.assert_not_called()
+
+
+def _make_merge_error_recovery_mr() -> tuple[Mock, Mock]:
+    """An MR labeled merge-error with a note posted after the label."""
+    mr = _make_healthcheck_mr(labels=["lgtm", "merge-error"])
+    label_event = create_autospec(ProjectMergeRequestResourceLabelEvent)
+    label_event.action = "add"
+    label_event.label = {"name": "merge-error"}
+    label_event.created_at = "2025-06-01T12:00:00.0Z"
+
+    note = Mock()
+    note.created_at = "2025-06-01T13:00:00.0Z"
+    mr.notes = create_autospec(ProjectMergeRequestNoteManager)
+    mr.notes.list.return_value = [note]
+    return mr, label_event
+
+
+def test_merge_error_recovered_when_external_window_empty_omm_active(
+    project: Project,
+) -> None:
+    """merge-error note recovery is not skipped when the deferred streak
+    sees no external row at all (only native rows): the pipeline-error
+    judgment defers, the note check still removes merge-error."""
+    mr, label_event = _make_merge_error_recovery_mr()
+    mocked_gl = create_autospec(GitLabApi)
+    mocked_gl.project = project
+    mocked_gl.get_merge_request_label_events.return_value = [label_event]
+    mocked_gl.get_merge_request_pipelines.return_value = [
+        _pipeline(PipelineStatus.SUCCESS, "mergeref-2", source="merge_request_event"),
+        _pipeline(PipelineStatus.FAILED, "mergeref-1", source="merge_request_event"),
+    ]
+
+    run_error_healthcheck(
+        dry_run=False,
+        gl=mocked_gl,
+        project_merge_requests=[mr],
+        consecutive_failure_limit=3,
+        pipeline_cache={},
+        multi_merge=True,
+    )
+
+    mocked_gl.remove_label.assert_called_once_with(mr, "merge-error")
+    mocked_gl.add_label_to_merge_request.assert_not_called()
+
+
+def test_merge_error_recovered_when_external_rows_still_running_omm_active(
+    project: Project,
+) -> None:
+    """Same with external rows that have no terminal status yet: a native
+    failure must not reach the streak, and the note check still runs."""
+    mr, label_event = _make_merge_error_recovery_mr()
+    mocked_gl = create_autospec(GitLabApi)
+    mocked_gl.project = project
+    mocked_gl.get_merge_request_label_events.return_value = [label_event]
+    mocked_gl.get_merge_request_pipelines.return_value = [
+        _pipeline(PipelineStatus.RUNNING, "branch-1", source="external"),
+        _pipeline(PipelineStatus.FAILED, "mergeref-1", source="merge_request_event"),
+    ]
+
+    run_error_healthcheck(
+        dry_run=False,
+        gl=mocked_gl,
+        project_merge_requests=[mr],
+        consecutive_failure_limit=3,
+        pipeline_cache={},
+        multi_merge=True,
+    )
+
+    mocked_gl.remove_label.assert_called_once_with(mr, "merge-error")
+    mocked_gl.add_label_to_merge_request.assert_not_called()
+
+
 def test_merge_error_label_not_removed_without_new_notes(
     project: Project,
 ) -> None:
