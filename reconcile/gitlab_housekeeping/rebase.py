@@ -130,14 +130,11 @@ def _should_skip_for_running_pipeline(pipelines: list, wait_for_pipeline: bool) 
 def _sha_holds_rebase_slot(pipelines: list[ProjectMergeRequestPipeline]) -> bool:
     """True when the newest row's sha still occupies a rebase slot.
 
-    The sha holds a slot while any of its pipelines is in flight, or when
-    its decided status is running/pending/success - green and waiting to
-    merge. Worst status alone is not enough: an older terminal row
-    (manual, canceled, failed) at the same sha must not mask a newest row
-    that is still running (APPSRE-15816 sibling site). A concluded failure
-    holds no slot - that is the green-masks-red fix - and push-shell rows
-    at pipelines[0], not pre-filtered here, keep their pre-fix accounting
-    via the ``or`` fallback.
+    The cap limits CI concurrency, so only in-flight rows hold a slot: a
+    terminal SUCCESS is a car waiting on merge tempo -- the merge path's
+    concern, not the rebase path's (APPSRE-15879) -- and a concluded
+    failure holds no slot either. Push-shell rows at pipelines[0], not
+    pre-filtered here, fall back to their own status.
     """
     if not pipelines:
         return False
@@ -151,7 +148,6 @@ def _sha_holds_rebase_slot(pipelines: list[ProjectMergeRequestPipeline]) -> bool
     return (usable_sha_status(pipelines, newest_sha) or pipelines[0].status) in {
         PipelineStatus.RUNNING,
         PipelineStatus.PENDING,
-        PipelineStatus.SUCCESS,
     }
 
 
@@ -218,10 +214,11 @@ def _rebase_merge_requests_active_cap(
             if _try_rebase(dry_run, gl, mr):
                 rebases += 1
         else:
-            logging.info([
+            # Continue, not break: below-boundary cars stay visible
+            # instead of being silently starved (APPSRE-15879).
+            logging.debug([
                 "rebase",
                 gl.project.name,
                 mr.iid,
                 f"rebase limit reached ({already_active + rebases} active/in-flight, limit {rebase_limit}). will try next time",
             ])
-            break

@@ -42,6 +42,7 @@ dependencies = [
     "pyjwt~=2.7",
     "pyOpenSSL~=26.2",
     "python-gitlab==6.5.0",
+    "python-hcl2==8.2.0",
     "requests-oauthlib~=2.0",
     "requests~=2.32",
     "rich==15.0.0",
@@ -117,7 +118,7 @@ repository = "https://github.com/app-sre/qontract-reconcile"
 documentation = "https://github.com/app-sre/qontract-reconcile"
 
 [tool.uv]
-required-version = ">=0.13.7"
+required-version = ">=0.13.14"
 
 [tool.uv.sources]
 qontract-api = { workspace = true }

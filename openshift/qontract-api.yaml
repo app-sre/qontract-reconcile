@@ -115,12 +115,10 @@ objects:
               ports:
                 - containerPort: ${{QAPI_APP_PORT}}
               lifecycle:
+                # The native sleep handler needs Kubernetes 1.30+ (OpenShift 4.17+).
                 preStop:
-                  exec:
-                    command:
-                      - sh
-                      - "-c"
-                      - sleep 5
+                  sleep:
+                    seconds: 5
               readinessProbe:
                 httpGet:
                   path: /health/ready
@@ -145,8 +143,12 @@ objects:
                   memory: ${{QAPI_API_MEMORY_REQUESTS}}
                 limits:
                   memory: ${{QAPI_API_MEMORY_LIMITS}}
-            # OPA sidecar for parameter-level authorization
+          initContainers:
+            # Native sidecars are enabled by default on OpenShift 4.16+ (Kubernetes 1.29+).
+            # The API starts after OPA's startup probe succeeds. On shutdown,
+            # Kubernetes keeps OPA running until the API exits.
             - name: opa
+              restartPolicy: Always
               image: "${OPA_IMAGE}:${OPA_IMAGE_TAG}@${OPA_IMAGE_DIGEST}"
               args:
                 - run
@@ -155,6 +157,7 @@ objects:
                 - --log-level=info
                 - --disable-telemetry
                 - --addr=127.0.0.1:8181
+                - --diagnostic-addr=0.0.0.0:8282
                 - --set=decision_logs.console=true
                 - --watch
                 - /authz
@@ -162,46 +165,32 @@ objects:
               ports:
                 - name: opa
                   containerPort: 8181
-              lifecycle:
-                preStop:
-                  exec:
-                    command:
-                      - sh
-                      - "-c"
-                      - sleep 2
-              # httpGet/tcpSocket probes can't reach a loopback-only port from
-              # the kubelet (outside the pod's network namespace), so probes
-              # exec curl from inside the container instead.
+                - name: opa-diag
+                  containerPort: 8282
+              # The policy API stays loopback-only (127.0.0.1:8181). The kubelet
+              # can't reach that from outside the pod's network namespace, so
+              # probes use OPA's read-only diagnostic listener instead, which
+              # serves only /health and /metrics. Avoid exec probes here: on
+              # FIPS-enabled nodes, some runc builds can't exec into containers
+              # whose image lacks a compatible OpenSSL 3, so the probe errors.
               livenessProbe:
-                exec:
-                  command:
-                    - curl
-                    - -sf
-                    - --max-time
-                    - "4"
-                    - http://127.0.0.1:8181/health
+                httpGet:
+                  path: /health
+                  port: opa-diag
                 initialDelaySeconds: 5
                 periodSeconds: 60
                 timeoutSeconds: 5
               readinessProbe:
-                exec:
-                  command:
-                    - curl
-                    - -sf
-                    - --max-time
-                    - "4"
-                    - http://127.0.0.1:8181/health?bundle=true
+                httpGet:
+                  path: /health?bundle=true
+                  port: opa-diag
                 initialDelaySeconds: 5
                 periodSeconds: 10
                 timeoutSeconds: 5
               startupProbe:
-                exec:
-                  command:
-                    - curl
-                    - -sf
-                    - --max-time
-                    - "4"
-                    - http://127.0.0.1:8181/health
+                httpGet:
+                  path: /health
+                  port: opa-diag
                 initialDelaySeconds: 1
                 periodSeconds: 5
                 timeoutSeconds: 5
@@ -327,18 +316,19 @@ objects:
               readinessProbe:
                 httpGet:
                   path: /health/ready
-                  port: ${{QAPI_APP_PORT}}
+                  port: ${{QAPI_SUBSCRIBER_METRICS_PORT}}
                 periodSeconds: 60
-                timeoutSeconds: 5
+                # Allow time to return the response after the 5-second Redis ping.
+                timeoutSeconds: 6
               livenessProbe:
                 httpGet:
                   path: /health/live
-                  port: ${{QAPI_APP_PORT}}
+                  port: ${{QAPI_SUBSCRIBER_METRICS_PORT}}
                 periodSeconds: 15
                 timeoutSeconds: 5
               startupProbe:
                 tcpSocket:
-                  port: ${{QAPI_APP_PORT}}
+                  port: ${{QAPI_SUBSCRIBER_METRICS_PORT}}
                 initialDelaySeconds: 5
                 periodSeconds: 5
                 timeoutSeconds: 5
