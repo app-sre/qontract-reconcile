@@ -595,4 +595,5 @@ def run(dry_run: bool, wait_for_pipeline: bool) -> None:
                     wait_for_pipeline=wait_for_pipeline,
                     users_allowed_to_label=users_allowed_to_label,
                     strategy=rebase_strategy,
+                    multi_merge=multi_merge,
                 )

@@ -586,6 +586,7 @@ def _call_rebase(
     wait_for_pipeline: bool = False,
     strategy: RebaseStrategy = RebaseStrategy.ACTIVE_CAP,
     fresh_mrs: dict[int, Mock] | None = None,
+    multi_merge: bool = False,
 ) -> None:
     """Invoke rebase_merge_requests with standard patches.
 
@@ -626,6 +627,7 @@ def _call_rebase(
         pipeline_timeout=pipeline_timeout,
         wait_for_pipeline=wait_for_pipeline,
         strategy=strategy,
+        multi_merge=multi_merge,
     )
 
 
@@ -1199,6 +1201,177 @@ def test_rebase_strategies_pass_skip_unmergeable_false(
     )
 
     assert mocked_get_merge_requests.call_args.kwargs.get("skip_unmergeable") is False
+
+
+@pytest.mark.parametrize("ahead_status", ["running", "success"])
+def test_rebase_multi_merge_defers_non_omm_behind_active_or_green_external(
+    mocker: MockerFixture, gitlab_api: Mock, state: Mock, ahead_status: str
+) -> None:
+    """On multi_merge repos, a 0-tenant MR defers rebase behind a higher-priority
+    MR whose authoritative external CI is running or green, while OMM-eligible
+    tenant MRs still fill remaining rebase slots."""
+    ext_pipe = create_autospec(
+        ProjectMergeRequestPipeline,
+        status=ahead_status,
+        sha="sha-ahead",
+        source="external",
+    )
+    mr_ahead = _make_rebase_mr(1, labels=["tenant-insights"])
+    mr_zero_tenant = _make_rebase_mr(2, labels=["self-serviceable"])
+    mr_other_tenant = _make_rebase_mr(3, labels=["tenant-ocm"])
+
+    _call_rebase(
+        mocker,
+        gitlab_api,
+        state,
+        [mr_ahead, mr_zero_tenant, mr_other_tenant],
+        rebase_limit=5,
+        rebased_iids={1},
+        pipelines={1: [ext_pipe]},
+        strategy=RebaseStrategy.ACTIVE_CAP_MULTI_MERGE,
+        multi_merge=True,
+    )
+
+    assert mr_ahead.rebase.call_count == 0
+    assert mr_zero_tenant.rebase.call_count == 0
+    assert mr_other_tenant.rebase.call_count == 1
+
+
+def test_rebase_multi_merge_defers_non_omm_behind_newly_rebased_higher_priority(
+    mocker: MockerFixture, gitlab_api: Mock, state: Mock
+) -> None:
+    """A 0-tenant MR defers rebase when a higher-priority MR is rebased in the
+    same cycle, while OMM-eligible tenant MRs still rebase concurrently."""
+    mr_high = _make_rebase_mr(1, labels=["tenant-insights"])
+    mr_zero_tenant = _make_rebase_mr(2, labels=["self-serviceable"])
+    mr_other_tenant = _make_rebase_mr(3, labels=["tenant-ocm"])
+
+    _call_rebase(
+        mocker,
+        gitlab_api,
+        state,
+        [mr_high, mr_zero_tenant, mr_other_tenant],
+        rebase_limit=5,
+        strategy=RebaseStrategy.ACTIVE_CAP_MULTI_MERGE,
+        multi_merge=True,
+    )
+
+    assert mr_high.rebase.call_count == 1
+    assert mr_zero_tenant.rebase.call_count == 0
+    assert mr_other_tenant.rebase.call_count == 1
+
+
+def test_rebase_multi_merge_allows_non_omm_at_front_with_active_lower_priority_behind(
+    mocker: MockerFixture, gitlab_api: Mock, state: Mock
+) -> None:
+    """A 0-tenant MR at the head of the queue rebases even if a lower-priority
+    MR behind it is already running, while a second 0-tenant MR behind it defers."""
+    running_ext = create_autospec(
+        ProjectMergeRequestPipeline,
+        status="running",
+        sha="sha-low",
+        source="external",
+    )
+    mr_front_zero = _make_rebase_mr(1, labels=["self-serviceable"])
+    mr_lower_active = _make_rebase_mr(2, labels=["tenant-insights"])
+    mr_back_zero = _make_rebase_mr(3, labels=["self-serviceable"])
+
+    _call_rebase(
+        mocker,
+        gitlab_api,
+        state,
+        [mr_front_zero, mr_lower_active, mr_back_zero],
+        rebase_limit=5,
+        rebased_iids={2},
+        pipelines={2: [running_ext]},
+        strategy=RebaseStrategy.ACTIVE_CAP_MULTI_MERGE,
+        multi_merge=True,
+    )
+
+    assert mr_front_zero.rebase.call_count == 1
+    assert mr_lower_active.rebase.call_count == 0
+    assert mr_back_zero.rebase.call_count == 0
+
+
+def test_rebase_multi_merge_does_not_starve_non_omm_behind_failed_external_with_shadow_green(
+    mocker: MockerFixture, gitlab_api: Mock, state: Mock
+) -> None:
+    """A green shadow merge_request_event pipeline on a Jenkins-failed MR must
+    not block a 0-tenant MR behind it (APPSRE-15890 consistency)."""
+    shadow_green = create_autospec(
+        ProjectMergeRequestPipeline,
+        status="success",
+        sha="sha-merge-ref",
+        source="merge_request_event",
+    )
+    jenkins_failed = create_autospec(
+        ProjectMergeRequestPipeline,
+        status="failed",
+        sha="sha-branch",
+        source="external",
+    )
+    mr_failed = _make_rebase_mr(1, labels=["tenant-insights"])
+    mr_zero_tenant = _make_rebase_mr(2, labels=["self-serviceable"])
+
+    _call_rebase(
+        mocker,
+        gitlab_api,
+        state,
+        [mr_failed, mr_zero_tenant],
+        rebase_limit=5,
+        rebased_iids={1},
+        pipelines={1: [shadow_green, jenkins_failed]},
+        strategy=RebaseStrategy.ACTIVE_CAP_MULTI_MERGE,
+        multi_merge=True,
+    )
+
+    assert mr_failed.rebase.call_count == 0
+    assert mr_zero_tenant.rebase.call_count == 1
+
+
+def test_rebase_multi_merge_defers_non_omm_while_omm_pending_draining(
+    mocker: MockerFixture, gitlab_api: Mock, state: Mock
+) -> None:
+    """Even a 0-tenant MR at index 0 defers rebase while an omm-pending member
+    (already skip-ci rebased with no active pipelines) is draining ahead of serial merges."""
+    mr_front_zero = _make_rebase_mr(1, labels=["self-serviceable"])
+    mr_omm_member = _make_rebase_mr(2, labels=["tenant-insights", OMM_PENDING])
+
+    _call_rebase(
+        mocker,
+        gitlab_api,
+        state,
+        [mr_front_zero, mr_omm_member],
+        rebase_limit=5,
+        rebased_iids={2},
+        pipelines={2: []},
+        strategy=RebaseStrategy.ACTIVE_CAP_MULTI_MERGE,
+        multi_merge=True,
+    )
+
+    assert mr_front_zero.rebase.call_count == 0
+    assert mr_omm_member.rebase.call_count == 0
+
+
+def test_rebase_non_multi_merge_repo_keeps_concurrent_rebases_without_tenant_labels(
+    mocker: MockerFixture, gitlab_api: Mock, state: Mock
+) -> None:
+    """Repos without multi_merge are untouched even when MRs carry no tenant-* labels."""
+    mr_1 = _make_rebase_mr(1, labels=[])
+    mr_2 = _make_rebase_mr(2, labels=[])
+
+    _call_rebase(
+        mocker,
+        gitlab_api,
+        state,
+        [mr_1, mr_2],
+        rebase_limit=2,
+        strategy=RebaseStrategy.ACTIVE_CAP_MULTI_MERGE,
+        multi_merge=False,
+    )
+
+    assert mr_1.rebase.call_count == 1
+    assert mr_2.rebase.call_count == 1
 
 
 # --- get_rebase_strategy tests ---
