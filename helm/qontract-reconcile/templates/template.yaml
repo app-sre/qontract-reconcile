@@ -6,6 +6,7 @@ metadata:
 objects:
 {{- range $i, $integration := .Values.integrations }}
 {{- $logs := $integration.logs | default dict -}}
+{{- $notifications := or $logs.slack $logs.googleChat $logs.slackErrorFilter -}}
 {{- range $shard := $integration.shard_specs }}
 - apiVersion: apps/v1
   {{- if $integration.cache }}
@@ -58,7 +59,9 @@ objects:
           labelSelector:
             matchLabels:
               component: qontract-reconcile
+        {{- if or $integration.internalCertificates $notifications }}
         initContainers:
+        {{- end }}
         {{- if $integration.internalCertificates }}
         - name: internal-certificates
           image: ${INTERNAL_CERTIFICATES_IMAGE}:${INTERNAL_CERTIFICATES_IMAGE_TAG}
@@ -77,6 +80,7 @@ objects:
             limits:
               memory: 20Mi
         {{- end }}
+        {{- if $notifications }}
         - name: config
           image: ${BUSYBOX_IMAGE}:${BUSYBOX_IMAGE_TAG}@${BUSYBOX_IMAGE_DIGEST}
           imagePullPolicy: ${BUSYBOX_IMAGE_PULL_POLICY}
@@ -98,13 +102,6 @@ objects:
               secretKeyRef:
                 key: slack.triggers_url
                 name: app-interface
-          {{- if $logs.slackErrorFilter }}
-          - name: SLACK_ERRORS_ONLY_WEBHOOK_URL
-            valueFrom:
-              secretKeyRef:
-                key: slack.errors_only_webhook_url
-                name: app-interface
-          {{- end }}
           {{- if $integration.trigger }}
           - name: SLACK_CHANNEL
             value: ${SLACK_CHANNEL_TRIGGER}
@@ -112,12 +109,19 @@ objects:
           - name: SLACK_CHANNEL
             value: ${SLACK_CHANNEL}
           {{- end }}
+          {{- end }}
+          {{- if or $logs.slack $logs.slackErrorFilter }}
           - name: SLACK_ICON_EMOJI
             value: ${SLACK_ICON_EMOJI}
+          {{- end }}
           {{- if $logs.slackErrorFilter }}
+          - name: SLACK_ERRORS_ONLY_WEBHOOK_URL
+            valueFrom:
+              secretKeyRef:
+                key: slack.errors_only_webhook_url
+                name: app-interface
           - name: SLACK_RECONCILE_ERR_CHANNEL_NAME
             value: ${SLACK_RECONCILE_ERR_CHANNEL_NAME}
-          {{- end }}
           {{- end }}
           {{- if $logs.googleChat }}
 
@@ -163,11 +167,6 @@ objects:
               fieldRef:
                 fieldPath: metadata.name
           {{- end }}
-          - name: LOG_GROUP_NAME
-            valueFrom:
-              secretKeyRef:
-                name: ${CLOUDWATCH_SECRET}
-                key: log_group_name
           command: ["/bin/sh", "-c"]
           args:
           - |
@@ -244,12 +243,6 @@ objects:
                 message "\`\`\`[{{ $integration.name }}] %s\`\`\`"
               </store>
               {{- end }}
-              <store>
-                @type cloudwatch_logs
-                log_group_name ${LOG_GROUP_NAME}
-                log_stream_name {{ $integration.name }}
-                auto_create_stream true
-              </store>
               {{- if $logs.googleChat }}
               # only ship errors to Google Chat
               <store>
@@ -333,6 +326,7 @@ objects:
           volumeMounts:
           - name: fluentd-config
             mountPath: /fluentd/etc/
+        {{- end }}
         containers:
         - name: int
           {{- if and ($shard.shard_spec_overrides) ($shard.shard_spec_overrides.imageRef) }}
@@ -346,11 +340,7 @@ objects:
             - name: http
               containerPort: 9090
           env:
-          {{- if $logs.googleChat }}
-          - name: PREFIX_LOG_LEVEL
-            value: "true"
-          {{- end }}
-          {{- if eq $.Values.gov_slack "true" }}
+          {{- if or $logs.googleChat $logs.slackErrorFilter (eq $.Values.gov_slack "true") }}
           - name: PREFIX_LOG_LEVEL
             value: "true"
           {{- end }}
@@ -402,8 +392,10 @@ objects:
               configMapKeyRef:
                 name: app-interface
                 key: SENTRY_DSN
+          {{- if $notifications }}
           - name: LOG_FILE
             value: "${LOG_FILE}"
+          {{- end }}
           {{- if $integration.state }}
           - name: APP_INTERFACE_STATE_BUCKET
             valueFrom:
@@ -480,8 +472,6 @@ objects:
             value: "${FLUENTD_IMAGE_DIGEST}"
           - name: FLUENTD_IMAGE_PULL_POLICY
             value: "${FLUENTD_IMAGE_PULL_POLICY}"
-          - name: CLOUDWATCH_SECRET
-            value: "${CLOUDWATCH_SECRET}"
           - name: INTERNAL_CERTIFICATES_IMAGE
             value: "${INTERNAL_CERTIFICATES_IMAGE}"
           - name: INTERNAL_CERTIFICATES_IMAGE_TAG
@@ -559,8 +549,10 @@ objects:
           - name: internal-certificates
             mountPath: /etc/pki/
           {{- end }}
+          {{- if $notifications }}
           - name: logs
             mountPath: /fluentd/log/
+          {{- end }}
           - name: qontract-reconcile-sa-token
             mountPath: ${KUBE_SA_TOKEN_MOUNT_PATH}
           {{- if $integration.state }}
@@ -570,25 +562,10 @@ objects:
             mountPath: /var/run/secrets/openshift/serviceaccount
             readOnly: true
           {{- end }}
+        {{- if $notifications }}
         - name: fluentd
           image: ${FLUENTD_IMAGE}:${FLUENTD_IMAGE_TAG}@${FLUENTD_IMAGE_DIGEST}
           imagePullPolicy: ${FLUENTD_IMAGE_PULL_POLICY}
-          env:
-          - name: AWS_REGION
-            valueFrom:
-              secretKeyRef:
-                name: ${CLOUDWATCH_SECRET}
-                key: aws_region
-          - name: AWS_ACCESS_KEY_ID
-            valueFrom:
-              secretKeyRef:
-                name: ${CLOUDWATCH_SECRET}
-                key: aws_access_key_id
-          - name: AWS_SECRET_ACCESS_KEY
-            valueFrom:
-              secretKeyRef:
-                name: ${CLOUDWATCH_SECRET}
-                key: aws_secret_access_key
           {{- if $integration.fluentdResources }}
           resources:
             {{- if $integration.fluentdResources.limits }}
@@ -622,14 +599,11 @@ objects:
             mountPath: /fluentd/log/
           - name: fluentd-config
             mountPath: /fluentd/etc/
-          {{- if $logs.googleChat }}
+          {{- if or $logs.googleChat (eq $.Values.gov_slack "true") }}
           - name: buffer
             mountPath: /fluentd/buffer
           {{- end }}
-          {{- if eq $.Values.gov_slack "true" }}
-          - name: buffer
-            mountPath: /fluentd/buffer
-          {{- end }}
+        {{- end }}
         volumes:
         - name: qontract-reconcile-sa-token
           projected:
@@ -654,17 +628,15 @@ objects:
         - name: qontract-reconcile-toml
           secret:
             secretName: ${QONTRACT_RECONCILE_TOML_SECRET_NAME}
+        {{- if $notifications }}
         - name: logs
           emptyDir: {}
         - name: fluentd-config
           emptyDir: {}
+        {{- end }}
         - name: tmp-dir
           emptyDir: { }
-        {{- if $logs.googleChat }}
-        - name: buffer
-          emptyDir: {}
-        {{- end }}
-        {{- if eq $.Values.gov_slack "true" }}
+        {{- if and $notifications (or $logs.googleChat (eq $.Values.gov_slack "true")) }}
         - name: buffer
           emptyDir: {}
         {{- end }}
@@ -889,8 +861,6 @@ parameters:
   value: ":bust_in_silhouette:"
 - name: GITHUB_API
   value: 'http://github-mirror.github-mirror-stage.svc.cluster.local'
-- name: CLOUDWATCH_SECRET
-  value: app-interface-cloudwatch
 - name: SENTRY_DSN
   value: ""
 - name: SLOW_OC_RECONCILE_THRESHOLD
