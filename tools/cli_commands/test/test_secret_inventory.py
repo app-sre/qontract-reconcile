@@ -215,7 +215,7 @@ def _sample_raw_gql_data() -> dict[str, Any]:
                 "delete": False,
                 "managedExternalResources": True,
                 "cluster": {"name": "backplanep05ue1"},
-                "environment": {"name": "production"},
+                "environment": {"name": "production", "servicePhase": "prod"},
                 "app": {
                     "name": "backplane",
                     "appCode": "APP-BP01",
@@ -553,7 +553,7 @@ def test_er_spec_respects_managed_flag_and_supports_cloudflare_and_default_name(
         "delete": False,
         "managedExternalResources": False,
         "cluster": {"name": "backplanep05ue1"},
-        "environment": {"name": "production"},
+        "environment": {"name": "production", "servicePhase": "prod"},
         "app": {
             "name": "other",
             "appCode": "APP-OT01",
@@ -694,7 +694,7 @@ def test_shared_blast_radius_section_and_all_human_writers() -> None:
         "delete": False,
         "managedExternalResources": False,
         "cluster": {"name": "appsrep09ue1"},
-        "environment": {"name": "production"},
+        "environment": {"name": "production", "servicePhase": "prod"},
         "app": {
             "name": "other-app",
             "appCode": "APP-OT01",
@@ -729,9 +729,100 @@ def test_shared_blast_radius_section_and_all_human_writers() -> None:
     md = render_markdown_report(records, vault_instance="https://vault.devshift.net")
     assert "## Top Shared Secrets (Blast Radius)" in md
     assert re.search(
-        r"\|\s*`app-sre/creds/sast`\s*\|\s*kv-v1\s*\|\s*app-sre\s*\|\s*2\s*\|\s*2\s*\|\s*`unknown`\s*\|",
+        r"\|\s*`app-sre/creds/sast`\s*\|\s*kv-v1\s*\|\s*`prod-only`\s*\|\s*app-sre\s*\|\s*2\s*\|\s*2\s*\|\s*2\s*\|\s*`unknown`\s*\|",
         md,
     )
+
+
+def test_environment_scope_cluster_blast_radius_and_service_scorecard() -> None:
+    raw = _sample_raw_gql_data()
+    # Add a stage namespace on a second cluster consuming both a prod secret
+    # (creating a prod+non-prod secret) and a stage-only secret (non-prod).
+    raw["namespaces"].append({
+        "name": "billing-stage",
+        "path": "/services/billing/namespaces/billing-stage.yml",
+        "delete": False,
+        "managedExternalResources": False,
+        "cluster": {"name": "appsres09ue1"},
+        "environment": {"name": "atlas-stage", "servicePhase": "stage"},
+        "app": {
+            "name": "billing",
+            "appCode": "APP-BL01",
+            "serviceOwners": [
+                {"name": "Billing Owners", "email": "billing@example.com"},
+            ],
+            "escalationPolicy": {"name": "billing-esc"},
+        },
+        "openshiftResources": [
+            {
+                "provider": "vault-secret",
+                "path": "osd-sre/ims/ims-prod",
+                "version": 3,
+                "name": "ims-stage",
+                "type": "Opaque",
+                "annotations": None,
+                "labels": None,
+            },
+            {
+                "provider": "vault-secret",
+                "path": "osd-sre/ims/stage-only",
+                "version": 1,
+                "name": "stage-only",
+                "type": "Opaque",
+                "annotations": None,
+                "labels": None,
+            },
+        ],
+        "sharedResources": [],
+        "externalResources": [],
+    })
+
+    records = build_inventory(
+        _sample_gql_data(raw), vault_instance="https://vault.devshift.net"
+    )
+    by_path = {r.vault_path: r for r in records}
+
+    assert by_path["osd-sre/ims/ims-prod"].env_scope == "prod+non-prod"
+    assert by_path["osd-sre/ims/ims-prod"].clusters == (
+        "appsres09ue1",
+        "backplanep05ue1",
+    )
+    assert by_path["osd-sre/ims/stage-only"].env_scope == "non-prod"
+    assert by_path["app-sre/creds/sast"].env_scope == "prod-only"
+
+    rows = {row["vault_path"]: row for row in to_cli_rows(records)}
+    assert rows["osd-sre/ims/ims-prod"]["env_scope"] == "prod+non-prod"
+    assert rows["osd-sre/ims/ims-prod"]["cluster_count"] == "2"
+    assert rows["osd-sre/ims/stage-only"]["env_scope"] == "non-prod"
+    assert rows["osd-sre/ims/stage-only"]["cluster_count"] == "1"
+
+    md = render_markdown_report(records, vault_instance="https://vault.devshift.net")
+    assert "## Coverage by Environment Scope" in md
+    assert re.search(r"\|\s*Distinct clusters affected\s*\|\s*2\s*\|\s*-\s*\|", md)
+    assert re.search(
+        r"\|\s*`prod-only`\s*\|\s*3\s*\|\s*60\.0%\s*\|\s*1\s*\|\s*1\s*\|\s*3\s*\|",
+        md,
+    )
+    assert re.search(
+        r"\|\s*`prod\+non-prod`\s*\|\s*1\s*\|\s*20\.0%\s*\|\s*2\s*\|\s*2\s*\|\s*0\s*\|",
+        md,
+    )
+    assert re.search(
+        r"\|\s*`non-prod`\s*\|\s*1\s*\|\s*20\.0%\s*\|\s*1\s*\|\s*1\s*\|\s*0\s*\|",
+        md,
+    )
+
+    assert "## Service / AppCode Scorecard" in md
+    # backplane has 4 prod paths vs billing 0 prod paths -> backplane must appear first
+    bp_idx = md.index("`backplane`")
+    bl_idx = md.index("`billing`")
+    assert bp_idx < bl_idx
+    assert "APP-BP01" in md
+    assert "Backplane Team (bp@example.com)" in md
+    assert "bp-escalation" in md
+    assert "APP-BL01" in md
+    assert "Billing Owners (billing@example.com)" in md
+    assert "billing-esc" in md
 
 
 def test_markdown_escapes_pipe_characters() -> None:
@@ -1211,7 +1302,7 @@ def test_qontract_cli_get_secret_inventory_smoke(mocker: MockerFixture) -> None:
             "delete": False,
             "managedExternalResources": False,
             "cluster": {"name": "appsrep09ue1"},
-            "environment": {"name": "production"},
+            "environment": {"name": "production", "servicePhase": "prod"},
             "app": {
                 "name": f"extra-app-{idx}",
                 "appCode": f"APP-EX0{idx}",
