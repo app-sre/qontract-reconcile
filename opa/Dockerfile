@@ -2,7 +2,7 @@
 # openshift/qontract-api.yaml). Probes use OPA's diagnostic listener
 # (--diagnostic-addr) over HTTP, so they don't depend on a shell or curl
 # in this image.
-FROM registry.access.redhat.com/ubi10/ubi-minimal@sha256:c039ecb9ac9db2db85e78b332d66521f6ce401cf812006a27bc7827018eac4a2 AS base
+FROM registry.access.redhat.com/ubi10/ubi-minimal@sha256:029db6a61c7389158b92b24fd06664a8e3915bdf347bfcaf5603da12aad503e0 AS base
 COPY --from=openpolicyagent/opa:1.22.0-static@sha256:906bfc9904b2693733e7959d71773dd073e6c135cf06f26d955abe94603e82b3 /opa /opa
 
 ENV PATH=${PATH}:/ \
