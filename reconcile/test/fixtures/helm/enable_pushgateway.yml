@@ -86,7 +86,7 @@ objects:
               secret:
                 secretName: ${QONTRACT_RECONCILE_TOML_SECRET_NAME}
             - name: qontract-reconcile-sa-token
-              projected: 
+              projected:
                 sources:
                 - serviceAccountToken:
                     expirationSeconds: 1800
@@ -162,8 +162,6 @@ parameters:
   value: ":bust_in_silhouette:"
 - name: GITHUB_API
   value: 'http://github-mirror.github-mirror-stage.svc.cluster.local'
-- name: CLOUDWATCH_SECRET
-  value: app-interface-cloudwatch
 - name: SENTRY_DSN
   value: ""
 - name: SLOW_OC_RECONCILE_THRESHOLD
