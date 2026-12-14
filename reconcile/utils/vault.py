@@ -98,9 +98,12 @@ def _auth_transport_retry() -> Urllib3Retry:
         read=retries,
         status=retries,
         # sleeps: VAULT_AUTH_BACKOFF_BASE, then doubling, capped at
-        # VAULT_AUTH_BACKOFF_MAX (urllib3 scales by 2**(n-1) * factor)
+        # VAULT_AUTH_BACKOFF_MAX (urllib3 scales by 2**(n-1) * factor),
+        # with a jitter of up to half the first interval so concurrent
+        # pods don't retry in lockstep (thundering herd)
         backoff_factor=VAULT_AUTH_BACKOFF_BASE / 2,
         backoff_max=VAULT_AUTH_BACKOFF_MAX,
+        backoff_jitter=VAULT_AUTH_BACKOFF_BASE / 2,
         status_forcelist=_VAULT_RETRYABLE_STATUSES,
         # Vault login is a POST and urllib3 only retries allowlisted
         # methods; add POST so login gets the same transport retries.
@@ -210,9 +213,19 @@ class VaultClient:
         self._read_pinned_v2 = lru_cache(maxsize=2048)(self._fetch_all_v2)
 
         session = requests.Session()
-        adapter = HTTPAdapter(pool_maxsize=11, max_retries=_auth_transport_retry())
-        session.mount("https://", adapter)
-        session.mount("http://", adapter)
+        # The aggressive retry policy (status forcelist + POST allowlist)
+        # is only for the auth endpoints: a retry there is idempotent
+        # login. Everything else -- notably the KV v2 create/update POST
+        # -- gets a plain transport retry policy with no status retries,
+        # preserving the pre-adapter behavior for non-auth requests.
+        auth_adapter = HTTPAdapter(pool_maxsize=11, max_retries=_auth_transport_retry())
+        default_adapter = HTTPAdapter(
+            pool_maxsize=11,
+            max_retries=Urllib3Retry(total=3, connect=3, backoff_factor=0.5),
+        )
+        session.mount(f"{server.rstrip('/')}/v1/auth/", auth_adapter)
+        session.mount("https://", default_adapter)
+        session.mount("http://", default_adapter)
         self._client = hvac.Client(url=server, session=session)
         self._close_lock = threading.Lock()
         self._closed = False

@@ -20,6 +20,7 @@ from unittest.mock import (
 import hvac.exceptions
 import pytest
 import requests
+from urllib3.util.retry import Retry as Urllib3Retry
 
 from reconcile.utils import vault
 
@@ -542,8 +543,13 @@ class _FakeVaultServer:
     gets a 200 success body. Serves plain HTTP so tests exercise the
     real requests/urllib3/hvac stack, including the Retry policy."""
 
-    def __init__(self, login_plan: list[tuple[int, dict]]) -> None:
+    def __init__(
+        self,
+        login_plan: list[tuple[int, dict]],
+        kv_plan: list[tuple[int, dict]] | None = None,
+    ) -> None:
         self.login_requests = 0
+        self.kv_requests = 0
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -553,6 +559,9 @@ class _FakeVaultServer:
                     status, body = login_plan[
                         min(outer.login_requests - 1, len(login_plan) - 1)
                     ]
+                elif kv_plan is not None and "/data/" in self.path:
+                    outer.kv_requests += 1
+                    status, body = kv_plan[min(outer.kv_requests - 1, len(kv_plan) - 1)]
                 else:
                     status, body = 200, _LOOKUP_OK
                 payload = json.dumps(body).encode()
@@ -585,11 +594,13 @@ class _FakeVaultServer:
 
 @contextmanager
 def _fake_vault(
-    monkeypatch: pytest.MonkeyPatch, login_plan: list[tuple[int, dict]]
+    monkeypatch: pytest.MonkeyPatch,
+    login_plan: list[tuple[int, dict]],
+    kv_plan: list[tuple[int, dict]] | None = None,
 ) -> Generator[_FakeVaultServer]:
     _stub_urllib3_sleep(monkeypatch)
     monkeypatch.setattr(vault, "get_config", lambda: {"vault": {}})
-    server = _FakeVaultServer(login_plan)
+    server = _FakeVaultServer(login_plan, kv_plan)
     try:
         yield server
     finally:
@@ -696,6 +707,67 @@ def test_auth_fails_fast_on_permanent_statuses(
     assert server.login_requests == 1
 
 
+def test_auth_retries_are_scoped_to_the_auth_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The auth retry policy (status forcelist + POST allowlist) must
+    only be mounted on the server's /v1/auth/ prefix; both schemes and
+    any trailing slash form of the server URL get the default adapter
+    with the plain transport retry, so non-auth requests keep the
+    previous behavior."""
+    with _fake_vault(monkeypatch, [(200, _LOGIN_OK)]) as server:
+        for url in (server.url, server.url + "/"):
+            client = _approle_client(url)
+            adapters = client._client.session.adapters
+            assert set(adapters) == {
+                f"{server.url}/v1/auth/",
+                "https://",
+                "http://",
+            }
+            auth_retry = adapters[f"{server.url}/v1/auth/"].max_retries
+            assert isinstance(auth_retry, Urllib3Retry)
+            assert auth_retry.status_forcelist is not None
+            assert "POST" in auth_retry.allowed_methods
+            for scheme in ("https://", "http://"):
+                default_retry = adapters[scheme].max_retries
+                assert isinstance(default_retry, Urllib3Retry)
+                assert default_retry.total == 3
+                assert default_retry.connect == 3
+                assert default_retry.backoff_factor == 0.5
+                # no status retry: a 504 on a non-auth request must not
+                # be retried (status_forcelist normalizes to empty set)
+                assert default_retry.status is None
+                assert not default_retry.status_forcelist
+
+
+def test_kv2_write_504_is_not_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 504 from a KV v2 create/update POST must result in exactly one
+    request: the status forcelist and the POST allowlist live on the
+    auth-prefix adapter only, so a non-auth write fails straight
+    through. Login still retries per the auth policy."""
+    with _fake_vault(
+        monkeypatch,
+        [(504, {"errors": ["transient"]}), (200, _LOGIN_OK)],
+        kv_plan=[(504, {"errors": ["gateway timeout"]})],
+    ) as server:
+        client = _approle_client(server.url)
+        assert client._client.is_authenticated()
+        # login retried the first 504, so the auth policy is live
+        assert server.login_requests == 2
+
+        with (
+            patch.object(
+                client,
+                "_fetch_all_v2",
+                side_effect=vault.SecretVersionNotFoundError("not found"),
+            ),
+            pytest.raises(hvac.exceptions.VaultError),
+        ):
+            client._write_v2("kv/mysecret", {"key": "value"})
+
+    assert server.kv_requests == 1
+
+
 def test_transport_retry_policy() -> None:
     """The urllib3 Retry that owns transport retries is built strictly
     from the validated env settings: retry counts mean total requests
@@ -709,6 +781,10 @@ def test_transport_retry_policy() -> None:
     assert retry.allowed_methods is not None
     assert "POST" in retry.allowed_methods
     assert retry.backoff_max == vault.VAULT_AUTH_BACKOFF_MAX
+    assert retry.backoff_factor == vault.VAULT_AUTH_BACKOFF_BASE / 2
+    # jitter must be set explicitly: without it every pod follows the
+    # same deterministic retry schedule (thundering herd)
+    assert retry.backoff_jitter == vault.VAULT_AUTH_BACKOFF_BASE / 2
 
 
 _ENV_NAMES = (
