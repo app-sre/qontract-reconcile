@@ -727,6 +727,7 @@ def test_auth_retries_are_scoped_to_the_auth_prefix(
             auth_retry = adapters[f"{server.url}/v1/auth/"].max_retries
             assert isinstance(auth_retry, Urllib3Retry)
             assert auth_retry.status_forcelist is not None
+            assert auth_retry.allowed_methods is not None
             assert "POST" in auth_retry.allowed_methods
             for scheme in ("https://", "http://"):
                 default_retry = adapters[scheme].max_retries
