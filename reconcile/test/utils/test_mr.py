@@ -546,8 +546,9 @@ resourceTemplates:
   - namespace:
       $ref: /services/sre-capabilities/namespaces/sre-capabilities-stage.appsres09ue1.yml
     ref: master
-  - namespace:
-      $ref: /services/sre-capabilities/namespaces/sre-capabilities-prod.appsrep09ue1.yml
+  - name: sre-capabilities-production
+    namespace:
+      $ref: /services/sre-capabilities/namespaces/sre-capabilities-prod.renamed-cluster.yml
     ref: old-manager
 """
     gitlab_cli = MagicMock(spec=GitLabApi)

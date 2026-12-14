@@ -322,15 +322,14 @@ class PromoteQontractReconcileCommercial(_QontractPromotion):
             replace_text=self.commit_sha,
         )
 
-        # The sre-capabilities manager's targets are identified by namespace.
+        # Promote the named production manager. The staging manager tracks master.
         self._process_by(
             "json_path",
             gitlab_cli=gitlab_cli,
             path="data/services/sre-capabilities/cicd/saas.yaml",
             search_text=(
                 "$.resourceTemplates[?(@.name == 'qontract-manager')].targets"
-                "[?(@.namespace['$ref'] == "
-                "'/services/sre-capabilities/namespaces/sre-capabilities-prod.appsrep09ue1.yml')].ref"
+                "[?(@.name == 'sre-capabilities-production')].ref"
             ),
             replace_text=self.commit_sha,
         )
