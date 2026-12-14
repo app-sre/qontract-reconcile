@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import boto3
 import pytest
@@ -379,12 +379,12 @@ def test_build_client_defaults_to_boto3_default_pool() -> None:
 
     client = config.build_client()
 
-    # botocore's Config type does not declare max_pool_connections, hence
-    # getattr instead of attribute access (mypy attr-defined)
-    assert (
-        getattr(client.meta.config, "max_pool_connections")
-        == DEFAULT_THREAD_POOL_SIZE
-    )
+    # botocore's Config type does not declare max_pool_connections, so the
+    # attribute is asserted through Any: direct attribute access satisfies
+    # ruff B009, and Any suppresses mypy attr-defined without a
+    # warn_unused_ignores-sensitive type: ignore comment.
+    pool_config: Any = client.meta.config
+    assert pool_config.max_pool_connections == DEFAULT_THREAD_POOL_SIZE
 
 
 def test_state_get_aws_account_by_name() -> None:
