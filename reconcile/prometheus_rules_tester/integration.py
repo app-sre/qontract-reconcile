@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import contextlib
+import copy
 import json
 import logging
+import os
 import sys
+import tempfile
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any
 
@@ -20,6 +24,7 @@ from reconcile.utils import (
     gql,
     promtool,
 )
+from reconcile.utils.defer import defer
 from reconcile.utils.jinja2.utils import (
     Jinja2TemplateCache,
     process_extracurlyjinja2_template,
@@ -73,6 +78,11 @@ class Test(BaseModel):
     result: CommandExecutionResult | None = None
     promtool_version: str
     content_hash: str
+    # transient field for the promtool phases, not part of the
+    # content hash: the serialized rule spec file and the batched
+    # check result
+    rule_spec_file: str | None = None
+    check_result: CommandExecutionResult | None = None
 
 
 class RuleToFetch(BaseModel):
@@ -282,14 +292,76 @@ def check_rule_length(rule_length: int) -> CommandExecutionResult:
     return CommandExecutionResult(True, "")
 
 
+def _prepare_rule_spec_file(test: Test) -> None:
+    """Serialize the rule spec to a temporary file.
+
+    The file is shared by the batched check rules invocation and by all
+    test rules invocations for this rule, so the expensive yaml
+    serialization of the spec happens exactly once.
+    """
+    try:
+        with tempfile.NamedTemporaryFile(
+            delete=False, suffix=".yaml", mode="w", encoding="utf-8"
+        ) as fp:
+            yaml.dump(test.rule["spec"], fp)
+            test.rule_spec_file = fp.name
+    except Exception as e:
+        test.check_result = CommandExecutionResult(
+            False, f"Error serializing rule spec: {e}"
+        )
+        return
+
+    defer(lambda: _cleanup_rule_spec_file(test))
+
+
+def _cleanup_rule_spec_file(test: Test) -> None:
+    if test.rule_spec_file:
+        with contextlib.suppress(Exception):
+            os.unlink(test.rule_spec_file)
+
+
+def _batch_check_rules(representatives: list[Test], batch_size: int = 50) -> None:
+    """Runs promtool check rules in batched invocations.
+
+    The representatives are grouped by promtool version and their
+    prepared rule files are passed to a single invocation per batch. If
+    a batch fails, its members are re-checked individually, so every
+    test keeps an accurate per-rule error message.
+    """
+    by_version: dict[str, list[Test]] = defaultdict(list)
+    for test in representatives:
+        if test.check_result is not None:
+            # prepare step failed for this rule
+            continue
+        by_version[test.promtool_version].append(test)
+
+    for version, version_tests in by_version.items():
+        for chunk_start in range(0, len(version_tests), batch_size):
+            chunk = version_tests[chunk_start : chunk_start + batch_size]
+            batch_result = promtool.check_rules(
+                [t.rule_spec_file for t in chunk if t.rule_spec_file],
+                promtool_version=version,
+            )
+            if batch_result:
+                for t in chunk:
+                    t.check_result = batch_result
+            else:
+                # re-check the members of the failed batch individually
+                # to attribute the failure to the exact rules
+                for t in chunk:
+                    t.check_result = promtool.check_rules(
+                        [t.rule_spec_file] if t.rule_spec_file else [],
+                        promtool_version=version,
+                    )
+
+
 def run_test(test: Test, alerting_services: Iterable[str]) -> None:
     """Checks rules, run tests and stores the result in test.result"""
-    check_rule_result = promtool.check_rule(
-        test.rule["spec"], promtool_version=test.promtool_version
-    )
+    if test.check_result is None:
+        test.check_result = CommandExecutionResult(False, "rule check did not run")
     valid_services_result = check_valid_services(test.rule, alerting_services)
     rule_length_result = check_rule_length(test.rule_length)
-    test.result = check_rule_result and valid_services_result and rule_length_result
+    test.result = test.check_result and valid_services_result and rule_length_result
 
     if not test.result:
         return
@@ -297,13 +369,47 @@ def run_test(test: Test, alerting_services: Iterable[str]) -> None:
     if not test.tests:
         return
 
-    rule_files = {test.rule_path: test.rule["spec"]}
-    result = promtool.run_test(
-        [t.test for t in test.tests],
-        rule_files,
-        promtool_version=test.promtool_version,
+    # rewrite the rule_files entries of the test specs to point at the
+    # prepared rule spec file
+    rule_files = {test.rule_path: test.rule_spec_file} if test.rule_spec_file else {}
+    temp_test_files = []
+    try:
+        for t in test.tests:
+            temp_test_yaml_spec = copy.deepcopy(t.test)
+            new_rule_files = []
+            for rule_file in temp_test_yaml_spec["rule_files"]:
+                if rule_file not in rule_files:
+                    test.result = test.result and CommandExecutionResult(
+                        False, f"{rule_file} not in rule_files dict"
+                    )
+                    return
+
+                new_rule_files.append(rule_files[rule_file])
+
+            temp_test_yaml_spec["rule_files"] = new_rule_files
+            with tempfile.NamedTemporaryFile(
+                delete=False, suffix=".yaml", mode="w", encoding="utf-8"
+            ) as fp:
+                yaml.dump(temp_test_yaml_spec, fp)
+                temp_test_files.append(fp.name)
+    except Exception as e:
+        test.result = test.result and CommandExecutionResult(
+            False, f"Error building temp test files: {e}"
+        )
+        return
+
+    defer(lambda: _cleanup_files(temp_test_files))
+
+    result = promtool.run_test_files(
+        temp_test_files, promtool_version=test.promtool_version
     )
     test.result = test.result and result
+
+
+def _cleanup_files(paths: Iterable[str]) -> None:
+    for path in paths:
+        with contextlib.suppress(Exception):
+            os.unlink(path)
 
 
 def check_rules_and_tests(
@@ -325,6 +431,18 @@ def check_rules_and_tests(
         groups[test.content_hash].append(test)
 
     representatives = [group[0] for group in groups.values()]
+
+    # serialize every representative's rule spec to a temporary file
+    # (threaded, this is the expensive yaml work), then check all rules
+    # in batched promtool invocations. the prepared file is reused by
+    # the test invocations below, so each spec is serialized exactly
+    # once.
+    threaded.run(
+        func=_prepare_rule_spec_file,
+        iterable=representatives,
+        thread_pool_size=thread_pool_size,
+    )
+    _batch_check_rules(representatives)
 
     threaded.run(
         func=run_test,
