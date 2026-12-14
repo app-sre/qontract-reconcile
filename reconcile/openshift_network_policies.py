@@ -37,18 +37,31 @@ def desired_state_shard_config() -> DesiredStateShardConfig:
     )
 
 
+def get_candidate_namespaces(query_func: Callable) -> list[NamespaceV1]:
+    """Namespaces with network policy definitions, from a single GQL query.
+
+    Shared by run() (which applies the static and dynamic shard filters and
+    builds the desired resources) and early_exit_desired_state() (which only
+    projects and hashes them), so the early-exit snapshot and the real run
+    cannot drift apart."""
+    return [
+        ns
+        for ns in query(query_func=query_func).namespaces or []
+        if not ns.delete and ns.network_policies_allow
+    ]
+
+
 def early_exit_desired_state(*args: Any, **kwargs: Any) -> dict[str, Any]:
     """Desired state for early exit: the app interface network policy
-    definitions per cluster, derived from a single GQL query without any
-    additional requests. Used to detect early-exit eligibility and the
-    affected clusters (shards) in MR checks."""
+    definitions per cluster, derived from the same candidate-namespace
+    helper the real run uses, without any additional requests. Used to
+    detect early-exit eligibility and the affected clusters (shards) in
+    MR checks."""
     if not (query_func := kwargs.get("query_func")):
         query_func = gql.get_api().query
 
     state_for_clusters: dict[str, list[dict[str, Any]]] = {}
-    for ns in query(query_func=query_func).namespaces or []:
-        if ns.delete or not ns.network_policies_allow:
-            continue
+    for ns in get_candidate_namespaces(query_func):
         cluster_state = state_for_clusters.setdefault(ns.cluster.name, [])
         cluster_state.append({
             "namespace": ns.name,
@@ -58,7 +71,7 @@ def early_exit_desired_state(*args: Any, **kwargs: Any) -> dict[str, Any]:
                     "namespace": source.name,
                     "cluster": source.cluster.name,
                 }
-                for source in ns.network_policies_allow
+                for source in ns.network_policies_allow or []
             ],
         })
 
@@ -146,12 +159,8 @@ def run(
 
     cluster_names = set(cluster_name or ())
     namespaces = []
-    for namespace_info in query(gqlapi.query).namespaces or []:
+    for namespace_info in get_candidate_namespaces(gqlapi.query):
         if cluster_names and namespace_info.cluster.name not in cluster_names:
-            continue
-        if not namespace_info.network_policies_allow:
-            continue
-        if namespace_info.delete:
             continue
 
         shard_key = f"{namespace_info.cluster.name}/{namespace_info.name}"

@@ -41,12 +41,37 @@ from reconcile.utils.semver_helper import make_semver
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from reconcile.gql_definitions.common.app_interface_roles import RoleV1
+    from reconcile.gql_definitions.common.app_interface_roles import (
+        AccessV1,
+        RoleV1,
+    )
     from reconcile.utils.oc import OC_Map
     from reconcile.utils.openshift_resource import ResourceInventory
 
 QONTRACT_INTEGRATION_VERSION = make_semver(0, 3, 0)
 QONTRACT_INTEGRATION_MANAGED_TYPE = "RoleBinding.rbac.authorization.k8s.io"
+
+
+def _is_relevant_access(access: AccessV1) -> bool:
+    """Whether an access can produce a RoleBinding."""
+    return bool(
+        access.namespace
+        and is_valid_namespace(access.namespace)
+        and (access.role or access.cluster_role)
+    )
+
+
+def _get_role_candidates() -> list[RoleV1]:
+    """Unresolved app-interface roles with at least one RoleBinding-relevant
+    access. Shared by get_early_exit_desired_state() (which projects it) and
+    fetch_desired_state() (which resolves memberships on the full candidate
+    set before filtering generated bindings to allowed_clusters), so the
+    early-exit snapshot and the real run cannot drift apart."""
+    return [
+        role
+        for role in expiration.filter(get_app_interface_roles())
+        if any(_is_relevant_access(access) for access in role.access or [])
+    ]
 
 
 class OpenShiftRoleBindingsIntegrationParams(PydanticRunParams):
@@ -102,21 +127,18 @@ class OpenShiftRoleBindingsIntegration(
 
     def get_early_exit_desired_state(self) -> dict[str, Any]:
         """Desired state for early exit: the app-interface role
-        configuration per cluster, derived from a single GQL query without
-        resolving membership sources (no LDAP or other provider lookups).
-        The comparison-bundle check therefore decides on app-interface
-        configuration changes, not on membership-provider drift."""
-        roles: list[RoleV1] = expiration.filter(get_app_interface_roles())
+        configuration per cluster, derived from the same role candidate
+        helper the real run uses, without resolving membership sources
+        (no LDAP or other provider lookups). The comparison-bundle check
+        therefore decides on app-interface configuration changes, not on
+        membership-provider drift."""
         state_for_clusters: dict[str, list[dict[str, Any]]] = {}
-        for role in roles:
+        for role in _get_role_candidates():
             for access in role.access or []:
-                namespace = access.namespace
-                if not (
-                    namespace
-                    and is_valid_namespace(namespace)
-                    and (access.role or access.cluster_role)
-                ):
+                if not _is_relevant_access(access):
                     continue
+                namespace = access.namespace
+                assert namespace is not None
                 cluster_state = state_for_clusters.setdefault(
                     namespace.cluster.name, []
                 )
@@ -180,21 +202,10 @@ class OpenShiftRoleBindingsIntegration(
             return
         if ri is None:
             return
-        roles: list[RoleV1] = expiration.filter(get_app_interface_roles())
-        roles = [
-            role
-            for role in roles
-            if any(
-                access.namespace
-                and is_valid_namespace(access.namespace)
-                and (access.role or access.cluster_role)
-                and (
-                    allowed_clusters is None
-                    or access.namespace.cluster.name in allowed_clusters
-                )
-                for access in role.access or []
-            )
-        ]
+        # Resolve memberships on the full candidate set (the same helper the
+        # early-exit snapshot projects), then filter the generated bindings to
+        # allowed_clusters below - do not exclude roles before resolution.
+        roles = _get_role_candidates()
         resolved_roles = resolve_role_members(
             roles,
             user_cls=BindingUser,
