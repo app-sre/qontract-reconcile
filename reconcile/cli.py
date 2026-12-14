@@ -3481,7 +3481,7 @@ def dashdotdb_dora(
 
 
 @integration.command(short_help="Tests prometheus rules using promtool.")
-@threaded(default=5)
+@threaded(default=10)
 @binary(["promtool"])
 @binary_version("promtool", ["--version"], PROMTOOL_VERSION_REGEX, PROMTOOL_VERSION)
 @cluster_name

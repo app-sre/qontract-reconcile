@@ -294,12 +294,16 @@ def run_test(test: Test, alerting_services: Iterable[str]) -> None:
     if not test.result:
         return
 
+    if not test.tests:
+        return
+
     rule_files = {test.rule_path: test.rule["spec"]}
-    for t in test.tests or []:
-        result = promtool.run_test(
-            t.test, rule_files, promtool_version=test.promtool_version
-        )
-        test.result = test.result and result
+    result = promtool.run_test(
+        [t.test for t in test.tests],
+        rule_files,
+        promtool_version=test.promtool_version,
+    )
+    test.result = test.result and result
 
 
 def check_rules_and_tests(

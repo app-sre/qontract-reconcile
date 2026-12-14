@@ -111,6 +111,14 @@ class TestPrometheusRulesTester:
         self.ns_data = self.fxt.get_anymarkup("ns-ok-templated.yaml")
         assert self.run_check() == []
 
+    def test_multiple_test_files_run_in_one_batch(self) -> None:
+        """all test files of a rule are passed to a single promtool invocation"""
+        self.ns_data = self.fxt.get_anymarkup("ns-ok-non-templated.yaml")
+        self.ns_data[0]["openshiftResources"][0]["tests"].append(
+            "non-templated.prometheusrulestests.yaml"
+        )
+        assert self.run_check() == []
+
     # Bad rule syntax should me caught by schema, but since we check it, we test it."
     def test_bad_rule(self) -> None:
         self.ns_data = self.fxt.get_anymarkup("ns-bad-rule.yaml")
