@@ -1085,3 +1085,37 @@ def test_fetch_current_state_skips_argocd_managed(oc_cs1: oc.OCClient) -> None:
 
     _, _, _, resource = next(iter(ri))
     assert len(resource["current"]) == 0
+
+
+def test_build_namespaces_query_selects_all_providers_by_default() -> None:
+    query = orb.build_namespaces_query()
+    assert query == orb.NAMESPACES_QUERY
+    for fragment in (
+        "NamespaceOpenshiftResourceResource_v1",
+        "NamespaceOpenshiftResourceResourceTemplate_v1",
+        "NamespaceOpenshiftResourceVaultSecret_v1",
+        "NamespaceOpenshiftResourceRoute_v1",
+        "NamespaceOpenshiftResourcePrometheusRule_v1",
+    ):
+        assert fragment in query
+
+
+def test_build_namespaces_query_content_providers() -> None:
+    query = orb.build_namespaces_query(content_providers=["prometheus-rule"])
+    assert "NamespaceOpenshiftResourcePrometheusRule_v1" in query
+    assert "content" in query
+    # fragments of other providers are not part of the query. their
+    # resources are only returned with the provider field.
+    for fragment in (
+        "NamespaceOpenshiftResourceResource_v1",
+        "NamespaceOpenshiftResourceResourceTemplate_v1",
+        "NamespaceOpenshiftResourceVaultSecret_v1",
+        "NamespaceOpenshiftResourceRoute_v1",
+    ):
+        assert fragment not in query
+    assert query.count("provider") == 2  # openshiftResources + sharedResources
+
+
+def test_build_namespaces_query_unknown_content_provider() -> None:
+    with pytest.raises(ValueError, match="unsupported content providers"):
+        orb.build_namespaces_query(content_providers=["no-such-provider"])

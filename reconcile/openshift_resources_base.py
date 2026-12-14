@@ -145,7 +145,27 @@ provider
 }
 """
 
-NAMESPACES_QUERY = """
+# Query fragments that select the fields required to process resources of a
+# specific provider. Resources of all other providers are only returned with
+# their `provider` field and are filtered out during canonicalization.
+CONTENT_PROVIDER_FRAGMENTS: dict[str, str] = {
+    "prometheus-rule": """
+... on NamespaceOpenshiftResourcePrometheusRule_v1 {
+  resource: path {
+    content
+    path
+    schema
+  }
+  type
+  variables
+  enable_query_support
+  tests
+  promtool_version
+}
+""",
+}
+
+NAMESPACES_QUERY_TEMPLATE = """
 {
   namespaces: namespaces_v1 {
     name
@@ -247,10 +267,39 @@ NAMESPACES_QUERY = """
     }
   }
 }
-""" % (
-    indent(OPENSHIFT_RESOURCE, 8 * " "),
-    indent(OPENSHIFT_RESOURCE, 6 * " "),
-)
+"""
+
+
+def _content_resource_fragment(content_providers: Sequence[str] | None) -> str:
+    """Returns the openshiftResource query fragment.
+
+    Without content_providers the fragment selects the fields of all
+    resource providers. With content_providers set, resource content is
+    only selected for the given providers. This can reduce the query
+    payload and the server-side data resolution significantly for
+    integrations that process only a small subset of providers.
+    """
+    if content_providers is None:
+        return OPENSHIFT_RESOURCE
+    unknown = set(content_providers) - CONTENT_PROVIDER_FRAGMENTS.keys()
+    if unknown:
+        raise ValueError(f"unsupported content providers: {sorted(unknown)}")
+    return "provider\n" + "".join(
+        CONTENT_PROVIDER_FRAGMENTS[p] for p in sorted(set(content_providers))
+    )
+
+
+def build_namespaces_query(content_providers: Sequence[str] | None = None) -> str:
+    """Builds the namespaces query, optionally limiting resource content
+    selection to the given providers (see _content_resource_fragment)."""
+    resource_fragment = _content_resource_fragment(content_providers)
+    return NAMESPACES_QUERY_TEMPLATE % (
+        indent(resource_fragment, 8 * " "),
+        indent(resource_fragment, 6 * " "),
+    )
+
+
+NAMESPACES_QUERY = build_namespaces_query()
 
 QONTRACT_INTEGRATION = "openshift_resources_base"
 QONTRACT_INTEGRATION_VERSION = make_semver(1, 9, 2)
@@ -933,13 +982,24 @@ def get_namespaces(
     namespace_name: str | None = None,
     resource_schema_filter: str | None = None,
     filter_by_shard: bool | None = True,
+    content_providers: Sequence[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str] | None]:
+    """Fetches namespaces and their openshift resources.
+
+    With content_providers set, the content of openshift resources is only
+    fetched for the given providers (see build_namespaces_query). Resources
+    of other providers are returned with their provider field only and are
+    filtered out during canonicalization. This should only be used by
+    integrations that process resources of the given providers exclusively.
+    """
     if providers is None:
         providers = []
     gqlapi = gql.get_api()
     namespaces: list[dict[str, Any]] = [
         namespace_info
-        for namespace_info in gqlapi.query(NAMESPACES_QUERY)["namespaces"]
+        for namespace_info in gqlapi.query(build_namespaces_query(content_providers))[
+            "namespaces"
+        ]
         if not ob.is_namespace_deleted(namespace_info)
         and (
             not filter_by_shard
