@@ -322,6 +322,19 @@ class PromoteQontractReconcileCommercial(_QontractPromotion):
             replace_text=self.commit_sha,
         )
 
+        # The sre-capabilities manager's targets are identified by namespace.
+        self._process_by(
+            "json_path",
+            gitlab_cli=gitlab_cli,
+            path="data/services/sre-capabilities/cicd/saas.yaml",
+            search_text=(
+                "$.resourceTemplates[?(@.name == 'qontract-manager')].targets"
+                "[?(@.namespace['$ref'] == "
+                "'/services/sre-capabilities/namespaces/sre-capabilities-prod.appsrep09ue1.yml')].ref"
+            ),
+            replace_text=self.commit_sha,
+        )
+
         # data/services/app-interface/cicd/ci-int/saas-qontract-api.yaml
         # (qontract-api-production ref bump + OPA sidecar digest pin, in one
         # read-modify-write - _process_by/_process_file_with_json_paths always
