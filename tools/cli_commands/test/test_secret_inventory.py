@@ -8,6 +8,7 @@ import pytest
 from click.testing import CliRunner
 
 from reconcile.gql_definitions.vault_secret_inventory.vault_secret_inventory import (
+    NamespaceOpenshiftResourceVaultSecretV1,
     VaultSecretInventoryQueryData,
 )
 from tools import qontract_cli
@@ -16,6 +17,8 @@ from tools.cli_commands.secret_inventory import (
     build_inventory,
     compute_metric_buckets,
     derive_pickup_mode,
+    derive_rotation_path,
+    derive_rotation_ring,
     filter_inventory,
     get_configured_vault_output_path,
     normalize_vault_address,
@@ -759,6 +762,9 @@ def test_shared_blast_radius_section_and_all_human_writers() -> None:
             "vault_path": "app-sre/creds/sast",
             "kv_version": "kv-v1",
             "env_scope": "prod-only",
+            "rotation_ring": "unclassified",
+            "rotation_path": "self-service-vault-rbac",
+            "rotation_readiness": "auto-sync (manual restart)",
             "owners": "app-sre",
             "consuming_apps": 2,
             "clusters": 2,
@@ -889,6 +895,10 @@ def test_environment_scope_cluster_blast_radius_and_service_scorecard() -> None:
         "prod_paths": 4,
         "clusters": 1,
         "shared": 3,
+        "mr_pinned": 1,
+        "auto_recycle": 0,
+        "erv1": 0,
+        "erv2": 1,
         "kv1": 3,
         "opaque": 2,
         "opaque_pct": 50.0,
@@ -902,6 +912,10 @@ def test_environment_scope_cluster_blast_radius_and_service_scorecard() -> None:
         "prod_paths": 0,
         "clusters": 1,
         "shared": 1,
+        "mr_pinned": 2,
+        "auto_recycle": 0,
+        "erv1": 0,
+        "erv2": 0,
         "kv1": 0,
         "opaque": 2,
         "opaque_pct": 100.0,
@@ -1527,3 +1541,284 @@ def test_get_configured_vault_output_path(mocker: MockerFixture) -> None:
         return_value={},
     )
     assert get_configured_vault_output_path() is None
+
+
+def test_derive_rotation_path_and_ring(caplog: pytest.LogCaptureFixture) -> None:
+    assert derive_rotation_path("graphql-er-spec", "erv2", ()) == "appsre-erv2"
+    assert (
+        derive_rotation_path("graphql-er-spec", "terraform-resources", ())
+        == "appsre-erv1"
+    )
+    assert (
+        derive_rotation_path("vault-rbac-write", "cluster-bots", ())
+        == "appsre-automation"
+    )
+    assert (
+        derive_rotation_path("vault-rbac-write", "cert-manager", ())
+        == "appsre-automation"
+    )
+    assert (
+        derive_rotation_path("vault-rbac-write", "unknown", ())
+        == "self-service-vault-rbac"
+    )
+    assert (
+        derive_rotation_path("inferred-single-consumer", "unknown", ("approle:bot",))
+        == "appsre-automation"
+    )
+    assert derive_rotation_path("unowned", "unknown", ()) == "unassigned"
+
+    assert derive_rotation_ring("aws-iam-key", {}) == "P1-Outer"
+    assert derive_rotation_ring("rds-password", {}) == "P2-Inner"
+    assert derive_rotation_ring("elasticache-auth", {}) == "P2-Inner"
+    assert derive_rotation_ring("msk-scram", {}) == "P2-Inner"
+    assert derive_rotation_ring("pull-secret", {}) == "P2-Inner"
+    assert derive_rotation_ring("ssh-key", {}) == "P2-Inner"
+    assert derive_rotation_ring("tls-cert", {}) == "P3-Low"
+    assert derive_rotation_ring("unknown", {}) == "unclassified"
+    assert derive_rotation_ring("unknown", {"rotationRing": "p1-outer"}) == "P1-Outer"
+
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        assert (
+            derive_rotation_ring("unknown", {"rotationRing": "unknown"})
+            == "unclassified"
+        )
+        assert (
+            derive_rotation_ring("rds-password", {"rotationRing": "P9-Typo"})
+            == "P2-Inner"
+        )
+    assert "Unrecognized declared rotationRing 'unknown'" in caplog.text
+    assert "Unrecognized declared rotationRing 'P9-Typo'" in caplog.text
+
+
+def test_mixed_pinning_unknown_mount_malformed_expiration_and_declared_ring(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    raw = _sample_raw_gql_data()
+    # Malformed expirationDate on app-sre logs a warning and is treated as active
+    raw["roles"][0]["expirationDate"] = "not-a-date"
+    # Add a second consumer for osd-sre/ims/ims-prod with version: 0 (mixed pinning)
+    # and a secret on an unconfigured mount (kv_version == "unknown").
+    raw["namespaces"][0]["openshiftResources"].extend([
+        {
+            "provider": "vault-secret",
+            "path": "osd-sre/ims/ims-prod",
+            "version": 0,
+            "name": "ims-prod-unpinned",
+            "type": "Opaque",
+            "annotations": json.dumps({"qontract.recycle": "true"}),
+            "labels": None,
+        },
+        {
+            "provider": "vault-secret",
+            "path": "unconfigured-mount/app/secret",
+            "version": 1,
+            "name": "unknown-mount-secret",
+            "type": "Opaque",
+            "annotations": None,
+            "labels": None,
+        },
+    ])
+
+    class _VaultSecretWithMeta(NamespaceOpenshiftResourceVaultSecretV1):
+        metadata: dict[str, Any] | None = None
+
+    gql_data = _sample_gql_data(raw)
+    # Exercise merged_declared -> derive_rotation_ring plumbing through build_inventory
+    assert gql_data.namespaces is not None
+    assert gql_data.namespaces[0].openshift_resources is not None
+    gql_data.namespaces[0].openshift_resources.append(
+        _VaultSecretWithMeta(
+            provider="vault-secret",
+            path="osd-sre/ims/declared-ring",
+            version=0,
+            name="declared-ring",
+            type="Opaque",
+            annotations=None,
+            labels=None,
+            metadata={"rotationRing": "p1-outer"},
+        )
+    )
+
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        records = build_inventory(
+            gql_data,
+            vault_instance="https://vault.devshift.net",
+        )
+    assert "Role app-sre has unparseable expirationDate 'not-a-date'" in caplog.text
+    by_path = {r.vault_path: r for r in records}
+
+    # Mixed pinning: 1 pinned (version=3) + 1 unpinned (version=0), both auto-recycle
+    ims = by_path["osd-sre/ims/ims-prod"]
+    assert ims.pinned_consumer_count == 1
+    assert ims.rotation_readiness == "mixed-pin+recycle"
+    assert ims.has_active_vault_writers is True
+    assert "no-active-vault-write-users" not in ims.gaps
+
+    # Unknown mount reports unknown-mount-version instead of auto-sync
+    unknown_mount = by_path["unconfigured-mount/app/secret"]
+    assert unknown_mount.kv_version == "unknown"
+    assert unknown_mount.rotation_readiness == "unknown-mount-version"
+
+    # Declared rotationRing flows through _append_consumer -> merged_declared -> rotation_ring
+    declared = by_path["osd-sre/ims/declared-ring"]
+    assert declared.rotation_ring == "P1-Outer"
+
+    # Mixed pinning without auto-recycle on all refs -> mixed-pin (manual restart)
+    raw_manual = _sample_raw_gql_data()
+    raw_manual["namespaces"][0]["openshiftResources"].append({
+        "provider": "vault-secret",
+        "path": "osd-sre/ims/ims-prod",
+        "version": 0,
+        "name": "ims-prod-unpinned-no-recycle",
+        "type": "Opaque",
+        "annotations": None,
+        "labels": None,
+    })
+    manual_by_path = {
+        r.vault_path: r
+        for r in build_inventory(
+            _sample_gql_data(raw_manual),
+            vault_instance="https://vault.devshift.net",
+        )
+    }
+    assert (
+        manual_by_path["osd-sre/ims/ims-prod"].rotation_readiness
+        == "mixed-pin (manual restart)"
+    )
+
+
+def test_rotation_readiness_stale_owner_roles_and_report_legend() -> None:
+    raw = _sample_raw_gql_data()
+    # Mark both human roles that write osd-sre/ims/* as stale:
+    # app-sre has an expired date, sre has zero users.
+    raw["roles"][0]["expirationDate"] = "2020-01-01"
+    raw["roles"][1]["users"] = []
+    # Add unpinned KV v2 (version: 0) secrets, a pinned+recycled KV v2 secret,
+    # and a KV v1 ERv1 IAM secret (version: 1 is ignored on KV v1 -> auto-sync).
+    raw["namespaces"][0]["externalResources"][0]["resources"].append({
+        "provider": "aws-iam-service-account",
+        "identifier": "bp-iam",
+        "output_resource_name": "bp-iam-creds",
+    })
+    raw["namespaces"][0]["openshiftResources"].extend([
+        {
+            "provider": "vault-secret",
+            "path": "osd-sre/ims/auto-recycled",
+            "version": 0,
+            "name": "auto-recycled",
+            "type": "Opaque",
+            "annotations": json.dumps({"qontract.recycle": "true"}),
+            "labels": None,
+        },
+        {
+            "provider": "vault-secret",
+            "path": "osd-sre/ims/unpinned-manual",
+            "version": 0,
+            "name": "unpinned-manual",
+            "type": "Opaque",
+            "annotations": None,
+            "labels": None,
+        },
+        {
+            "provider": "vault-secret",
+            "path": "osd-sre/ims/pinned-recycled",
+            "version": 4,
+            "name": "pinned-recycled",
+            "type": "Opaque",
+            "annotations": json.dumps({"qontract.recycle": "true"}),
+            "labels": None,
+        },
+        {
+            "provider": "vault-secret",
+            "path": "app-sre/integrations-output/terraform-resources/backplanep05ue1/backplane-prod/bp-iam-creds",
+            "version": 1,
+            "name": "bp-iam-creds",
+            "type": "Opaque",
+            "annotations": json.dumps({"qontract.recycle": "true"}),
+            "labels": None,
+        },
+    ])
+
+    records = build_inventory(
+        _sample_gql_data(raw),
+        vault_instance="https://vault.devshift.net",
+        erv1_vault_output_path="app-sre/integrations-output",
+    )
+    by_path = {r.vault_path: r for r in records}
+
+    auto = by_path["osd-sre/ims/auto-recycled"]
+    assert auto.rotation_readiness == "auto-sync+recycle"
+    assert auto.has_pinned_consumers is False
+    assert auto.has_all_auto_recycle is True
+    assert auto.has_active_vault_writers is False
+    assert "no-active-vault-write-users" in auto.gaps
+
+    unpinned_manual = by_path["osd-sre/ims/unpinned-manual"]
+    assert unpinned_manual.rotation_readiness == "auto-sync (manual restart)"
+
+    pinned_recycled = by_path["osd-sre/ims/pinned-recycled"]
+    assert pinned_recycled.rotation_readiness == "mr-pinned+recycle"
+    assert pinned_recycled.has_pinned_consumers is True
+    assert pinned_recycled.has_all_auto_recycle is True
+
+    iam = by_path[
+        "app-sre/integrations-output/terraform-resources/backplanep05ue1/backplane-prod/bp-iam-creds"
+    ]
+    assert iam.kv_version == "kv-v1"
+    assert iam.rotation_path == "appsre-erv1"
+    assert iam.rotation_ring == "P1-Outer"
+    assert iam.has_pinned_consumers is False
+    assert iam.rotation_readiness == "auto-sync+recycle"
+    assert "no-active-vault-write-users" not in iam.gaps
+
+    # Active human role prevents no-active-vault-write-users even when another writer is stale
+    raw_partial = _sample_raw_gql_data()
+    raw_partial["roles"][0]["expirationDate"] = "2020-01-01"
+    # roles[1] ("sre") still has active user "alice"
+    partial_by_path = {
+        r.vault_path: r
+        for r in build_inventory(
+            _sample_gql_data(raw_partial),
+            vault_instance="https://vault.devshift.net",
+        )
+    }
+    assert partial_by_path["osd-sre/ims/ims-prod"].has_active_vault_writers is True
+    assert (
+        "no-active-vault-write-users"
+        not in partial_by_path["osd-sre/ims/ims-prod"].gaps
+    )
+    assert partial_by_path["app-sre/creds/sast"].has_active_vault_writers is False
+    assert "no-active-vault-write-users" in partial_by_path["app-sre/creds/sast"].gaps
+
+    md = render_markdown_report(records, vault_instance="https://vault.devshift.net")
+    assert "## How to Read This Report" in md
+    assert "<details>" in md
+    assert "Column &amp; Term Legend (click to expand)" in md
+    assert "no-active-vault-write-users" in md
+    assert "## Coverage by Rotation Path" in md
+    tables = _extract_json_tables(md)
+    rp_items = {
+        item["rotation_path"]: item
+        for item in tables["Coverage by Rotation Path"]["items"]
+    }
+    assert rp_items["appsre-erv1"]["paths"] == 1
+    assert rp_items["appsre-erv1"]["p1_outer"] == 1
+    assert rp_items["appsre-erv1"]["mr_pinned"] == 0
+    assert rp_items["appsre-erv1"]["auto_recycle"] == 1
+    assert rp_items["appsre-erv2"]["paths"] == 1
+    assert rp_items["appsre-erv2"]["p2_inner"] == 1
+    assert rp_items["self-service-vault-rbac"]["mr_pinned"] == 2
+    assert rp_items["self-service-vault-rbac"]["auto_recycle"] == 3
+
+    service_row = tables["Service / AppCode Scorecard"]["items"][0]
+    assert service_row["erv1"] == 1
+    assert service_row["erv2"] == 1
+    assert service_row["mr_pinned"] == 2
+    assert service_row["auto_recycle"] == 4
+
+    rows = {row["vault_path"]: row for row in to_cli_rows(records)}
+    assert rows[iam.vault_path]["rotation_ring"] == "P1-Outer"
+    assert rows[iam.vault_path]["rotation_path"] == "appsre-erv1"
+    assert rows[iam.vault_path]["rotation_readiness"] == "auto-sync+recycle"

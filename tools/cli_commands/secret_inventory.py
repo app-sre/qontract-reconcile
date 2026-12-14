@@ -17,6 +17,7 @@ import functools
 import json
 import logging
 import re
+import textwrap
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Protocol
@@ -41,6 +42,7 @@ from reconcile.gql_definitions.vault_secret_inventory.vault_secret_inventory imp
     query as vault_secret_inventory_query,
 )
 from reconcile.utils import config
+from reconcile.utils.expiration import date_expired
 from reconcile.utils.external_resources import get_external_resource_specs
 
 if TYPE_CHECKING:
@@ -137,6 +139,9 @@ class SecretRecord:
     is_shared_secret: bool
     is_opaque_unclassified: bool
     gaps: tuple[str, ...]
+    stale_write_rbac_roles: tuple[str, ...] = ()
+    rotation_path: str = "unassigned"
+    rotation_ring: str = "unclassified"
 
     @property
     def service_phases(self) -> tuple[str, ...]:
@@ -162,6 +167,48 @@ class SecretRecord:
         if "prod" in phases:
             return "prod+non-prod"
         return "non-prod"
+
+    @property
+    def pinned_consumer_count(self) -> int:
+        if self.kv_version != "kv-v2":
+            return 0
+        return sum(1 for c in self.consumers if c.version is not None and c.version > 0)
+
+    @property
+    def auto_recycle_consumer_count(self) -> int:
+        return sum(1 for c in self.consumers if c.pickup_mode == "qontract-recycle")
+
+    @property
+    def has_pinned_consumers(self) -> bool:
+        return self.pinned_consumer_count > 0
+
+    @property
+    def has_all_auto_recycle(self) -> bool:
+        return bool(self.consumers) and self.auto_recycle_consumer_count == len(
+            self.consumers
+        )
+
+    @property
+    def has_active_vault_writers(self) -> bool:
+        return bool(set(self.write_rbac_roles) - set(self.stale_write_rbac_roles))
+
+    @property
+    def rotation_readiness(self) -> str:
+        if self.kv_version not in {"kv-v1", "kv-v2"}:
+            return "unknown-mount-version"
+        pinned = self.pinned_consumer_count
+        total = len(self.consumers)
+        if pinned == 0:
+            if self.has_all_auto_recycle:
+                return "auto-sync+recycle"
+            return "auto-sync (manual restart)"
+        if pinned < total:
+            if self.has_all_auto_recycle:
+                return "mixed-pin+recycle"
+            return "mixed-pin (manual restart)"
+        if self.has_all_auto_recycle:
+            return "mr-pinned+recycle"
+        return "mr-pinned (manual restart)"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -431,6 +478,80 @@ def derive_credential_type(
     return "unknown", "opaque-unclassified"
 
 
+_P1_OUTER_CREDENTIAL_TYPES = frozenset({"aws-iam-key"})
+_P2_INNER_CREDENTIAL_TYPES = frozenset({
+    "rds-password",
+    "elasticache-auth",
+    "msk-scram",
+    "pull-secret",
+    "ssh-key",
+})
+_P3_LOW_CREDENTIAL_TYPES = frozenset({"tls-cert"})
+_ROTATION_RING_CANONICAL: dict[str, str] = {
+    "p1-outer": "P1-Outer",
+    "p2-inner": "P2-Inner",
+    "p3-low": "P3-Low",
+}
+
+
+def derive_rotation_path(
+    owner_source: str,
+    producer: str,
+    machine_write_roles: Sequence[str],
+) -> str:
+    """Classify who can execute a rotation for a secret path."""
+    if producer == "erv2":
+        return "appsre-erv2"
+    if producer == "terraform-resources":
+        return "appsre-erv1"
+    if producer in {"cluster-bots", "cert-manager"}:
+        return "appsre-automation"
+    if owner_source == "vault-rbac-write":
+        return "self-service-vault-rbac"
+    if machine_write_roles:
+        return "appsre-automation"
+    return "unassigned"
+
+
+def derive_rotation_ring(
+    credential_type: str,
+    declared_metadata: Mapping[str, Any],
+) -> str:
+    """Derive incident rotation priority ring from declared metadata or credential type."""
+    declared = str(declared_metadata.get("rotationRing") or "").strip()
+    if declared:
+        canonical = _ROTATION_RING_CANONICAL.get(declared.lower())
+        if canonical:
+            return canonical
+        logging.warning(
+            "Unrecognized declared rotationRing %r; falling back to credential type",
+            declared,
+        )
+    if credential_type in _P1_OUTER_CREDENTIAL_TYPES:
+        return "P1-Outer"
+    if credential_type in _P2_INNER_CREDENTIAL_TYPES:
+        return "P2-Inner"
+    if credential_type in _P3_LOW_CREDENTIAL_TYPES:
+        return "P3-Low"
+    return "unclassified"
+
+
+def _is_role_expired(
+    expiration_date: str | None, *, role_name: str | None = None
+) -> bool:
+    if not expiration_date:
+        return False
+    try:
+        return date_expired(expiration_date)
+    except ValueError:
+        logging.warning(
+            "Role %s has unparseable expirationDate %r; treating as active",
+            role_name or "<unknown>",
+            expiration_date,
+        )
+        return False
+
+
 def query_inventory_data(
     query_func: Callable[..., dict[str, Any]],
 ) -> VaultSecretInventoryQueryData:
@@ -622,11 +743,16 @@ def build_inventory(
             parse_vault_policy_hcl(pol.name, pol.rules, inst_key)
         )
 
-    # 3. Map (instance_key, human Role_v1 name) -> attached policy names
+    # 3. Map (instance_key, human Role_v1 name) -> attached policy names and track stale roles
     human_role_policies: dict[tuple[str, str], set[str]] = defaultdict(set)
+    stale_human_roles: set[str] = set()
     for role in gql_data.roles or ():
         if not role.name:
             continue
+        if not role.users or _is_role_expired(
+            role.expiration_date, role_name=role.name
+        ):
+            stale_human_roles.add(role.name)
         for perm in role.oidc_permissions or ():
             if not isinstance(perm, OidcPermissionVaultV1):
                 continue
@@ -859,6 +985,13 @@ def build_inventory(
         producer, producer_source = derive_producer(vpath, er_match, merged_declared)
         cred_type, cred_type_source = derive_credential_type(consumers, er_match)
         exposure = str(merged_declared.get("rotationRing") or "unknown")
+        sorted_human_writers = tuple(sorted(human_writers))
+        sorted_machine_writers = tuple(sorted(machine_writers))
+        stale_writers = tuple(r for r in sorted_human_writers if r in stale_human_roles)
+        rotation_path = derive_rotation_path(
+            owner_source, producer, sorted_machine_writers
+        )
+        rotation_ring = derive_rotation_ring(cred_type, merged_declared)
         is_shared = len(consumer_apps) > 1 or any(
             c.via_shared_resource is not None for c in consumers
         )
@@ -867,6 +1000,12 @@ def build_inventory(
         gaps: list[str] = []
         if owner_source in {"unowned", "inferred-single-consumer"}:
             gaps.append("no-vault-write-rbac-owner")
+        elif (
+            owner_source == "vault-rbac-write"
+            and sorted_human_writers
+            and len(stale_writers) == len(sorted_human_writers)
+        ):
+            gaps.append("no-active-vault-write-users")
         if is_opaque_unclassified:
             gaps.append("opaque-unclassified-credential-type")
         if producer == "unknown":
@@ -884,8 +1023,8 @@ def build_inventory(
                 owners=owners,
                 owner_source=owner_source,
                 owner_app_code=owner_app_code,
-                write_rbac_roles=tuple(sorted(human_writers)),
-                machine_write_roles=tuple(sorted(machine_writers)),
+                write_rbac_roles=sorted_human_writers,
+                machine_write_roles=sorted_machine_writers,
                 producer=producer,
                 producer_source=producer_source,
                 credential_type=cred_type,
@@ -895,6 +1034,9 @@ def build_inventory(
                 is_shared_secret=is_shared,
                 is_opaque_unclassified=is_opaque_unclassified,
                 gaps=tuple(gaps),
+                stale_write_rbac_roles=stale_writers,
+                rotation_path=rotation_path,
+                rotation_ring=rotation_ring,
             )
         )
 
@@ -959,6 +1101,9 @@ def to_cli_rows(
             "vault_path": r.vault_path,
             "kv_version": r.kv_version,
             "env_scope": r.env_scope,
+            "rotation_ring": r.rotation_ring,
+            "rotation_path": r.rotation_path,
+            "rotation_readiness": r.rotation_readiness,
             "owners": _summarize_list(list(r.owners), max_consumers),
             "owner_source": r.owner_source,
             "producer": r.producer,
@@ -976,6 +1121,9 @@ CLI_COLUMNS = [
     "vault_path",
     "kv_version",
     "env_scope",
+    "rotation_ring",
+    "rotation_path",
+    "rotation_readiness",
     "owners",
     "owner_source",
     "producer",
@@ -1025,6 +1173,101 @@ def _render_json_table(
     return f"```json:table\n{json.dumps(payload, indent=2)}\n```"
 
 
+_REPORT_LEGEND = textwrap.dedent("""
+    ## How to Read This Report
+
+    - **What this covers:** Every OpenShift `vault-secret` reference in `app-interface` for this Vault instance, rolled up by environment, rotation path, Vault mount, and owning service (no secret values are ever read).
+    - **Interactive tables:** Click any column header to sort; use the search bar above larger tables to filter by App, AppCode, Service Owner, Vault Mount, Rotation Path, or Vault Path.
+    - **Where to focus first during a rotation:** Start with `P1-Outer` and `prod-only` / `prod+non-prod` secrets, check **Rotation Path** (`self-service-vault-rbac` vs. `appsre-erv1` / `appsre-erv2`), watch **MR-Pinned** secrets (these require an `app-interface` MR to pick up a new Vault version), and coordinate **Top Shared Secrets** before invalidating old credentials.
+
+    <details>
+    <summary><strong>Column &amp; Term Legend (click to expand)</strong></summary>
+
+    ### Key Columns
+
+    | Column | Plain-English Meaning |
+    | --- | --- |
+    | **Paths** / **Prod Paths** | Number of distinct Vault secret paths (and how many are used in `prod`). |
+    | **Total Refs** | Total OpenShift `vault-secret` mounts across all namespaces and clusters (one Vault path can be mounted many times). |
+    | **Clusters** / **Consuming Apps** | Blast radius: how many OpenShift clusters and services consume the secret(s). |
+    | **App** / **AppCode** | Service name and corporate AppCode in `app-interface`. |
+    | **Service Owner(s)** / **Escalation Policy** | Accountable people and on-call/escalation policy for the consuming service. |
+    | **Owner(s)** | Team role(s) with Vault write access or the owning External Resources app. |
+    | **Env Scope** | Whether a secret is used only in prod, shared across prod + non-prod, or non-prod only. |
+    | **Ring** | Incident rotation priority ring (external high-impact keys first, non-auth certs last). |
+    | **Rotation Path** | Who can execute a rotation (tenant self-service vs. AppSRE ERv1/ERv2/automation). |
+    | **Readiness** | Whether a Vault rotation syncs automatically or needs an `app-interface` MR and/or manual pod restart. |
+    | **MR-Pinned** | KV v2 secrets with at least one consumer pinned to a fixed Vault `version:` (`> 0`); these will NOT pick up a rotation until an `app-interface` MR bumps the version (KV v1 mounts and `version: 0` always read latest). |
+    | **Auto-Recycle** | Secrets where every consumer has `qontract.recycle: "true"` so pods automatically restart when the secret updates. |
+    | **Shared** | Secrets consumed by more than one app or via `sharedResources` (higher coordination risk). |
+    | **ERv1** / **ERv2** | External Resources managed via legacy `terraform-resources` (ERv1) vs. External Resources v2 (ERv2), which use different rotation procedures. |
+    | **KV** / **KV v1** | Vault secrets engine version (`kv-v2` supports versioning and custom metadata; legacy `kv-v1` does not). |
+    | **Opaque** / **Opaque (%)** | Secrets whose credential type could not be automatically determined (e.g., API key vs. DB password vs. internal token). |
+    | **Unknown Pickup** | Secrets where at least one consumer lacks `qontract.recycle` or declared pickup metadata, so restart impact is unclear. |
+    | **Producer** | System that creates/writes the secret (`terraform-resources`, `erv2`, `cluster-bots`, `cert-manager`, or `unknown`). |
+    | **Cred Type** | Derived credential category (`aws-iam-key`, `rds-password`, `elasticache-auth`, `msk-scram`, `tls-cert`, `pull-secret`, `ssh-key`, or `unknown`). |
+    | **Gaps** | Metadata, ownership, or readiness gaps to remediate before the next rotation or Vault migration. |
+
+    ### Environment Scopes (`Env Scope`)
+
+    | Value | Meaning |
+    | --- | --- |
+    | `prod-only` | Consumed exclusively in production (`servicePhase=prod`). |
+    | `prod+non-prod` | **Cross-environment risk:** same Vault path is shared by both production and stage/dev. Rotating for non-prod can impact production. |
+    | `non-prod` | Consumed only in stage, integration, dev, or ephemeral environments. |
+    | `unknown` | Environment does not declare a `servicePhase` in `app-interface`. |
+
+    ### Rotation Priority Rings (`Ring`)
+
+    | Value | Meaning |
+    | --- | --- |
+    | `P1-Outer` | High-priority external authentication credentials (currently derived from `aws-iam-key`). |
+    | `P2-Inner` | Internal platform, database, and delivery credentials (`rds-password`, `elasticache-auth`, `msk-scram`, `pull-secret`, `ssh-key`). |
+    | `P3-Low` | Lower-priority / typically out-of-scope credentials for auth-only rotations (e.g., non-authentication `tls-cert`). |
+    | `unclassified` | Opaque secret whose credential type and priority ring are not yet classified. |
+
+    ### Rotation Paths & Readiness
+
+    | Value | Meaning |
+    | --- | --- |
+    | `self-service-vault-rbac` | Owning team has Vault write RBAC and can rotate the secret directly in Vault. |
+    | `appsre-erv1` | Provisioned by legacy External Resources v1 (`terraform-resources`); requires ERv1 rotation workflow (`deleteKeys` / AppSRE). |
+    | `appsre-erv2` | Provisioned by External Resources v2 (`erv2`); requires ERv2 rotation workflow (ERv1 `deleteKeys` does not apply). |
+    | `appsre-automation` | Managed by platform automation (`cluster-bots`, `cert-manager`, or machine Vault roles). |
+    | `unassigned` | No human Vault write role or automation producer found; likely requires AppSRE triage. |
+    | `auto-sync+recycle` | Unpinned in `app-interface` and all consumers auto-recycle pods (lowest-toil rotation). |
+    | `auto-sync (manual restart)` | Unpinned in `app-interface`, but one or more consumers may need a manual pod restart. |
+    | `mixed-pin+recycle` | Some consumers are unpinned (auto-sync immediately) while others pin `version:` (lag behind until an `app-interface` MR bumps them); all consumers auto-recycle. |
+    | `mixed-pin (manual restart)` | Some consumers auto-sync while others pin `version:` (MR-dependent), and one or more consumers may need a manual pod restart. |
+    | `mr-pinned+recycle` | All consumers pin `version:` and require an `app-interface` MR to bump it, then pods auto-recycle. |
+    | `mr-pinned (manual restart)` | All consumers pin `version:` (MR-dependent; blocked during GitLab maintenance) and require manual pod restart verification. |
+    | `unknown-mount-version` | Vault mount is not configured in `vault_secret_engines` for this instance, so KV v1 vs. KV v2 pinning behavior cannot be determined offline. |
+
+    ### Ownership Sources, KV Versions & Gap Flags
+
+    | Value | Meaning |
+    | --- | --- |
+    | `vault-rbac-write` | Owner derived from non-expired human roles with Vault write permissions on the path. |
+    | `graphql-er-spec` | Owner derived from the `externalResources` definition in `app-interface` (ERv1/ERv2). |
+    | `inferred-single-consumer` | No Vault write RBAC found; inferred because only one app consumes the secret. |
+    | `unowned` | No Vault write RBAC and multiple (or shared) consumers - owner must be assigned. |
+    | `kv-v2` / `kv-v1` | `kv-v2` supports version history and co-located `custom_metadata` (HCP Vault ready); `kv-v1` is legacy and lacks both. |
+    | `opaque-unclassified-credential-type` | Secret is Kubernetes `Opaque` with no derivable credential type. |
+    | `kv-v1-no-custom-metadata` | Secret lives on a legacy KV v1 mount. |
+    | `unknown-producer` | No known automation producer writes this path (likely manually managed). |
+    | `unknown-consumer-pickup-mode` | At least one consumer lacks `qontract.recycle` or declared pickup metadata. |
+    | `no-vault-write-rbac-owner` | No human Vault write RBAC policy covers this path. |
+    | `no-active-vault-write-users` | Every human Vault write role for this path has 0 users or an expired `expirationDate` (nobody on the team can rotate it without AppSRE). |
+
+    </details>
+""").strip()
+
+
+def _render_report_legend() -> str:
+    """Render a plain-English guide and collapsible column/term legend for management."""
+    return _REPORT_LEGEND
+
+
 def render_markdown_report(
     records: list[SecretRecord], *, vault_instance: str | None = None
 ) -> str:
@@ -1036,6 +1279,13 @@ def render_markdown_report(
     prod_and_non_prod_count = sum(1 for r in records if r.env_scope == "prod+non-prod")
     non_prod_only_count = sum(1 for r in records if r.env_scope == "non-prod")
     shared_count = sum(1 for r in records if r.is_shared_secret)
+    pinned_count = sum(1 for r in records if r.has_pinned_consumers)
+    auto_recycle_count = sum(1 for r in records if r.has_all_auto_recycle)
+    erv1_count = sum(1 for r in records if r.rotation_path == "appsre-erv1")
+    erv2_count = sum(1 for r in records if r.rotation_path == "appsre-erv2")
+    no_active_writers_count = sum(
+        1 for r in records if "no-active-vault-write-users" in r.gaps
+    )
     opaque_count = sum(1 for r in records if r.is_opaque_unclassified)
     kv2_count = sum(1 for r in records if r.kv_version == "kv-v2")
     kv1_count = sum(1 for r in records if r.kv_version == "kv-v1")
@@ -1077,6 +1327,31 @@ def render_markdown_report(
                 _pct(shared_count, total_paths),
             ],
             [
+                "Version-pinned secrets (need `app-interface` MR)",
+                pinned_count,
+                _pct(pinned_count, total_paths),
+            ],
+            [
+                "Auto-recycle ready (`qontract.recycle` on all refs)",
+                auto_recycle_count,
+                _pct(auto_recycle_count, total_paths),
+            ],
+            [
+                "ERv1 managed (`terraform-resources`)",
+                erv1_count,
+                _pct(erv1_count, total_paths),
+            ],
+            [
+                "ERv2 managed (`external-resources`)",
+                erv2_count,
+                _pct(erv2_count, total_paths),
+            ],
+            [
+                "No active Vault writers (empty/expired roles)",
+                no_active_writers_count,
+                _pct(no_active_writers_count, total_paths),
+            ],
+            [
                 "KV v2 ready (`custom_metadata` supported)",
                 kv2_count,
                 _pct(kv2_count, total_paths),
@@ -1093,6 +1368,52 @@ def render_markdown_report(
             ],
         ],
         colalign=("left", "right", "right"),
+    )
+
+    by_rotation_path: dict[str, list[SecretRecord]] = defaultdict(list)
+    for r in records:
+        by_rotation_path[r.rotation_path].append(r)
+
+    rotation_path_items: list[dict[str, Any]] = []
+    for rpath in (
+        "self-service-vault-rbac",
+        "appsre-erv1",
+        "appsre-erv2",
+        "appsre-automation",
+        "unassigned",
+    ):
+        rp_records = by_rotation_path.get(rpath)
+        if not rp_records:
+            continue
+        rp_cnt = len(rp_records)
+        rotation_path_items.append({
+            "rotation_path": rpath,
+            "paths": rp_cnt,
+            "share_pct": _pct_num(rp_cnt, total_paths),
+            "prod_paths": sum(
+                1 for r in rp_records if r.env_scope in {"prod-only", "prod+non-prod"}
+            ),
+            "mr_pinned": sum(1 for r in rp_records if r.has_pinned_consumers),
+            "auto_recycle": sum(1 for r in rp_records if r.has_all_auto_recycle),
+            "p1_outer": sum(1 for r in rp_records if r.rotation_ring == "P1-Outer"),
+            "p2_inner": sum(1 for r in rp_records if r.rotation_ring == "P2-Inner"),
+            "unclassified": sum(
+                1 for r in rp_records if r.rotation_ring == "unclassified"
+            ),
+        })
+    rotation_path_table = _render_json_table(
+        [
+            ("rotation_path", "Rotation Path"),
+            ("paths", "Paths"),
+            ("share_pct", "Share (%)"),
+            ("prod_paths", "Prod Paths"),
+            ("mr_pinned", "MR-Pinned"),
+            ("auto_recycle", "Auto-Recycle"),
+            ("p1_outer", "P1-Outer"),
+            ("p2_inner", "P2-Inner"),
+            ("unclassified", "Unclassified"),
+        ],
+        rotation_path_items,
     )
 
     by_env_scope: dict[str, list[SecretRecord]] = defaultdict(list)
@@ -1197,6 +1518,10 @@ def render_markdown_report(
     app_prod_paths: dict[str, set[str]] = defaultdict(set)
     app_clusters: dict[str, set[str]] = defaultdict(set)
     app_shared_paths: dict[str, set[str]] = defaultdict(set)
+    app_pinned_paths: dict[str, set[str]] = defaultdict(set)
+    app_auto_recycle_paths: dict[str, set[str]] = defaultdict(set)
+    app_erv1_paths: dict[str, set[str]] = defaultdict(set)
+    app_erv2_paths: dict[str, set[str]] = defaultdict(set)
     app_kv1_paths: dict[str, set[str]] = defaultdict(set)
     app_opaque_paths: dict[str, set[str]] = defaultdict(set)
 
@@ -1214,6 +1539,14 @@ def render_markdown_report(
                 app_clusters[c.app].add(c.cluster)
             if r.is_shared_secret:
                 app_shared_paths[c.app].add(r.vault_path)
+            if r.has_pinned_consumers:
+                app_pinned_paths[c.app].add(r.vault_path)
+            if r.has_all_auto_recycle:
+                app_auto_recycle_paths[c.app].add(r.vault_path)
+            if r.rotation_path == "appsre-erv1":
+                app_erv1_paths[c.app].add(r.vault_path)
+            if r.rotation_path == "appsre-erv2":
+                app_erv2_paths[c.app].add(r.vault_path)
             if r.kv_version == "kv-v1":
                 app_kv1_paths[c.app].add(r.vault_path)
             if r.is_opaque_unclassified:
@@ -1243,6 +1576,10 @@ def render_markdown_report(
             "prod_paths": len(app_prod_paths[app]),
             "clusters": len(app_clusters[app]),
             "shared": len(app_shared_paths[app]),
+            "mr_pinned": len(app_pinned_paths[app]),
+            "auto_recycle": len(app_auto_recycle_paths[app]),
+            "erv1": len(app_erv1_paths[app]),
+            "erv2": len(app_erv2_paths[app]),
             "kv1": len(app_kv1_paths[app]),
             "opaque": a_opaque,
             "opaque_pct": _pct_num(a_opaque, a_total),
@@ -1257,6 +1594,10 @@ def render_markdown_report(
             ("prod_paths", "Prod Paths"),
             ("clusters", "Clusters"),
             ("shared", "Shared"),
+            ("mr_pinned", "MR-Pinned"),
+            ("auto_recycle", "Auto-Recycle"),
+            ("erv1", "ERv1"),
+            ("erv2", "ERv2"),
             ("kv1", "KV v1"),
             ("opaque", "Opaque"),
             ("opaque_pct", "Opaque (%)"),
@@ -1276,9 +1617,15 @@ def render_markdown_report(
         "",
         coverage_table,
         "",
+        _render_report_legend(),
+        "",
         "## Coverage by Environment Scope",
         "",
         env_scope_table,
+        "",
+        "## Coverage by Rotation Path",
+        "",
+        rotation_path_table,
         "",
         "## Ownership Derivation",
         "",
@@ -1312,6 +1659,9 @@ def render_markdown_report(
                 ("vault_path", "Vault Path"),
                 ("kv_version", "KV"),
                 ("env_scope", "Env Scope"),
+                ("rotation_ring", "Ring"),
+                ("rotation_path", "Rotation Path"),
+                ("rotation_readiness", "Readiness"),
                 ("owners", "Owner(s)"),
                 ("consuming_apps", "Consuming Apps"),
                 ("clusters", "Clusters"),
@@ -1323,6 +1673,9 @@ def render_markdown_report(
                     "vault_path": r.vault_path,
                     "kv_version": r.kv_version,
                     "env_scope": r.env_scope,
+                    "rotation_ring": r.rotation_ring,
+                    "rotation_path": r.rotation_path,
+                    "rotation_readiness": r.rotation_readiness,
                     "owners": ", ".join(r.owners),
                     "consuming_apps": app_count,
                     "clusters": len(r.clusters),
@@ -1345,6 +1698,9 @@ def render_markdown_report(
             ("vault_path", "Vault Path"),
             ("kv_version", "KV"),
             ("env_scope", "Env Scope"),
+            ("rotation_ring", "Ring"),
+            ("rotation_path", "Rotation Path"),
+            ("rotation_readiness", "Readiness"),
             ("owners", "Owner(s)"),
             ("owner_source", "Owner Source"),
             ("producer", "Producer"),
@@ -1358,6 +1714,9 @@ def render_markdown_report(
                 "vault_path": r.vault_path,
                 "kv_version": r.kv_version,
                 "env_scope": r.env_scope,
+                "rotation_ring": r.rotation_ring,
+                "rotation_path": r.rotation_path,
+                "rotation_readiness": r.rotation_readiness,
                 "owners": ", ".join(r.owners),
                 "owner_source": r.owner_source,
                 "producer": r.producer,
