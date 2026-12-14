@@ -39,7 +39,7 @@ These parameters match the [/app-sre/integration-spec-1.yml](https://github.com/
 | logs.googleChat           | ship error logs to Google Chat                                           | false                                                                   |
 | logs.slackErrorFilter     | send error logs to the separate Slack error channel                       | false                                                                   |
 | resources                 | CPU/Memory resource requests/limits                                      |                                                                         |
-| fluentdResources          | CPU/Memory resource requests/limits for Fluentd                          | {requests: {memory: 30Mi, cpu: 15m}, limits: {memory: 120Mi, cpu: 25m}} |
+| fluentdResources          | Fluentd CPU and memory settings when notifications are enabled           | {requests: {memory: 30Mi, cpu: 15m}, limits: {memory: 120Mi, cpu: 25m}} |
 | shards                    | number of shards to run integration with                                 | 1                                                                       |
 | sleepDurationSecs         | time to sleep in seconds between integration executions                  | 600s                                                                    |
 | state                     | integration is stateful                                                  | false                                                                   |
