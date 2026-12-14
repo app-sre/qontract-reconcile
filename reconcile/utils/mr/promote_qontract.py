@@ -322,6 +322,18 @@ class PromoteQontractReconcileCommercial(_QontractPromotion):
             replace_text=self.commit_sha,
         )
 
+        # Promote the named production manager. The staging manager tracks master.
+        self._process_by(
+            "json_path",
+            gitlab_cli=gitlab_cli,
+            path="data/services/sre-capabilities/cicd/saas.yaml",
+            search_text=(
+                "$.resourceTemplates[?(@.name == 'qontract-manager')].targets"
+                "[?(@.name == 'sre-capabilities-production')].ref"
+            ),
+            replace_text=self.commit_sha,
+        )
+
         # data/services/app-interface/cicd/ci-int/saas-qontract-api.yaml
         # (qontract-api-production ref bump + OPA sidecar digest pin, in one
         # read-modify-write - _process_by/_process_file_with_json_paths always

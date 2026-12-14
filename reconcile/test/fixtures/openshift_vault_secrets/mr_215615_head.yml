@@ -1,0 +1,11 @@
+---
+# Minimal causal slice from service/app-interface MR 215615 head
+# ebcc96f4ad7a0e0af5a810e1dad6ec2aabe17412.
+name: playbook-dispatcher-prod
+cluster: crcp01ue1
+openshiftResources:
+# Synthetic retained control: the incident Secret is absent, but the namespace
+# still reaches openshift-vault-secrets provider selection and realization.
+- provider: vault-secret
+  path: insights/secrets/insights-prod/playbook-dispatcher-prod/retained-sibling-control
+  version: 1
