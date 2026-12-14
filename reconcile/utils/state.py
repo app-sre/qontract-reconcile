@@ -28,7 +28,6 @@ from reconcile.typed_queries.app_interface_vault_settings import (
 )
 from reconcile.typed_queries.get_state_aws_account import get_state_aws_account
 from reconcile.utils.aws_api import aws_config_file_path
-from reconcile.utils.constants import DEFAULT_THREAD_POOL_SIZE
 from reconcile.utils.json import json_dumps
 from reconcile.utils.secret_reader import (
     SecretReaderBase,
@@ -49,14 +48,16 @@ class StateInaccessibleError(Exception):
 def init_state(
     integration: str,
     secret_reader: SecretReaderBase | None = None,
-    thread_pool_size: int = DEFAULT_THREAD_POOL_SIZE,
+    thread_pool_size: int | None = None,
 ) -> State:
     """
     Builds a State whose S3 connection pool is aligned with the integration's
     thread pool. Integrations that read state concurrently (e.g. via
     reconcile.utils.threaded.run) pass their thread_pool_size so the client
     retains one pooled connection per concurrent request instead of creating
-    and discarding connections beyond boto3's default of 10.
+    and discarding connections beyond botocore's default pool of 10.
+    Without thread_pool_size the client is built exactly as before: no
+    botocore Config is passed, so the pool size stays botocore's default.
     """
     if not secret_reader:
         vault_settings = get_app_interface_vault_settings()
@@ -67,9 +68,7 @@ def init_state(
     return State(
         integration=integration,
         bucket=s3_settings.bucket,
-        client=s3_settings.build_client(
-            max_pool_connections=max(thread_pool_size, DEFAULT_THREAD_POOL_SIZE)
-        ),
+        client=s3_settings.build_client(max_pool_connections=thread_pool_size),
     )
 
 
@@ -78,9 +77,7 @@ class S3StateConfiguration(BaseModel):
     region: str
 
     @abstractmethod
-    def build_client(
-        self, max_pool_connections: int = DEFAULT_THREAD_POOL_SIZE
-    ) -> S3Client:
+    def build_client(self, max_pool_connections: int | None = None) -> S3Client:
         pass
 
 
@@ -88,9 +85,7 @@ class S3CredsBasedStateConfiguration(S3StateConfiguration):
     access_key_id: str
     secret_access_key: str
 
-    def build_client(
-        self, max_pool_connections: int = DEFAULT_THREAD_POOL_SIZE
-    ) -> S3Client:
+    def build_client(self, max_pool_connections: int | None = None) -> S3Client:
         session = boto3.Session(
             aws_access_key_id=self.access_key_id,
             aws_secret_access_key=self.secret_access_key,
@@ -98,21 +93,29 @@ class S3CredsBasedStateConfiguration(S3StateConfiguration):
         )
         return session.client(
             "s3",
-            config=Config(max_pool_connections=max_pool_connections),
+            **_client_config_kwargs(max_pool_connections),
         )
 
 
 class S3ProfileBasedStateConfiguration(S3StateConfiguration):
     profile: str
 
-    def build_client(
-        self, max_pool_connections: int = DEFAULT_THREAD_POOL_SIZE
-    ) -> S3Client:
+    def build_client(self, max_pool_connections: int | None = None) -> S3Client:
         session = boto3.Session(profile_name=self.profile, region_name=self.region)
         return session.client(
             "s3",
-            config=Config(max_pool_connections=max_pool_connections),
+            **_client_config_kwargs(max_pool_connections),
         )
+
+
+def _client_config_kwargs(max_pool_connections: int | None) -> dict[str, Any]:
+    """
+    Pass a botocore Config only when the pool size is explicitly given, so
+    the default build keeps botocore's own pool default untouched.
+    """
+    if max_pool_connections is None:
+        return {}
+    return {"config": Config(max_pool_connections=max_pool_connections)}
 
 
 def acquire_state_settings(

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import boto3
 import pytest
@@ -13,7 +13,6 @@ from reconcile.gql_definitions.common.state_aws_account import AWSAccountV1
 from reconcile.gql_definitions.fragments.vault_secret import VaultSecret
 from reconcile.typed_queries.get_state_aws_account import get_state_aws_account
 from reconcile.utils import state
-from reconcile.utils.constants import DEFAULT_THREAD_POOL_SIZE
 from reconcile.utils.secret_reader import (
     ConfigSecretReader,
     SecretReaderBase,
@@ -26,6 +25,7 @@ from reconcile.utils.state import (
     StateInaccessibleError,
     TransactionStateObj,
     acquire_state_settings,
+    init_state,
 )
 
 if TYPE_CHECKING:
@@ -369,7 +369,8 @@ def test_build_client_aligns_s3_connection_pool_with_thread_pool(
         assert passed_config.max_pool_connections == max_pool_connections
 
 
-def test_build_client_defaults_to_boto3_default_pool() -> None:
+def test_build_client_defaults_to_boto3_default_pool(mocker: MockerFixture) -> None:
+    session_mock = mocker.patch.object(state.boto3, "Session", autospec=True)
     config = S3CredsBasedStateConfiguration(
         bucket=BUCKET,
         region=REGION,
@@ -377,14 +378,34 @@ def test_build_client_defaults_to_boto3_default_pool() -> None:
         secret_access_key=AWS_SECRET_ACCESS_KEY,
     )
 
-    client = config.build_client()
+    config.build_client()
 
-    # botocore's Config type does not declare max_pool_connections, so the
-    # attribute is asserted through Any: direct attribute access satisfies
-    # ruff B009, and Any suppresses mypy attr-defined without a
-    # warn_unused_ignores-sensitive type: ignore comment.
-    pool_config: Any = client.meta.config
-    assert pool_config.max_pool_connections == DEFAULT_THREAD_POOL_SIZE
+    # No thread_pool_size given: no botocore Config is passed at all, so the
+    # pool size stays botocore's own default.
+    for client_call in session_mock.return_value.client.call_args_list:
+        assert "config" not in client_call.kwargs
+
+
+def test_init_state_passes_thread_pool_size_to_client(
+    mocker: MockerFixture,
+) -> None:
+    session_mock = mocker.patch.object(state.boto3, "Session", autospec=True)
+    mocker.patch.object(state, "get_app_interface_vault_settings", autospec=True)
+    mocker.patch.object(
+        state,
+        "acquire_state_settings",
+        return_value=S3CredsBasedStateConfiguration(
+            bucket=BUCKET,
+            region=REGION,
+            access_key_id=AWS_ACCESS_KEY_ID,
+            secret_access_key=AWS_SECRET_ACCESS_KEY,
+        ),
+    )
+
+    init_state(integration="some-integration", thread_pool_size=20)
+
+    for client_call in session_mock.return_value.client.call_args_list:
+        assert client_call.kwargs["config"].max_pool_connections == 20
 
 
 def test_state_get_aws_account_by_name() -> None:
