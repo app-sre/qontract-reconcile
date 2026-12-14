@@ -379,7 +379,12 @@ def test_build_client_defaults_to_boto3_default_pool() -> None:
 
     client = config.build_client()
 
-    assert client.meta.config.max_pool_connections == DEFAULT_THREAD_POOL_SIZE
+    # botocore's Config type does not declare max_pool_connections, hence
+    # getattr instead of attribute access (mypy attr-defined)
+    assert (
+        getattr(client.meta.config, "max_pool_connections")
+        == DEFAULT_THREAD_POOL_SIZE
+    )
 
 
 def test_state_get_aws_account_by_name() -> None:
