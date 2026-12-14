@@ -885,10 +885,8 @@ def fetch_desired_state(
         # the affected Secret is skipped and the other resources keep
         # reconciling. the missing version stays an error for every
         # other caller (fail-closed default).
-        if (
-            skip_missing_vault_secret
-            and resource["provider"] == "vault-secret"
-            and isinstance(e.__cause__, SecretVersionNotFoundError)
+        if skip_missing_vault_secret and isinstance(
+            e.__cause__, SecretVersionNotFoundError
         ):
             _record_missing_vault_secret(
                 missing_secrets if missing_secrets is not None else set(),
