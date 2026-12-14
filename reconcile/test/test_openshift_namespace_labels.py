@@ -341,3 +341,46 @@ class TestOpenshiftNamespaceLabels(TestCase):
         self.state.add.assert_not_called()
         oc = self.oc_clients[c1]
         oc.label.assert_not_called()
+
+    def test_no_init_projects(self) -> None:
+        """OCMap must not initialize projects: the fetched projects set is
+        unused in this integration and its init costs a full project-list
+        API call plus an API-discovery call per cluster"""
+        self.test_ns = [
+            NS(c1, "namespace", k1v1, k1, k1v1),
+        ]
+        run_integration()
+        kwargs = self.init_oc_map.call_args.kwargs
+        self.assertEqual(self.init_oc_map.call_count, 1)
+        self.assertNotIn("init_projects", kwargs)
+        self.assertEqual(
+            openshift_namespace_labels.QONTRACT_INTEGRATION, kwargs["integration"]
+        )
+
+
+class TestGetManaged(TestCase):
+    """get_managed() reads the managed state per namespace. Missing desired
+    state or a missing state key registers nothing, a state entry registers
+    the managed labels - threaded across the pool."""
+
+    def test_get_managed(self) -> None:
+        m = openshift_namespace_labels
+        desired: dict[str, str | None] = dict(k1v1)
+        inv = m.LabelInventory()
+        inv.set(cluster=c1, namespace="ns-with-state", type=m.DESIRED, labels=desired)
+        inv.set(cluster=c1, namespace="ns-no-state", type=m.DESIRED, labels=desired)
+        inv.set(cluster=c2, namespace="ns-not-desired", type=m.CURRENT, labels={})
+
+        state = Mock()
+        key_with_state = state_key(c1, "ns-with-state")
+        state.ls.return_value = [f"/{key_with_state}"]
+        state.get.side_effect = lambda key, default: (
+            ["k1"] if key == key_with_state else default
+        )
+
+        m.get_managed(inv, state, thread_pool_size=2)
+
+        self.assertEqual(inv.get(c1, "ns-with-state", m.MANAGED), ["k1"])
+        self.assertIsNone(inv.get(c1, "ns-no-state", m.MANAGED))
+        self.assertIsNone(inv.get(c2, "ns-not-desired", m.MANAGED))
+        state.get.assert_called_once_with(key_with_state, [])

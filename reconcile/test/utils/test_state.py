@@ -25,6 +25,7 @@ from reconcile.utils.state import (
     StateInaccessibleError,
     TransactionStateObj,
     acquire_state_settings,
+    init_state,
 )
 
 if TYPE_CHECKING:
@@ -340,6 +341,71 @@ def test_acquire_state_settings_no_settings(mocker: MockerFixture) -> None:
 
     with pytest.raises(StateInaccessibleError):
         acquire_state_settings(secret_reader=MockAWSCredsSecretReader())
+
+
+def test_build_client_aligns_s3_connection_pool_with_thread_pool(
+    mocker: MockerFixture,
+) -> None:
+    session_mock = mocker.patch.object(state.boto3, "Session", autospec=True)
+    max_pool_connections = 20
+
+    creds_config = S3CredsBasedStateConfiguration(
+        bucket=BUCKET,
+        region=REGION,
+        access_key_id=AWS_ACCESS_KEY_ID,
+        secret_access_key=AWS_SECRET_ACCESS_KEY,
+    )
+    profile_config = S3ProfileBasedStateConfiguration(
+        bucket=BUCKET,
+        region=REGION,
+        profile="profile",
+    )
+
+    creds_config.build_client(max_pool_connections=max_pool_connections)
+    profile_config.build_client(max_pool_connections=max_pool_connections)
+
+    for client_call in session_mock.return_value.client.call_args_list:
+        passed_config = client_call.kwargs["config"]
+        assert passed_config.max_pool_connections == max_pool_connections
+
+
+def test_build_client_defaults_to_boto3_default_pool(mocker: MockerFixture) -> None:
+    session_mock = mocker.patch.object(state.boto3, "Session", autospec=True)
+    config = S3CredsBasedStateConfiguration(
+        bucket=BUCKET,
+        region=REGION,
+        access_key_id=AWS_ACCESS_KEY_ID,
+        secret_access_key=AWS_SECRET_ACCESS_KEY,
+    )
+
+    config.build_client()
+
+    # No thread_pool_size given: no botocore Config is passed at all, so the
+    # pool size stays botocore's own default.
+    for client_call in session_mock.return_value.client.call_args_list:
+        assert "config" not in client_call.kwargs
+
+
+def test_init_state_passes_thread_pool_size_to_client(
+    mocker: MockerFixture,
+) -> None:
+    session_mock = mocker.patch.object(state.boto3, "Session", autospec=True)
+    mocker.patch.object(state, "get_app_interface_vault_settings", autospec=True)
+    mocker.patch.object(
+        state,
+        "acquire_state_settings",
+        return_value=S3CredsBasedStateConfiguration(
+            bucket=BUCKET,
+            region=REGION,
+            access_key_id=AWS_ACCESS_KEY_ID,
+            secret_access_key=AWS_SECRET_ACCESS_KEY,
+        ),
+    )
+
+    init_state(integration="some-integration", thread_pool_size=20)
+
+    for client_call in session_mock.return_value.client.call_args_list:
+        assert client_call.kwargs["config"].max_pool_connections == 20
 
 
 def test_state_get_aws_account_by_name() -> None:
