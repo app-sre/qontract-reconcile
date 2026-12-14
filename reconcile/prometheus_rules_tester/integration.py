@@ -20,7 +20,10 @@ from reconcile.utils import (
     gql,
     promtool,
 )
-from reconcile.utils.jinja2.utils import process_extracurlyjinja2_template
+from reconcile.utils.jinja2.utils import (
+    Jinja2TemplateCache,
+    process_extracurlyjinja2_template,
+)
 from reconcile.utils.runtime.integration import DesiredStateShardConfig
 from reconcile.utils.secret_reader import create_secret_reader
 from reconcile.utils.semver_helper import make_semver
@@ -77,8 +80,39 @@ class RuleToFetch(BaseModel):
     resource: dict[str, Any]
 
 
+def fetch_test_files(test_paths: Iterable[str], chunk_size: int = 50) -> dict[str, str]:
+    """Fetches multiple resource files in as few round trips as possible.
+
+    Individual paths that are not returned exactly once by the server fall
+    back to a regular single-resource fetch, preserving the error behavior
+    of gql.get_resource.
+    """
+    paths = sorted(set(test_paths))
+    if not paths:
+        return {}
+
+    gqlapi = gql.get_api()
+    result: dict[str, str] = {}
+    for chunk_start in range(0, len(paths), chunk_size):
+        chunk = paths[chunk_start : chunk_start + chunk_size]
+        query = "{ %s }" % " ".join(
+            f"t{i}: resources_v1(path: {json.dumps(path)}) {{ path content }}"
+            for i, path in enumerate(chunk)
+        )
+        response = gqlapi.query(query, skip_validation=True)
+        for i, path in enumerate(chunk):
+            resources = response[f"t{i}"]
+            if len(resources) == 1:
+                result[path] = resources[0]["content"]
+    return result
+
+
 def fetch_rule_and_tests(
-    rule: RuleToFetch, secret_reader: SecretReaderBase, repo_url: str
+    rule: RuleToFetch,
+    secret_reader: SecretReaderBase,
+    repo_url: str,
+    cache: Jinja2TemplateCache,
+    prefetched_tests: Mapping[str, str],
 ) -> Test:
     """Fetches associated data from a rule and builds a Test object"""
     if "add_path_to_prom_rules" not in rule.resource:
@@ -89,6 +123,7 @@ def fetch_rule_and_tests(
         parent=rule.namespace,
         secret_reader=secret_reader,
         repo_url=repo_url,
+        cache=cache,
     )
 
     rule_body = openshift_resource.body
@@ -102,13 +137,17 @@ def fetch_rule_and_tests(
 
     tests: list[TestContent] = []
     for test_path in rule.resource.get("tests") or []:
-        test_raw_yaml = gql.get_resource(test_path)["content"]
+        if test_path in prefetched_tests:
+            test_raw_yaml = prefetched_tests[test_path]
+        else:
+            test_raw_yaml = gql.get_resource(test_path)["content"]
 
         if rule.resource["type"] == "resource-template-extracurlyjinja2":
             test_raw_yaml = process_extracurlyjinja2_template(
                 body=test_raw_yaml,
                 vars=variables,
                 secret_reader=secret_reader,
+                cache=cache,
             )
 
         test_yaml_spec = yaml.safe_load(test_raw_yaml)
@@ -152,6 +191,7 @@ def get_rules_and_tests(
     ]
 
     iterable: list[RuleToFetch] = []
+    test_paths: set[str] = set()
     for namespace in namespace_with_prom_rules:
         prom_rules = [
             r for r in namespace["openshiftResources"] if r["provider"] in PROVIDERS
@@ -163,13 +203,29 @@ def get_rules_and_tests(
             )
             for resource in prom_rules
         )
+        test_paths.update(
+            test_path
+            for resource in prom_rules
+            for test_path in resource.get("tests") or []
+        )
 
+    # fetching all referenced test files upfront in a few batched queries
+    # saves hundreds of round trips compared to fetching them one by one
+    # while the rules are processed.
+    prefetched_tests = fetch_test_files(test_paths)
+
+    # a single cache instance is shared by all template renderings of this
+    # run. it is created per get_rules_and_tests call, so that early exit
+    # runs that fetch the desired state once per bundle do not share cached
+    # lookup results between bundles.
     return threaded.run(
         func=fetch_rule_and_tests,
         iterable=iterable,
         thread_pool_size=thread_pool_size,
         secret_reader=create_secret_reader(use_vault=settings.vault),
         repo_url=settings.repo_url,
+        cache=Jinja2TemplateCache(),
+        prefetched_tests=prefetched_tests,
     )
 
 
