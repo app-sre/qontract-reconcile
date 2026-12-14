@@ -36,6 +36,15 @@ if TYPE_CHECKING:
 
 DEFAULT_CHECKPOINT_LABELS = ("sre-checkpoint",)
 
+# Shared session for URL probes: reuses TCP/TLS connections to the same
+# host. Most probed URLs point at a small number of hosts, so this
+# turns hundreds of full DNS+TCP+TLS handshakes into a few reused
+# connections. Behavior is otherwise identical to a plain
+# requests.get: same timeout, same exceptions. Cookies set by login
+# redirects do persist on the session; they don't affect the < 400
+# verdict.
+_URL_PROBE_SESSION = requests.Session()
+
 # We reject the full RFC 5322 standard since many clients will choke
 # with some carefully crafted valid addresses.
 EMAIL_ADDRESS_REGEXP = re.compile(r"^\w+[-\w\.]*@(?:\w[-\w]*\w\.)+\w+")
@@ -59,7 +68,7 @@ def url_makes_sense(url: str) -> bool:
     if not url:
         return False
     try:
-        rs = requests.get(url, verify=False, timeout=60)
+        rs = _URL_PROBE_SESSION.get(url, verify=False, timeout=60)
     except requests.exceptions.ConnectionError:
         return False
     # Codes above NOT_FOUND mean the URL to the document doesn't
