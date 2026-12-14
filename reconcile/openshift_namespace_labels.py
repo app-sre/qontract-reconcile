@@ -470,7 +470,10 @@ def run(
     _LOG.debug("Collecting desired state ...")
     get_desired(inventory, oc_map, namespaces)
 
-    state = init_state(integration=QONTRACT_INTEGRATION)
+    state = init_state(
+        integration=QONTRACT_INTEGRATION,
+        thread_pool_size=thread_pool_size,
+    )
     if defer:
         defer(state.cleanup)
     _LOG.debug("Collecting managed state ...")

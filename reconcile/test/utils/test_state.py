@@ -13,6 +13,7 @@ from reconcile.gql_definitions.common.state_aws_account import AWSAccountV1
 from reconcile.gql_definitions.fragments.vault_secret import VaultSecret
 from reconcile.typed_queries.get_state_aws_account import get_state_aws_account
 from reconcile.utils import state
+from reconcile.utils.constants import DEFAULT_THREAD_POOL_SIZE
 from reconcile.utils.secret_reader import (
     ConfigSecretReader,
     SecretReaderBase,
@@ -340,6 +341,45 @@ def test_acquire_state_settings_no_settings(mocker: MockerFixture) -> None:
 
     with pytest.raises(StateInaccessibleError):
         acquire_state_settings(secret_reader=MockAWSCredsSecretReader())
+
+
+def test_build_client_aligns_s3_connection_pool_with_thread_pool(
+    mocker: MockerFixture,
+) -> None:
+    session_mock = mocker.patch.object(state.boto3, "Session", autospec=True)
+    max_pool_connections = 20
+
+    creds_config = S3CredsBasedStateConfiguration(
+        bucket=BUCKET,
+        region=REGION,
+        access_key_id=AWS_ACCESS_KEY_ID,
+        secret_access_key=AWS_SECRET_ACCESS_KEY,
+    )
+    profile_config = S3ProfileBasedStateConfiguration(
+        bucket=BUCKET,
+        region=REGION,
+        profile="profile",
+    )
+
+    creds_config.build_client(max_pool_connections=max_pool_connections)
+    profile_config.build_client(max_pool_connections=max_pool_connections)
+
+    for client_call in session_mock.return_value.client.call_args_list:
+        passed_config = client_call.kwargs["config"]
+        assert passed_config.max_pool_connections == max_pool_connections
+
+
+def test_build_client_defaults_to_boto3_default_pool() -> None:
+    config = S3CredsBasedStateConfiguration(
+        bucket=BUCKET,
+        region=REGION,
+        access_key_id=AWS_ACCESS_KEY_ID,
+        secret_access_key=AWS_SECRET_ACCESS_KEY,
+    )
+
+    client = config.build_client()
+
+    assert client.meta.config.max_pool_connections == DEFAULT_THREAD_POOL_SIZE
 
 
 def test_state_get_aws_account_by_name() -> None:
