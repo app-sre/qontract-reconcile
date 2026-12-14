@@ -173,6 +173,46 @@ def test_template_logs_slack(
     assert template == expected
 
 
+@pytest.mark.parametrize(
+    ("trigger", "slack", "webhook_variable", "secret_key"),
+    [
+        (False, False, "SLACK_WEBHOOK_URL", "slack.webhook_url"),
+        (True, False, "SLACK_TRIGGERS_WEBHOOK_URL", "slack.triggers_url"),
+        (False, True, "SLACK_WEBHOOK_URL", "slack.webhook_url"),
+    ],
+)
+def test_template_logs_gov_slack(
+    helm_integration_specs: Sequence[HelmIntegrationSpec],
+    trigger: bool,
+    slack: bool,
+    webhook_variable: str,
+    secret_key: str,
+) -> None:
+    integration = helm_integration_specs[0]
+    integration.trigger = trigger
+    integration.logs = IntegrationSpecLogsV1(
+        slack=slack, googleChat=None, slackErrorFilter=None, govSlack=True
+    )
+    template = helm.template(build_helm_values(helm_integration_specs))
+    deployment = next(obj for obj in template["objects"] if obj["kind"] == "Deployment")
+    pod = deployment["spec"]["template"]["spec"]
+
+    containers = {container["name"]: container for container in pod["containers"]}
+    assert any(env["name"] == "LOG_FILE" for env in containers["int"]["env"])
+    assert any(
+        mount["name"] == "logs" for mount in containers["fluentd"]["volumeMounts"]
+    )
+
+    config = next(c for c in pod["initContainers"] if c["name"] == "config")
+    env = {entry["name"]: entry for entry in config["env"]}
+    assert env[webhook_variable]["valueFrom"]["secretKeyRef"] == {
+        "name": "app-interface",
+        "key": secret_key,
+    }
+    assert f"webhook_url ${{{webhook_variable}}}" in config["args"][0]
+    assert config["args"][0].count("@type slack") == 1
+
+
 def test_template_shards(
     gql_class_factory: Callable[..., ShardSpec],
     helm_integration_specs: Sequence[HelmIntegrationSpec],

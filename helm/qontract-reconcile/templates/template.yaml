@@ -6,7 +6,8 @@ metadata:
 objects:
 {{- range $i, $integration := .Values.integrations }}
 {{- $logs := $integration.logs | default dict -}}
-{{- $notifications := or $logs.slack $logs.googleChat $logs.slackErrorFilter -}}
+{{- $slackNotifications := or $logs.slack $logs.govSlack -}}
+{{- $notifications := or $slackNotifications $logs.googleChat $logs.slackErrorFilter -}}
 {{- range $shard := $integration.shard_specs }}
 - apiVersion: apps/v1
   {{- if $integration.cache }}
@@ -91,7 +92,7 @@ objects:
             limits:
               memory: 20Mi
           env:
-          {{- if $logs.slack }}
+          {{- if $slackNotifications }}
           - name: SLACK_WEBHOOK_URL
             valueFrom:
               secretKeyRef:
@@ -110,7 +111,7 @@ objects:
             value: ${SLACK_CHANNEL}
           {{- end }}
           {{- end }}
-          {{- if or $logs.slack $logs.slackErrorFilter }}
+          {{- if or $slackNotifications $logs.slackErrorFilter }}
           - name: SLACK_ICON_EMOJI
             value: ${SLACK_ICON_EMOJI}
           {{- end }}
@@ -142,25 +143,6 @@ objects:
               secretKeyRef:
                 key: google_chat.webhook_url
                 name: app-interface
-          {{- end }}
-          {{- if eq $.Values.gov_slack "true" }}
-          {{- /*
-          "*-triggers" integrations will be sent to a separate gov_slack channel as
-          they are much noisier than other integrations
-          */}}
-          {{- if $integration.trigger }}
-          - name: GOV_SLACK_WEBHOOK_URL
-            valueFrom:
-              secretKeyRef:
-                key: slack.triggers_url
-                name: app-interface
-          {{- else }}
-          - name: GOV_SLACK_WEBHOOK_URL
-            valueFrom:
-              secretKeyRef:
-                key: slack.webhook_url
-                name: app-interface
-          {{- end }}
           {{- end }}
           - name: POD_NAME
             valueFrom:
@@ -227,7 +209,7 @@ objects:
 
             <match integration>
               @type copy
-              {{- if $logs.slack }}
+              {{- if $slackNotifications }}
               <store>
                 @type slack
                 {{- if $integration.trigger }}
@@ -276,28 +258,6 @@ objects:
               <buffer>
                 @type file
                 path /fluentd/buffer
-
-                flush_mode interval
-                flush_interval 15s
-                flush_at_shutdown true
-
-                retry_max_times 0
-                retry_wait 30
-
-                disable_chunk_backup true
-              </buffer>
-            </match>
-            {{- end }}
-
-            {{- if eq $.Values.gov_slack "true" }}
-            <match gov_slack>
-              @type teams
-              webhook_url "${GOV_SLACK_WEBHOOK_URL}&threadKey=${POD_NAME}"
-              text "<%= Time.at(time) %> [${POD_NAME}] <%= record['message'] %>\n\n"
-              buffered true
-              <buffer>
-                @type file
-                path /fluentd/buffer/gov-slack
 
                 flush_mode interval
                 flush_interval 15s
@@ -599,7 +559,7 @@ objects:
             mountPath: /fluentd/log/
           - name: fluentd-config
             mountPath: /fluentd/etc/
-          {{- if or $logs.googleChat (eq $.Values.gov_slack "true") }}
+          {{- if $logs.googleChat }}
           - name: buffer
             mountPath: /fluentd/buffer
           {{- end }}
@@ -636,7 +596,7 @@ objects:
         {{- end }}
         - name: tmp-dir
           emptyDir: { }
-        {{- if and $notifications (or $logs.googleChat (eq $.Values.gov_slack "true")) }}
+        {{- if $logs.googleChat }}
         - name: buffer
           emptyDir: {}
         {{- end }}
