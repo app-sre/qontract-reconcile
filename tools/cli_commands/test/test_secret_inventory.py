@@ -8,6 +8,7 @@ import pytest
 from click.testing import CliRunner
 
 from reconcile.gql_definitions.vault_secret_inventory.vault_secret_inventory import (
+    NamespaceOpenshiftResourceVaultSecretV1,
     VaultSecretInventoryQueryData,
 )
 from tools import qontract_cli
@@ -1542,7 +1543,7 @@ def test_get_configured_vault_output_path(mocker: MockerFixture) -> None:
     assert get_configured_vault_output_path() is None
 
 
-def test_derive_rotation_path_and_ring() -> None:
+def test_derive_rotation_path_and_ring(caplog: pytest.LogCaptureFixture) -> None:
     assert derive_rotation_path("graphql-er-spec", "erv2", ()) == "appsre-erv2"
     assert (
         derive_rotation_path("graphql-er-spec", "terraform-resources", ())
@@ -1569,10 +1570,123 @@ def test_derive_rotation_path_and_ring() -> None:
     assert derive_rotation_ring("aws-iam-key", {}) == "P1-Outer"
     assert derive_rotation_ring("rds-password", {}) == "P2-Inner"
     assert derive_rotation_ring("elasticache-auth", {}) == "P2-Inner"
+    assert derive_rotation_ring("msk-scram", {}) == "P2-Inner"
     assert derive_rotation_ring("pull-secret", {}) == "P2-Inner"
+    assert derive_rotation_ring("ssh-key", {}) == "P2-Inner"
     assert derive_rotation_ring("tls-cert", {}) == "P3-Low"
     assert derive_rotation_ring("unknown", {}) == "unclassified"
-    assert derive_rotation_ring("unknown", {"rotationRing": "P1-Outer"}) == "P1-Outer"
+    assert derive_rotation_ring("unknown", {"rotationRing": "p1-outer"}) == "P1-Outer"
+
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        assert (
+            derive_rotation_ring("unknown", {"rotationRing": "unknown"})
+            == "unclassified"
+        )
+        assert (
+            derive_rotation_ring("rds-password", {"rotationRing": "P9-Typo"})
+            == "P2-Inner"
+        )
+    assert "Unrecognized declared rotationRing 'unknown'" in caplog.text
+    assert "Unrecognized declared rotationRing 'P9-Typo'" in caplog.text
+
+
+def test_mixed_pinning_unknown_mount_malformed_expiration_and_declared_ring(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    raw = _sample_raw_gql_data()
+    # Malformed expirationDate on app-sre logs a warning and is treated as active
+    raw["roles"][0]["expirationDate"] = "not-a-date"
+    # Add a second consumer for osd-sre/ims/ims-prod with version: 0 (mixed pinning)
+    # and a secret on an unconfigured mount (kv_version == "unknown").
+    raw["namespaces"][0]["openshiftResources"].extend([
+        {
+            "provider": "vault-secret",
+            "path": "osd-sre/ims/ims-prod",
+            "version": 0,
+            "name": "ims-prod-unpinned",
+            "type": "Opaque",
+            "annotations": json.dumps({"qontract.recycle": "true"}),
+            "labels": None,
+        },
+        {
+            "provider": "vault-secret",
+            "path": "unconfigured-mount/app/secret",
+            "version": 1,
+            "name": "unknown-mount-secret",
+            "type": "Opaque",
+            "annotations": None,
+            "labels": None,
+        },
+    ])
+
+    class _VaultSecretWithMeta(NamespaceOpenshiftResourceVaultSecretV1):
+        metadata: dict[str, Any] | None = None
+
+    gql_data = _sample_gql_data(raw)
+    # Exercise merged_declared -> derive_rotation_ring plumbing through build_inventory
+    assert gql_data.namespaces is not None
+    assert gql_data.namespaces[0].openshift_resources is not None
+    gql_data.namespaces[0].openshift_resources.append(
+        _VaultSecretWithMeta(
+            provider="vault-secret",
+            path="osd-sre/ims/declared-ring",
+            version=0,
+            name="declared-ring",
+            type="Opaque",
+            annotations=None,
+            labels=None,
+            metadata={"rotationRing": "p1-outer"},
+        )
+    )
+
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        records = build_inventory(
+            gql_data,
+            vault_instance="https://vault.devshift.net",
+        )
+    assert "Role app-sre has unparseable expirationDate 'not-a-date'" in caplog.text
+    by_path = {r.vault_path: r for r in records}
+
+    # Mixed pinning: 1 pinned (version=3) + 1 unpinned (version=0), both auto-recycle
+    ims = by_path["osd-sre/ims/ims-prod"]
+    assert ims.pinned_consumer_count == 1
+    assert ims.rotation_readiness == "mixed-pin+recycle"
+    assert ims.has_active_vault_writers is True
+    assert "no-active-vault-write-users" not in ims.gaps
+
+    # Unknown mount reports unknown-mount-version instead of auto-sync
+    unknown_mount = by_path["unconfigured-mount/app/secret"]
+    assert unknown_mount.kv_version == "unknown"
+    assert unknown_mount.rotation_readiness == "unknown-mount-version"
+
+    # Declared rotationRing flows through _append_consumer -> merged_declared -> rotation_ring
+    declared = by_path["osd-sre/ims/declared-ring"]
+    assert declared.rotation_ring == "P1-Outer"
+
+    # Mixed pinning without auto-recycle on all refs -> mixed-pin (manual restart)
+    raw_manual = _sample_raw_gql_data()
+    raw_manual["namespaces"][0]["openshiftResources"].append({
+        "provider": "vault-secret",
+        "path": "osd-sre/ims/ims-prod",
+        "version": 0,
+        "name": "ims-prod-unpinned-no-recycle",
+        "type": "Opaque",
+        "annotations": None,
+        "labels": None,
+    })
+    manual_by_path = {
+        r.vault_path: r
+        for r in build_inventory(
+            _sample_gql_data(raw_manual),
+            vault_instance="https://vault.devshift.net",
+        )
+    }
+    assert (
+        manual_by_path["osd-sre/ims/ims-prod"].rotation_readiness
+        == "mixed-pin (manual restart)"
+    )
 
 
 def test_rotation_readiness_stale_owner_roles_and_report_legend() -> None:

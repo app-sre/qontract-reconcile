@@ -194,10 +194,18 @@ class SecretRecord:
 
     @property
     def rotation_readiness(self) -> str:
-        if not self.has_pinned_consumers:
+        if self.kv_version not in {"kv-v1", "kv-v2"}:
+            return "unknown-mount-version"
+        pinned = self.pinned_consumer_count
+        total = len(self.consumers)
+        if pinned == 0:
             if self.has_all_auto_recycle:
                 return "auto-sync+recycle"
             return "auto-sync (manual restart)"
+        if pinned < total:
+            if self.has_all_auto_recycle:
+                return "mixed-pin+recycle"
+            return "mixed-pin (manual restart)"
         if self.has_all_auto_recycle:
             return "mr-pinned+recycle"
         return "mr-pinned (manual restart)"
@@ -479,6 +487,11 @@ _P2_INNER_CREDENTIAL_TYPES = frozenset({
     "ssh-key",
 })
 _P3_LOW_CREDENTIAL_TYPES = frozenset({"tls-cert"})
+_ROTATION_RING_CANONICAL: dict[str, str] = {
+    "p1-outer": "P1-Outer",
+    "p2-inner": "P2-Inner",
+    "p3-low": "P3-Low",
+}
 
 
 def derive_rotation_path(
@@ -507,7 +520,13 @@ def derive_rotation_ring(
     """Derive incident rotation priority ring from declared metadata or credential type."""
     declared = str(declared_metadata.get("rotationRing") or "").strip()
     if declared:
-        return declared
+        canonical = _ROTATION_RING_CANONICAL.get(declared.lower())
+        if canonical:
+            return canonical
+        logging.warning(
+            "Unrecognized declared rotationRing %r; falling back to credential type",
+            declared,
+        )
     if credential_type in _P1_OUTER_CREDENTIAL_TYPES:
         return "P1-Outer"
     if credential_type in _P2_INNER_CREDENTIAL_TYPES:
@@ -517,12 +536,19 @@ def derive_rotation_ring(
     return "unclassified"
 
 
-def _is_role_expired(expiration_date: str | None) -> bool:
+def _is_role_expired(
+    expiration_date: str | None, *, role_name: str | None = None
+) -> bool:
     if not expiration_date:
         return False
     try:
         return date_expired(expiration_date)
     except ValueError:
+        logging.warning(
+            "Role %s has unparseable expirationDate %r; treating as active",
+            role_name or "<unknown>",
+            expiration_date,
+        )
         return False
 
 
@@ -723,7 +749,9 @@ def build_inventory(
     for role in gql_data.roles or ():
         if not role.name:
             continue
-        if not role.users or _is_role_expired(role.expiration_date):
+        if not role.users or _is_role_expired(
+            role.expiration_date, role_name=role.name
+        ):
             stale_human_roles.add(role.name)
         for perm in role.oidc_permissions or ():
             if not isinstance(perm, OidcPermissionVaultV1):
@@ -1193,7 +1221,7 @@ _REPORT_LEGEND = textwrap.dedent("""
 
     | Value | Meaning |
     | --- | --- |
-    | `P1-Outer` | High-priority external authentication credentials (e.g., AWS IAM keys or secrets explicitly tagged `P1-Outer`). |
+    | `P1-Outer` | High-priority external authentication credentials (currently derived from `aws-iam-key`). |
     | `P2-Inner` | Internal platform, database, and delivery credentials (`rds-password`, `elasticache-auth`, `msk-scram`, `pull-secret`, `ssh-key`). |
     | `P3-Low` | Lower-priority / typically out-of-scope credentials for auth-only rotations (e.g., non-authentication `tls-cert`). |
     | `unclassified` | Opaque secret whose credential type and priority ring are not yet classified. |
@@ -1209,8 +1237,11 @@ _REPORT_LEGEND = textwrap.dedent("""
     | `unassigned` | No human Vault write role or automation producer found; likely requires AppSRE triage. |
     | `auto-sync+recycle` | Unpinned in `app-interface` and all consumers auto-recycle pods (lowest-toil rotation). |
     | `auto-sync (manual restart)` | Unpinned in `app-interface`, but one or more consumers may need a manual pod restart. |
-    | `mr-pinned+recycle` | Requires an `app-interface` MR to bump `version:`, then pods auto-recycle. |
-    | `mr-pinned (manual restart)` | Requires an `app-interface` MR to bump `version:` and manual pod restart verification (highest toil; blocked during GitLab maintenance). |
+    | `mixed-pin+recycle` | Some consumers are unpinned (auto-sync immediately) while others pin `version:` (lag behind until an `app-interface` MR bumps them); all consumers auto-recycle. |
+    | `mixed-pin (manual restart)` | Some consumers auto-sync while others pin `version:` (MR-dependent), and one or more consumers may need a manual pod restart. |
+    | `mr-pinned+recycle` | All consumers pin `version:` and require an `app-interface` MR to bump it, then pods auto-recycle. |
+    | `mr-pinned (manual restart)` | All consumers pin `version:` (MR-dependent; blocked during GitLab maintenance) and require manual pod restart verification. |
+    | `unknown-mount-version` | Vault mount is not configured in `vault_secret_engines` for this instance, so KV v1 vs. KV v2 pinning behavior cannot be determined offline. |
 
     ### Ownership Sources, KV Versions & Gap Flags
 
