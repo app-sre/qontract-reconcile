@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from contextlib import asynccontextmanager
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 
 import httpx2
@@ -180,9 +181,16 @@ def liveness() -> dict[str, str]:
     }
 
 
-@app.get("/health/ready", operation_id="readiness", tags=["Health"])
-def readiness(health_status: HealthResponseDep) -> HealthResponse:
-    """Readiness probe - returns 200 if service is ready to accept requests."""
+@app.get(
+    "/health/ready",
+    operation_id="readiness",
+    tags=["Health"],
+    responses={HTTPStatus.SERVICE_UNAVAILABLE: {"model": HealthResponse}},
+)
+def readiness(health_status: HealthResponseDep, response: Response) -> HealthResponse:
+    """Report dependency health and return 503 when a dependency is unhealthy."""
+    if health_status.status == "unhealthy":
+        response.status_code = HTTPStatus.SERVICE_UNAVAILABLE
     return health_status
 
 

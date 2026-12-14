@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import threading
 from abc import ABC, abstractmethod
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
 import redis.exceptions
@@ -63,7 +63,13 @@ class CacheBackend(ABC):
     def get_instance(
         cls,
         backend_type: str,
-        **kwargs: Any,
+        *,
+        client: Redis | None = None,
+        client_factory: Callable[[], Redis] | None = None,
+        serializer: Callable[[Any], str] | None = None,
+        deserializer: Callable[[str], Any] | None = None,
+        memory_max_size: int = 1000,
+        memory_ttl: int = 60,
     ) -> CacheBackend:
         """Get singleton cache instance for backend type (thread-safe factory).
 
@@ -72,45 +78,62 @@ class CacheBackend(ABC):
 
         Args:
             backend_type: Cache backend type ("redis", "dynamodb", etc.)
-            **kwargs: Backend-specific initialization parameters
-                     (e.g., client, memory_max_size, memory_ttl)
+            client: Existing Redis client to use.
+            client_factory: Creates a Redis client if none is supplied and no singleton exists.
+            serializer: Function to serialize objects to strings (default: json_dumps).
+            deserializer: Function to deserialize strings to objects (default: json_loads).
+            memory_max_size: Max items in memory cache (LRU eviction). 0 = disabled.
+            memory_ttl: Memory cache TTL in seconds.
 
         Returns:
             Singleton CacheBackend instance for the specified backend type
 
         Raises:
             ValueError: If backend_type is not supported
+            TypeError: If a new Redis backend needs a client and neither input is supplied
 
         Example:
             from redis import Redis
             cache = CacheBackend.get_instance(
                 backend_type="redis",
-                client=Redis.from_url("redis://localhost"),
+                client_factory=lambda: Redis.from_url("redis://localhost"),
                 memory_max_size=1000,
                 memory_ttl=60,
             )
         """
         # Fast path: Check if instance exists (no lock needed)
-        if backend_type in cls._instances:
-            return cls._instances[backend_type]
+        if instance := cls._instances.get(backend_type):
+            return instance
 
         # Slow path: Create new instance (thread-safe)
         with cls._lock:
             # Double-check after acquiring lock
-            if backend_type not in cls._instances:
-                # Factory: Create backend based on type
-                # Import moved inside to avoid circular imports
-                if backend_type == "redis":
-                    from qontract_api.cache.redis import (  # ruff: ignore[import-outside-top-level]
-                        RedisCacheBackend,
-                    )
+            if instance := cls._instances.get(backend_type):
+                return instance
 
-                    cls._instances[backend_type] = RedisCacheBackend(**kwargs)
-                else:
-                    msg = f"Unsupported cache backend: {backend_type}"
-                    raise ValueError(msg)
+            if backend_type != "redis":
+                msg = f"Unsupported cache backend: {backend_type}"
+                raise ValueError(msg)
 
-        return cls._instances[backend_type]
+            from qontract_api.cache.redis import (  # ruff: ignore[import-outside-top-level]
+                RedisCacheBackend,
+            )
+
+            if client is None:
+                if client_factory is None:
+                    msg = "A Redis cache requires a client or client factory"
+                    raise TypeError(msg)
+                client = client_factory()
+
+            instance = RedisCacheBackend(
+                client=client,
+                serializer=serializer,
+                deserializer=deserializer,
+                memory_max_size=memory_max_size,
+                memory_ttl=memory_ttl,
+            )
+            cls._instances[backend_type] = instance
+            return instance
 
     @classmethod
     def reset_singleton(cls, backend_type: str | None = None) -> None:
@@ -155,6 +178,7 @@ class CacheBackend(ABC):
         """
         self.serializer = serializer or json_dumps
         self.deserializer = deserializer or json_loads
+        self._memory_cache_lock = threading.RLock()
         self._memory_cache: TTLCache[str, Any] | None = None
 
         # Tier 1: In-memory cache (Python objects, no serialization overhead)
@@ -204,7 +228,8 @@ class CacheBackend(ABC):
         """
         # Tier 1: Delete from memory cache
         if self._memory_cache is not None:
-            self._memory_cache.pop(key, None)
+            with self._memory_cache_lock:
+                self._memory_cache.pop(key, None)
 
         # Tier 2: Delete from Redis backend
         self._delete_from_backend(key)
@@ -247,7 +272,8 @@ class CacheBackend(ABC):
         Does not affect Redis cache (Tier 2).
         """
         if self._memory_cache is not None:
-            self._memory_cache.clear()
+            with self._memory_cache_lock:
+                self._memory_cache.clear()
 
     def get_obj(self, key: str, cls: type[T]) -> T | None:
         """Get object from cache with two-tier lookup (memory → Redis).
@@ -266,8 +292,9 @@ class CacheBackend(ABC):
         """
         # Tier 1: Memory cache (99% hit rate expected - FAST!)
         # TODO: https://github.com/app-sre/qontract-reconcile/pull/5332#discussion_r2608966256
-        if self._memory_cache is not None and key in self._memory_cache:
-            return self._memory_cache[key]
+        if self._memory_cache is not None:
+            with self._memory_cache_lock, suppress(KeyError):
+                return self._memory_cache[key]
 
         # Tier 2: Redis/Valkey cache (JSON deserialization)
         try:
@@ -286,7 +313,8 @@ class CacheBackend(ABC):
 
         # Warm memory cache for next access
         if self._memory_cache is not None:
-            self._memory_cache[key] = obj
+            with self._memory_cache_lock:
+                self._memory_cache[key] = obj
 
         return obj
 
@@ -304,7 +332,8 @@ class CacheBackend(ABC):
         """
         # Tier 1: Memory cache (Python object, no serialization)
         if self._memory_cache is not None:
-            self._memory_cache[key] = value
+            with self._memory_cache_lock:
+                self._memory_cache[key] = value
 
         # Tier 2: Redis cache (JSON serialization for persistence)
         try:

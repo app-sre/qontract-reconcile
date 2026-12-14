@@ -11,11 +11,13 @@ from reconcile.gql_definitions.common.smtp_client_settings import SmtpSettingsV1
 from reconcile.gql_definitions.fragments.user import User
 from reconcile.gql_definitions.fragments.vault_secret import VaultSecret
 from reconcile.utils.gitlab_api import GitLabApi
+from reconcile.utils.mr import init_from_sqs_message
 from reconcile.utils.mr.base import (
     MergeRequestBase,
     MergeRequestProcessingError,
     app_interface_email,
 )
+from reconcile.utils.mr.labels import AUTO_MERGE
 from reconcile.utils.mr.promote_qontract import (
     PromoteQontractReconcileCommercial,
     PromoteQontractSchemas,
@@ -398,6 +400,54 @@ def test_promote_qontract_schemas_skips_gitlab_ci_when_missing() -> None:
     assert gitlab_cli.update_file.call_args.kwargs["file_path"] == ".env"
 
 
+@pytest.mark.parametrize(
+    ("pr_type", "project_display_name"),
+    [
+        ("promote_qontract_server", "qontract-server"),
+        ("promote_qontract_reconcile", "qontract-reconcile"),
+        ("promote_qontract_schemas", "qontract-schemas"),
+        ("promote_qontract_validator", "qontract-validator"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("github_user_id", "expected_labels"),
+    [
+        ("red-hat-konflux[bot]", [AUTO_MERGE]),
+        ("renovate[bot]", []),
+        ("human", []),
+        (None, []),
+    ],
+)
+def test_promote_qontract_labels_from_sqs_author(
+    pr_type: str,
+    project_display_name: str,
+    github_user_id: str | None,
+    expected_labels: list[str],
+) -> None:
+    message = {
+        "pr_type": pr_type,
+        "version": "abcdef1",
+        "commit_sha": "abcdef1" + "0" * 33,
+    }
+    if github_user_id is not None:
+        message["github_user_id"] = github_user_id
+
+    mr = init_from_sqs_message(message)
+
+    assert mr.sqs_data == {
+        **message,
+        "pr_type": pr_type,
+        "github_user_id": github_user_id,
+    }
+    with patch("reconcile.utils.mr.promote_qontract.get_users", return_value=[]):
+        gitlab_data = mr.gitlab_data(target_branch="master")
+    expected_title = f"[{pr_type}] promote {project_display_name} to version abcdef1"
+    if github_user_id is not None:
+        expected_title += f" by {github_user_id}"
+    assert gitlab_data["title"] == expected_title
+    assert gitlab_data["labels"] == expected_labels
+
+
 def test_promote_qontract_validator_updates_env_and_gitlab_ci() -> None:
     gitlab_cli = MagicMock(spec=GitLabApi)
     gitlab_cli.project = MagicMock()
@@ -475,6 +525,55 @@ def test_promote_qontract_reconcile_updates_gitlab_ci(
     assert (
         gitlab_ci_calls[0].kwargs["replace_text"] == '  RECONCILE_IMAGE_TAG: "newtag"'
     )
+
+
+@patch("reconcile.utils.mr.promote_qontract.Image")
+def test_promote_qontract_reconcile_updates_sre_capabilities_manager(
+    image_mock: MagicMock,
+) -> None:
+    commit_sha = "18c5b0da353f103ee286443b0d34bf1a097d0716"
+    saas_path = "data/services/sre-capabilities/cicd/saas.yaml"
+    content = """---
+resourceTemplates:
+- name: qontract-server
+  targets:
+  - name: sre-capabilities-production
+    namespace:
+      $ref: /services/sre-capabilities/namespaces/sre-capabilities-prod.appsrep09ue1.yml
+    ref: old-server
+- name: qontract-manager
+  targets:
+  - namespace:
+      $ref: /services/sre-capabilities/namespaces/sre-capabilities-stage.appsres09ue1.yml
+    ref: master
+  - name: sre-capabilities-production
+    namespace:
+      $ref: /services/sre-capabilities/namespaces/sre-capabilities-prod.renamed-cluster.yml
+    ref: old-manager
+"""
+    gitlab_cli = MagicMock(spec=GitLabApi)
+    gitlab_cli.project = MagicMock()
+    image_mock.return_value.digest = "sha256:newdigest"
+
+    def get_raw_file(path: str, **_: Any) -> bytes:
+        if path == saas_path:
+            return content.encode()
+        if path == "data/services/app-interface/cicd/ci-int/saas-qontract-api.yaml":
+            return SAAS_QONTRACT_API_CONTENT.encode()
+        raise GitlabGetError(response_code=404)
+
+    gitlab_cli.get_raw_file.side_effect = get_raw_file
+    mr = PromoteQontractReconcileCommercial(commit_sha[:7], commit_sha)
+    mr.process(gitlab_cli)
+
+    (update,) = [
+        call.kwargs
+        for call in gitlab_cli.update_file.call_args_list
+        if call.kwargs["file_path"] == saas_path
+    ]
+    expected = yaml.safe_load(content)
+    expected["resourceTemplates"][1]["targets"][1]["ref"] = commit_sha
+    assert yaml.safe_load(update["content"]) == expected
 
 
 SAAS_QONTRACT_API_CONTENT = """---

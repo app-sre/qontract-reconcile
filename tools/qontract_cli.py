@@ -3134,6 +3134,101 @@ def systems_and_tools(ctx: click.Context) -> None:
     print_output(ctx.obj["options"], inventory.data, inventory.columns)
 
 
+@get.command(
+    name="secret-inventory",
+    short_help="get read-only Vault secret inventory derived from GraphQL and Vault RBAC",
+)
+@click.option(
+    "--vault-instance",
+    default=None,
+    help="Scope Vault policies and mounts to one Vault instance address (defaults to vault.server in config).",
+)
+@click.option(
+    "--app",
+    default=None,
+    help="Filter to secrets owned or consumed by the specified app.",
+)
+@click.option(
+    "--mount",
+    default=None,
+    help="Filter to secrets under the specified Vault mount.",
+)
+@click.option(
+    "--vault-output-path",
+    default="",
+    help="Vault output prefix used by ERv1 terraform-resources (defaults to vault.output_path in config).",
+)
+@click.option(
+    "--only-gaps",
+    is_flag=True,
+    default=False,
+    help="Show only secrets with at least one ownership or metadata gap.",
+)
+@click.pass_context
+def secret_inventory(
+    ctx: click.Context,
+    vault_instance: str | None,
+    app: str | None,
+    mount: str | None,
+    vault_output_path: str,
+    only_gaps: bool,
+) -> None:
+    from tools.cli_commands.secret_inventory import (
+        CLI_COLUMNS,
+        build_inventory,
+        filter_inventory,
+        get_configured_vault_output_path,
+        get_configured_vault_server,
+        query_inventory_data,
+        render_markdown_report,
+        to_cli_rows,
+        validate_scoped_consumer_vault,
+        validate_scoped_vault_output_path,
+    )
+
+    configured_vault_server = get_configured_vault_server()
+    effective_vault_instance = vault_instance or configured_vault_server
+    effective_vault_output_path = (
+        vault_output_path or get_configured_vault_output_path()
+    )
+    try:
+        consumer_vault_instance = validate_scoped_consumer_vault(
+            effective_vault_instance,
+            configured_vault_server,
+        )
+        erv1_vault_output_path = validate_scoped_vault_output_path(
+            effective_vault_instance,
+            effective_vault_output_path,
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    gql_data = query_inventory_data(gql.get_api().query)
+    try:
+        records = build_inventory(
+            gql_data,
+            vault_instance=effective_vault_instance,
+            consumer_vault_instance=consumer_vault_instance,
+            erv1_vault_output_path=erv1_vault_output_path,
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    filtered = filter_inventory(records, app=app, mount=mount, only_gaps=only_gaps)
+    output_fmt = ctx.obj["options"].get("output")
+    if output_fmt == "md":
+        print(
+            render_markdown_report(filtered, vault_instance=effective_vault_instance),
+            end="",
+        )
+    else:
+        max_consumers = None if output_fmt in {"json", "yaml"} else 3
+        print_output(
+            ctx.obj["options"],
+            to_cli_rows(filtered, max_consumers=max_consumers),
+            CLI_COLUMNS,
+        )
+
+
 @get.command(short_help="get integration logs")
 @click.argument("integration_name")
 @click.option(

@@ -30,11 +30,9 @@ from kubernetes.dynamic.discovery import (
 )
 from kubernetes.dynamic.exceptions import (
     ForbiddenError,
-    InternalServerError,
     NotFoundError,
     ResourceNotFoundError,
     ResourceNotUniqueError,
-    ServerTimeoutError,
 )
 from kubernetes.dynamic.resource import (
     Resource,
@@ -45,6 +43,7 @@ from sretoolbox.utils import (
     retry,
     threaded,
 )
+from urllib3.util.retry import Retry
 
 from reconcile.utils.json import json_dumps
 from reconcile.utils.metrics import oc_get_items_duration, reconcile_time
@@ -1291,6 +1290,15 @@ class OCCli:
 
 REQUEST_TIMEOUT = 60
 
+K8S_API_RETRY = Retry(
+    total=4,
+    backoff_factor=0.5,
+    status_forcelist=frozenset({429, 500, 502, 503, 504}),
+    allowed_methods=frozenset({"GET", "HEAD"}),
+    respect_retry_after_header=True,
+    raise_on_status=False,
+)
+
 
 class OCNative(OCCli):
     def __init__(
@@ -1348,14 +1356,14 @@ class OCNative(OCCli):
         if hasattr(self, "client") and self.client is not None:
             self.client.client.close()
 
-    @retry(exceptions=(ServerTimeoutError, InternalServerError, ForbiddenError))
+    @retry(exceptions=(ForbiddenError,))
     def _get_client(self, server: str, token: str) -> DynamicClient:
         opts = {
             "api_key": {"authorization": f"Bearer {token}"},
             "host": server,
             "verify_ssl": False,
             # default timeout seems to be 1+ minutes
-            "retries": 5,
+            "retries": K8S_API_RETRY,
         }
         configuration = Configuration()
         # the kubernetes client configuration takes a limited set
@@ -1376,14 +1384,10 @@ class OCNative(OCCli):
     def __get_obj_client(self, kind: str, group_version: str) -> Resource:
         return self.client.resources.get(api_version=group_version, kind=kind)
 
-    @retry(max_attempts=5, exceptions=(ServerTimeoutError))
     def get_items(self, kind: str, **kwargs: Any) -> list[dict[str, Any]]:
         start_time = time.monotonic()
         try:
             resource = self.get_api_resource(kind)
-            obj_client = self._get_obj_client(
-                group_version=resource.group_version, kind=resource.kind
-            )
 
             namespace = ""
             if "namespace" in kwargs:
@@ -1400,6 +1404,11 @@ class OCNative(OCCli):
                 labels = ",".join(labels_list)
 
             resource_names = kwargs.get("resource_names")
+
+            obj_client = self._get_obj_client(
+                group_version=resource.group_version, kind=resource.kind
+            )
+
             if resource_names:
                 resource_items = []
                 for resource_name in resource_names:
@@ -1434,7 +1443,7 @@ class OCNative(OCCli):
                 kind=kind,
             ).observe(duration)
 
-    @retry(max_attempts=5, exceptions=(ServerTimeoutError, ForbiddenError))
+    @retry(max_attempts=5, exceptions=(ForbiddenError,))
     def get(
         self,
         namespace: str | None,

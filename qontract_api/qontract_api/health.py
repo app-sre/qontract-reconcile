@@ -33,7 +33,7 @@ def get_cache_from_request(request: Request) -> CacheBackend | None:
     """Get cache from app state, return None if not available.
 
     This is different from the get_cache() dependency which raises HTTPException.
-    Health checks should not fail with 503, but report component status instead.
+    Returning None lets the readiness probe include the cache status in its report.
     """
     return getattr(request.app.state, "cache", None)
 

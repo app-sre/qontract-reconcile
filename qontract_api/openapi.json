@@ -9265,7 +9265,7 @@
     },
     "/health/ready": {
       "get": {
-        "description": "Readiness probe - returns 200 if service is ready to accept requests.",
+        "description": "Report dependency health and return 503 when a dependency is unhealthy.",
         "operationId": "readiness",
         "responses": {
           "200": {
@@ -9277,6 +9277,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
           }
         },
         "summary": "Readiness",
