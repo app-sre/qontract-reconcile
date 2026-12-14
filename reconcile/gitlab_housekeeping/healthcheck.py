@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import gitlab
 from gitlab.const import PipelineStatus
 
+from reconcile.gitlab_housekeeping.helpers import filter_out_native_ci_pipelines
 from reconcile.gitlab_housekeeping.labels import is_good_to_merge
 from reconcile.utils.datetime_util import from_utc_iso_format
 from reconcile.utils.gitlab_api import MRStatus
@@ -56,6 +57,77 @@ def check_pipeline_health(
     return not all(sha_failed[sha] for sha in failure_window)
 
 
+def _without_empty_push_pipelines(
+    pipelines: list[ProjectMergeRequestPipeline],
+) -> list[ProjectMergeRequestPipeline]:
+    """Drop empty push pipelines (status=skipped) from the streak rows.
+
+    An empty push row is a shell created without a verdict (a
+    CI-suppressed push or a bot rebase); its SHA must neither fail the
+    streak nor take a window slot, or fresh shells mask standing
+    Jenkins failures the same way native merge-ref rows do
+    (APPSRE-15890, PR review round 2).
+    """
+    return [
+        p
+        for p in pipelines
+        if not (
+            getattr(p, "source", None) == "push" and p.status == PipelineStatus.SKIPPED
+        )
+    ]
+
+
+def _apply_pipeline_error_state(
+    dry_run: bool,
+    gl: GitLabApi,
+    mr: ProjectMergeRequest,
+    *,
+    streak_pipelines: list[ProjectMergeRequestPipeline],
+    consecutive_failure_limit: int,
+) -> None:
+    """Add or remove the pipeline-error label based on the failure streak.
+
+    No-op when the window carries no judgeable row — an OMM-active repo
+    with no Jenkins-side row (external or push, or none terminal yet):
+    judgment is deferred, the label is neither added nor removed.
+    """
+    terminal_pipelines = [
+        p
+        for p in streak_pipelines
+        if p.status
+        in {
+            PipelineStatus.SUCCESS,
+            PipelineStatus.FAILED,
+            PipelineStatus.CANCELED,
+            PipelineStatus.SKIPPED,
+        }
+    ]
+    if not terminal_pipelines:
+        return
+
+    has_pipeline_error = PIPELINE_ERROR in mr.labels
+    is_healthy = check_pipeline_health(terminal_pipelines, consecutive_failure_limit)
+
+    if not is_healthy and not has_pipeline_error:
+        logging.warning([
+            "add_label",
+            PIPELINE_ERROR,
+            gl.project.name,
+            mr.iid,
+        ])
+        if not dry_run:
+            gl.add_label_to_merge_request(mr, PIPELINE_ERROR)
+    elif is_healthy and has_pipeline_error:
+        logging.info([
+            "remove_label",
+            PIPELINE_ERROR,
+            gl.project.name,
+            mr.iid,
+        ])
+        if not dry_run:
+            gl.remove_label(mr, PIPELINE_ERROR)
+
+
 def run_error_healthcheck(
     dry_run: bool,
     gl: GitLabApi,
@@ -63,11 +135,27 @@ def run_error_healthcheck(
     consecutive_failure_limit: int = 3,
     *,
     pipeline_cache: dict[int, list[ProjectMergeRequestPipeline]],
+    multi_merge: bool = False,
 ) -> None:
     """Check error labels for queue-eligible MRs. Apply/remove
     rebase-error based on merge_error field from .get(),
     pipeline-error based on consecutive failure count, and remove
-    merge-error if any new notes have been posted since the label was applied."""
+    merge-error if any new notes have been posted since the label was applied.
+
+    On OMM-active repos (``multi_merge``) the pipeline-error streak is
+    judged without the native GitLab CI shadow rows
+    (source=merge_request_event), the companion rule to the merge gates
+    (which keep only external rows, APPSRE-15890): native rows report on
+    merge-ref SHAs Jenkins never runs on, so green or skipped shadow
+    rows must not mask a Jenkins failure and keep a persistently red MR
+    cycling outside the pipeline-error circuit. Unlike the gates, the
+    streak also counts push rows: Jenkins verdicts land on both row
+    kinds, and sometimes only on a push row while the sibling external
+    row stays pending/running. Empty push rows (skipped shells) carry
+    no verdict and are dropped like the native rows. When no judgeable
+    row remains the streak defers; the ``merge-error`` note check runs
+    for every queue-eligible MR regardless of the pipeline window.
+    """
     for mr in project_merge_requests:
         if mr.draft:
             continue
@@ -138,47 +226,23 @@ def run_error_healthcheck(
                 gl.remove_label(mr, REBASE_ERROR)
 
         pipelines = gl.get_merge_request_pipelines(mr)
+        # The cache keeps raw rows; its consumers (merge gates) re-filter.
         pipeline_cache[mr.iid] = pipelines
-        if not pipelines:
-            continue
-
-        terminal_pipelines = [
-            p
-            for p in pipelines
-            if p.status
-            in {
-                PipelineStatus.SUCCESS,
-                PipelineStatus.FAILED,
-                PipelineStatus.CANCELED,
-                PipelineStatus.SKIPPED,
-            }
-        ]
-        if not terminal_pipelines:
-            continue
-
-        has_pipeline_error = PIPELINE_ERROR in labels
-        is_healthy = check_pipeline_health(
-            terminal_pipelines, consecutive_failure_limit
+        # The pipeline-error judgment is the only part that depends on
+        # pipeline rows and defers when there is no judgeable row; the
+        # merge-error note check below must stay reachable for every
+        # queue-eligible MR regardless of the window.
+        _apply_pipeline_error_state(
+            dry_run,
+            gl,
+            mr,
+            streak_pipelines=(
+                _without_empty_push_pipelines(filter_out_native_ci_pipelines(pipelines))
+                if multi_merge
+                else pipelines
+            ),
+            consecutive_failure_limit=consecutive_failure_limit,
         )
-
-        if not is_healthy and not has_pipeline_error:
-            logging.warning([
-                "add_label",
-                PIPELINE_ERROR,
-                gl.project.name,
-                mr.iid,
-            ])
-            if not dry_run:
-                gl.add_label_to_merge_request(mr, PIPELINE_ERROR)
-        elif is_healthy and has_pipeline_error:
-            logging.info([
-                "remove_label",
-                PIPELINE_ERROR,
-                gl.project.name,
-                mr.iid,
-            ])
-            if not dry_run:
-                gl.remove_label(mr, PIPELINE_ERROR)
 
         if MERGE_ERROR in labels:
             label_events = gl.get_merge_request_label_events(mr)
