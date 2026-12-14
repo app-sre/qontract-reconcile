@@ -527,6 +527,55 @@ def test_promote_qontract_reconcile_updates_gitlab_ci(
     )
 
 
+@patch("reconcile.utils.mr.promote_qontract.Image")
+def test_promote_qontract_reconcile_updates_sre_capabilities_manager(
+    image_mock: MagicMock,
+) -> None:
+    commit_sha = "18c5b0da353f103ee286443b0d34bf1a097d0716"
+    saas_path = "data/services/sre-capabilities/cicd/saas.yaml"
+    content = """---
+resourceTemplates:
+- name: qontract-server
+  targets:
+  - name: sre-capabilities-production
+    namespace:
+      $ref: /services/sre-capabilities/namespaces/sre-capabilities-prod.appsrep09ue1.yml
+    ref: old-server
+- name: qontract-manager
+  targets:
+  - namespace:
+      $ref: /services/sre-capabilities/namespaces/sre-capabilities-stage.appsres09ue1.yml
+    ref: master
+  - name: sre-capabilities-production
+    namespace:
+      $ref: /services/sre-capabilities/namespaces/sre-capabilities-prod.renamed-cluster.yml
+    ref: old-manager
+"""
+    gitlab_cli = MagicMock(spec=GitLabApi)
+    gitlab_cli.project = MagicMock()
+    image_mock.return_value.digest = "sha256:newdigest"
+
+    def get_raw_file(path: str, **_: Any) -> bytes:
+        if path == saas_path:
+            return content.encode()
+        if path == "data/services/app-interface/cicd/ci-int/saas-qontract-api.yaml":
+            return SAAS_QONTRACT_API_CONTENT.encode()
+        raise GitlabGetError(response_code=404)
+
+    gitlab_cli.get_raw_file.side_effect = get_raw_file
+    mr = PromoteQontractReconcileCommercial(commit_sha[:7], commit_sha)
+    mr.process(gitlab_cli)
+
+    (update,) = [
+        call.kwargs
+        for call in gitlab_cli.update_file.call_args_list
+        if call.kwargs["file_path"] == saas_path
+    ]
+    expected = yaml.safe_load(content)
+    expected["resourceTemplates"][1]["targets"][1]["ref"] = commit_sha
+    assert yaml.safe_load(update["content"]) == expected
+
+
 SAAS_QONTRACT_API_CONTENT = """---
 resourceTemplates:
 - name: qontract-api
