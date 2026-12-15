@@ -62,7 +62,7 @@ def test_invalid_owners_remain_invalid(
 
 def test_url_makes_sense_ok(mocker: MockerFixture) -> None:
     """Good URLs are accepted."""
-    get = mocker.patch.object(requests, "get", autospec=True)
+    get = mocker.patch.object(sut._URL_PROBE_SESSION, "get", autospec=True)
     r = requests.Response()
     r.status_code = HTTPStatus.OK
     get.return_value = r
@@ -72,7 +72,7 @@ def test_url_makes_sense_ok(mocker: MockerFixture) -> None:
 
 def test_url_makes_sense_unknown(mocker: MockerFixture) -> None:
     """Ensure rejection of URLs pointing to missing documents."""
-    get = mocker.patch.object(requests, "get", autospec=True)
+    get = mocker.patch.object(sut._URL_PROBE_SESSION, "get", autospec=True)
     r = requests.Response()
     r.status_code = HTTPStatus.NOT_FOUND
     get.return_value = r
