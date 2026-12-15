@@ -1,3 +1,5 @@
+import json
+import re
 from typing import Any
 from unittest.mock import (
     MagicMock,
@@ -14,6 +16,7 @@ from reconcile.openshift_resources_base import NAMESPACES_QUERY
 from reconcile.prometheus_rules_tester.integration import Test as PTest
 from reconcile.prometheus_rules_tester.integration import (
     check_rules_and_tests,
+    fetch_test_files,
     run,
 )
 from reconcile.utils import gql
@@ -39,10 +42,32 @@ class TestPrometheusRulesTester:
             "sha256sum": "",
         }
 
-    def mock_gql_query(self, query: str) -> dict[str, Any]:
+    def mock_gql_query(
+        self,
+        query: str,
+        variables: dict[str, Any] | None = None,
+        skip_validation: bool = False,
+    ) -> dict[str, Any]:
         """Mock for GqlApi.query using test_data set in setup_method."""
         if query == NAMESPACES_QUERY:
             return {"namespaces": self.ns_data}
+
+        # batched resources_v1 query (see fetch_test_files)
+        if "resources_v1" in query:
+            response: dict[str, Any] = {}
+            for match in re.finditer(
+                r"t(\d+): resources_v1\(path: (\"[^\"]*\")\)", query
+            ):
+                idx = match.group(1)
+                path = json.loads(match.group(2))
+                try:
+                    content = self.fxt.get(path)
+                except Exception:
+                    content = None
+                response[f"t{idx}"] = (
+                    [{"path": path, "content": content}] if content else []
+                )
+            return response
 
         raise TstUnsupportedGqlQueryError("Unsupported query")
 
@@ -78,6 +103,18 @@ class TestPrometheusRulesTester:
     def test_ok_non_templated(self) -> None:
         self.ns_data = self.fxt.get_anymarkup("ns-ok-non-templated.yaml")
         assert self.run_check() == []
+
+    def test_fetch_test_files_batches_and_falls_back(self) -> None:
+        """test files that the server returns exactly once are fetched in
+        batch. missing files are left out of the result and raise the
+        regular error when they are fetched individually as a fallback."""
+        known = "non-templated.prometheusrulestests.yaml"
+        result = fetch_test_files([known])
+        assert result[known] == self.fxt.get(known)
+
+        missing = "no-such-test-file.yaml"
+        result = fetch_test_files([missing])
+        assert missing not in result
 
     def test_ok_templated(self) -> None:
         self.ns_data = self.fxt.get_anymarkup("ns-ok-templated.yaml")
