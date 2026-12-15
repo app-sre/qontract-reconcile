@@ -124,7 +124,7 @@ FROM prod-image-pre-test AS fips-prod-image
 # FedRAMP runs on FIPS-enabled clusters. Source oc/kubectl from the official RHEL9 client
 # image (FIPS-capable and regularly rebuilt for CVEs) pinned to the 4.18 stream to match the
 # in-boundary cluster fleet. Commercial (prod-image) gets its newer oc from the base image.
-COPY --from=registry.redhat.io/openshift4/ose-cli-rhel9:v4.22.0@sha256:29fe575e6e27351b2730622b16e668c10d5fe670e5939a4e9291538126896b0c \
+COPY --from=registry.redhat.io/openshift4/ose-cli-rhel9:v4.22.0@sha256:68bb23218e6e06f45832cf09a148b9c017ac4cfefa7f5935e3bddbd0916b1855 \
     /usr/bin/oc /usr/bin/kubectl /usr/local/bin/
 
 # Lets make sure we run tests when targeting fips-prod-image
