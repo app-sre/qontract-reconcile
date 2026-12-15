@@ -5474,11 +5474,12 @@ def test_omm_member_tied_commit_time_does_not_merge_on_older_success(
     mocker: MockerFixture,
 ) -> None:
     """Same commit second cannot prefer the first SHA. That SHA can be an
-    older SUCCESS. The head's FAILED row ejects first (APPSRE-15956)."""
+    older SUCCESS. The head row is a RUNNING shell (dropped as skip-ci
+    noise) so the tie branch itself decides: it waits, no ejection."""
     merges, mr, gl = _run_pending_member(
         mocker,
         [
-            _pipeline(PipelineStatus.FAILED, "skip-ci-head"),
+            _pipeline(PipelineStatus.RUNNING, "skip-ci-head"),
             _pipeline(PipelineStatus.SUCCESS, "older-revision"),
             _pipeline(PipelineStatus.FAILED, "tested-head"),
         ],
@@ -5493,7 +5494,7 @@ def test_omm_member_tied_commit_time_does_not_merge_on_older_success(
 
     assert merges == 0
     mr.merge.assert_not_called()
-    gl.remove_label.assert_called_once_with(mr, "omm-pending")
+    gl.remove_label.assert_not_called()
 
 
 def test_omm_member_tied_commit_time_merges_when_every_sha_succeeded(
