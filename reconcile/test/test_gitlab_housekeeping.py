@@ -7138,13 +7138,17 @@ def test_serial_merge_external_only_blocks_when_omm_active(
     mocker: MockerFixture,
 ) -> None:
     """The expired-member fallback lane cannot be authorized by the
-    merge-ref green."""
-    listed, fresh = _run_serial_incident(mocker, multi_merge=True)
+    merge-ref green. The head-failure veto is off here so the
+    external-only filter itself is under test (APPSRE-15890)."""
+    listed, fresh = _run_serial_incident(
+        mocker, multi_merge=True, with_head_failure=False
+    )
     listed.merge.assert_not_called()
     fresh.merge.assert_not_called()
 
 
 # --- rebase-slot starvation fix (APPSRE-15879) ---
+
 
 
 def test_rebase_green_waiting_car_does_not_hold_slot(
