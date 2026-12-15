@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import time
+from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 from unittest.mock import ANY, MagicMock, call
 
@@ -26,6 +27,7 @@ from reconcile.utils.rhcsv2_certs import (
     RhcsV2CertPem,
     RhcsV2CertPkcs12,
 )
+from reconcile.utils.runtime.desired_state_diff import build_desired_state_diff
 from reconcile.utils.vault import SecretNotFoundError
 
 if TYPE_CHECKING:
@@ -61,20 +63,41 @@ def fx() -> Fixtures:
     return Fixtures("openshift_rhcs_certs")
 
 
+RHCS_PROVIDER_SETTINGS: Mapping[str, str] = {
+    "issuerUrl": "https://ca.example.com/submit",
+    "vaultBasePath": "app-interface/integrations-output",
+    "caCertUrl": "https://ca.example.com/cert",
+}
+
+
+def make_query_func(
+    data_factory: Callable[[type[NamespaceV1], Mapping[str, Any]], Mapping[str, Any]],
+    namespaces: list[Mapping[str, Any]],
+    provider: Mapping[str, str],
+) -> Callable:
+    def q(*args: Any, **kwargs: Any) -> dict:
+        query = args[0] if args else ""
+        if "RhcsProviderSettings" in query:
+            return {"settings": [{"rhcsProvider": dict(provider)}]}
+        return {
+            "namespaces": [
+                data_factory(NamespaceV1, deepcopy(item)) for item in namespaces
+            ]
+        }
+
+    return q
+
+
 @pytest.fixture
 def query_func(
     data_factory: Callable[[type[NamespaceV1], Mapping[str, Any]], Mapping[str, Any]],
     fx: Fixtures,
 ) -> Callable:
-    def q(*args: Any, **kwargs: Any) -> dict:
-        return {
-            "namespaces": [
-                data_factory(NamespaceV1, item)
-                for item in fx.get_anymarkup("namespaces.yml")["namespaces"]
-            ]
-        }
-
-    return q
+    return make_query_func(
+        data_factory,
+        fx.get_anymarkup("namespaces.yml")["namespaces"],
+        RHCS_PROVIDER_SETTINGS,
+    )
 
 
 @pytest.fixture
@@ -517,9 +540,124 @@ def test_openshift_rhcs_certs__early_exit_desired_state(
 ) -> None:
     result = rhcs_certs.early_exit_desired_state(
         query_func=query_func,
-        cluster_name="test-cluster",
+        cluster_name=["cluster"],
     )
 
-    assert "namespace" in result
-    assert isinstance(result["namespace"], list)
-    assert len(result["namespace"]) == 2
+    assert result["state"].keys() == {"cluster"}
+    cluster_entry = result["state"]["cluster"]
+    assert cluster_entry["shard"] == "cluster"
+    # DeepHash.get silently returns None when the lookup object is not the
+    # exact object that was hashed: assert we get a real hash
+    assert isinstance(cluster_entry["hash"], str)
+
+
+def test_openshift_rhcs_certs__early_exit_desired_state__no_namespaces(
+    mocker: MockerFixture,
+) -> None:
+    """An empty desired state must not query the provider settings."""
+    mock_get_namespaces = mocker.patch(
+        "reconcile.openshift_rhcs_certs.get_namespaces_with_rhcs_certs",
+        return_value=[],
+    )
+    mock_provider = mocker.patch(
+        "reconcile.openshift_rhcs_certs.get_rhcs_provider_settings"
+    )
+
+    result = rhcs_certs.early_exit_desired_state(query_func=mocker.MagicMock())
+
+    assert result == {"state": {}}
+    mock_get_namespaces.assert_called_once()
+    mock_provider.assert_not_called()
+
+
+def test_openshift_rhcs_certs__early_exit__unchanged(
+    query_func: Callable[[Any], Mapping[str, Any]],
+) -> None:
+    previous = rhcs_certs.early_exit_desired_state(query_func=query_func)
+    current = rhcs_certs.early_exit_desired_state(query_func=query_func)
+
+    diff = build_desired_state_diff(
+        rhcs_certs.desired_state_shard_config(),
+        previous,
+        current,
+    )
+
+    assert diff.can_exit_early()
+    assert not diff.affected_shards
+
+
+def test_openshift_rhcs_certs__early_exit__provider_settings_change(
+    data_factory: Callable[[type[NamespaceV1], Mapping[str, Any]], Mapping[str, Any]],
+    fx: Fixtures,
+) -> None:
+    """A provider-settings-only change must not early-exit and must mark
+    every cluster as affected."""
+    namespaces = fx.get_anymarkup("namespaces.yml")["namespaces"]
+    previous = rhcs_certs.early_exit_desired_state(
+        query_func=make_query_func(data_factory, namespaces, RHCS_PROVIDER_SETTINGS),
+    )
+    current = rhcs_certs.early_exit_desired_state(
+        query_func=make_query_func(
+            data_factory,
+            namespaces,
+            {**RHCS_PROVIDER_SETTINGS, "issuerUrl": "https://ca.example.com/other"},
+        ),
+    )
+
+    diff = build_desired_state_diff(
+        rhcs_certs.desired_state_shard_config(),
+        previous,
+        current,
+    )
+
+    assert not diff.can_exit_early()
+    assert diff.affected_shards == {"cluster"}
+
+
+def test_openshift_rhcs_certs__early_exit__shard_detection(
+    data_factory: Callable[[type[NamespaceV1], Mapping[str, Any]], Mapping[str, Any]],
+    fx: Fixtures,
+) -> None:
+    """A cert change on one cluster must only run the affected shard."""
+    namespaces = fx.get_anymarkup("namespaces.yml")["namespaces"]
+    cluster_2_ns: Mapping[str, Any] = {
+        "name": "on-cluster-2",
+        "cluster": {"name": "cluster-2", "serverUrl": "https://cluster2.com"},
+        "openshiftResources": [
+            {
+                "secret_name": "test-cert-1",
+                "service_account_name": "app-sre-rhcs-dev",
+                "service_account_password": {
+                    "path": "app-sre/creds/app-sre-rhcs-dev",
+                    "field": "password",
+                    "version": 1,
+                },
+                "auto_renew_threshold_days": 7,
+            }
+        ],
+    }
+    previous = rhcs_certs.early_exit_desired_state(
+        query_func=make_query_func(
+            data_factory, [*namespaces, cluster_2_ns], RHCS_PROVIDER_SETTINGS
+        ),
+    )
+    changed_ns: Mapping[str, Any] = {
+        **cluster_2_ns,
+        "openshiftResources": [
+            {**cluster_2_ns["openshiftResources"][0], "secret_name": "test-cert-2"}
+        ],
+    }
+    current = rhcs_certs.early_exit_desired_state(
+        query_func=make_query_func(
+            data_factory, [*namespaces, changed_ns], RHCS_PROVIDER_SETTINGS
+        ),
+    )
+
+    diff = build_desired_state_diff(
+        rhcs_certs.desired_state_shard_config(),
+        previous,
+        current,
+    )
+
+    assert not diff.can_exit_early()
+    assert diff.affected_shards == {"cluster-2"}

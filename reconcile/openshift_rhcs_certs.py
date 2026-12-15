@@ -3,7 +3,10 @@ from __future__ import annotations
 import logging
 import sys
 import time
+from collections import defaultdict
 from typing import TYPE_CHECKING, Any
+
+from deepdiff import DeepHash
 
 import reconcile.openshift_base as ob
 import reconcile.openshift_resources_base as orb
@@ -55,6 +58,7 @@ QONTRACT_INTEGRATION_VERSION = make_semver(1, 9, 3)
 def desired_state_shard_config() -> DesiredStateShardConfig:
     return DesiredStateShardConfig(
         shard_arg_name="cluster_name",
+        shard_arg_is_collection=True,
         shard_path_selectors={
             "state.*.shard",
         },
@@ -355,4 +359,26 @@ def early_exit_desired_state(*args: Any, **kwargs: Any) -> dict[str, Any]:
         query_func = gql.get_api().query
 
     cluster_name = kwargs.get("cluster_name")
-    return {"namespace": get_namespaces_with_rhcs_certs(query_func, cluster_name)}
+    namespaces = get_namespaces_with_rhcs_certs(query_func, cluster_name)
+    if not namespaces:
+        return {"state": {}}
+
+    # the provider settings are part of every cluster's state: a change to
+    # them marks all clusters as affected, which makes the sharded run
+    # review fall back to a full run
+    cert_provider = get_rhcs_provider_settings(query_func=query_func).model_dump()
+
+    state_for_clusters: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for ns in namespaces:
+        state_for_clusters[ns.cluster.name].append(ns.model_dump())
+
+    state: dict[str, dict[str, Any]] = {}
+    for cluster, cluster_state in state_for_clusters.items():
+        # DeepHash keys unhashable objects by identity: the lookup must use
+        # the exact object that was hashed, not an equal copy
+        obj = (cert_provider, cluster_state)
+        state[cluster] = {
+            "shard": cluster,
+            "hash": DeepHash(obj).get(obj),
+        }
+    return {"state": state}
