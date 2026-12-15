@@ -143,6 +143,40 @@ def filter_out_native_ci_pipelines(pipelines: list[Any]) -> list[Any]:
     return [p for p in pipelines if getattr(p, "source", None) != "merge_request_event"]
 
 
+def head_sha_pipeline_failure(
+    pipelines: list[Any],
+    sha: str | None,
+    *,
+    jenkins_only: bool,
+) -> Any:
+    """FAILED or CANCELED verdict at the sha being merged, else None.
+
+    Judges the raw pipeline list, not a filtered one: the skip-ci bot drop
+    and the push-source drop can both remove a FAILED row, and neither may
+    hide a failure on the sha being merged (APPSRE-15956). SKIPPED
+    placeholders never count. Push rows count: Jenkins verdicts sometimes
+    land only there (APPSRE-15342). On OMM-active repos (jenkins_only) the
+    native GitLab CI rows (source=merge_request_event) do not count, same
+    scope as ``filter_external_ci_pipelines`` (APPSRE-15890).
+
+    FAILED outranks CANCELED, matching ``usable_sha_status``.
+    """
+    if not isinstance(sha, str):
+        return None
+    statuses = [
+        getattr(p, "status", None)
+        for p in pipelines
+        if getattr(p, "sha", None) == sha
+        and getattr(p, "status", None) not in {None, PipelineStatus.SKIPPED}
+        and not (jenkins_only and getattr(p, "source", None) == "merge_request_event")
+    ]
+    if PipelineStatus.FAILED in statuses:
+        return PipelineStatus.FAILED
+    if PipelineStatus.CANCELED in statuses:
+        return PipelineStatus.CANCELED
+    return None
+
+
 def init_skip_ci_metrics(project_id: int | str) -> None:
     """Pre-create the skip-CI labeled counter series at zero.
 

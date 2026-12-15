@@ -5398,9 +5398,12 @@ def test_omm_normal_bot_rebase_failure_ejects_despite_later_skip_ci(
     gl.remove_label.assert_called_once_with(mr, "omm-pending")
 
 
-def test_omm_normal_bot_rebase_success_merges_despite_skip_ci(
+def test_omm_head_skip_ci_failure_ejects_not_merges_older_success(
     mocker: MockerFixture,
 ) -> None:
+    """A FAILED verdict at the sha being merged blocks regardless of older
+    success (APPSRE-15956). The skip-ci bot drop must never hide a failure
+    on the head."""
     merges, mr, gl = _run_pending_member(
         mocker,
         [
@@ -5415,9 +5418,9 @@ def test_omm_normal_bot_rebase_success_merges_despite_skip_ci(
         sha="skip-sha",
     )
 
-    assert merges == 1
-    mr.merge.assert_called_once()
-    gl.remove_label.assert_not_called()
+    assert merges == 0
+    mr.merge.assert_not_called()
+    gl.remove_label.assert_called_once_with(mr, "omm-pending")
 
 
 @pytest.mark.parametrize(
@@ -5435,10 +5438,14 @@ def test_omm_member_skip_ci_head_follows_pre_rebase_revision(
 ) -> None:
     """After formation skip-ci rebase, merge follows the admitted SHA's CI.
 
-    Older SUCCESS can sit at pipelines[0] by created_at. That must not merge
-    while the pre-rebase revision is still running or has failed.
+    The head carries a RUNNING row (a shell the skip-ci drop removes), so
+    the pre-rebase revision decides: it must be green to merge. Older
+    SUCCESS can sit at pipelines[0] by created_at. That must not merge
+    while the pre-rebase revision is still running or has failed. A FAILED
+    row at the head is a real verdict and ejects instead (APPSRE-15956,
+    see test_omm_head_skip_ci_failure_ejects_not_merges_older_success).
     """
-    skip_ci = _pipeline(PipelineStatus.FAILED, "skip-ci-head")
+    skip_ci = _pipeline(PipelineStatus.RUNNING, "skip-ci-head")
     old_success = _pipeline(PipelineStatus.SUCCESS, "older-revision")
     tested = _pipeline(tested_status, "tested-head")
     merges, mr, gl = _run_pending_member(
@@ -5466,7 +5473,8 @@ def test_omm_member_skip_ci_head_follows_pre_rebase_revision(
 def test_omm_member_tied_commit_time_does_not_merge_on_older_success(
     mocker: MockerFixture,
 ) -> None:
-    """Same commit second cannot prefer the first SHA. That SHA can be an older SUCCESS."""
+    """Same commit second cannot prefer the first SHA. That SHA can be an
+    older SUCCESS. The head's FAILED row ejects first (APPSRE-15956)."""
     merges, mr, gl = _run_pending_member(
         mocker,
         [
@@ -5485,17 +5493,20 @@ def test_omm_member_tied_commit_time_does_not_merge_on_older_success(
 
     assert merges == 0
     mr.merge.assert_not_called()
-    gl.remove_label.assert_not_called()
+    gl.remove_label.assert_called_once_with(mr, "omm-pending")
 
 
 def test_omm_member_tied_commit_time_merges_when_every_sha_succeeded(
     mocker: MockerFixture,
 ) -> None:
-    """A tied second where every SHA succeeded is still safe to merge."""
+    """A tied second where every SHA succeeded is still safe to merge.
+
+    The head carries a RUNNING shell row (dropped as skip-ci noise); a
+    FAILED row at the head would eject instead (APPSRE-15956)."""
     merges, mr, gl = _run_pending_member(
         mocker,
         [
-            _pipeline(PipelineStatus.FAILED, "skip-ci-head"),
+            _pipeline(PipelineStatus.RUNNING, "skip-ci-head"),
             _pipeline(PipelineStatus.SUCCESS, "older-revision"),
             _pipeline(PipelineStatus.SUCCESS, "tested-head"),
         ],
@@ -5559,16 +5570,19 @@ def test_omm_member_skips_merge_when_head_changed_with_only_older_success(
 def test_omm_push_and_bot_committer_filters_both_apply(
     mocker: MockerFixture,
 ) -> None:
-    """source=push is dropped first. A skip-ci external on that SHA is dropped next."""
+    """source=push is dropped first. A skip-ci external on a prior bot SHA
+    is dropped next. Neither drop may touch the head-sha failure check
+    (APPSRE-15956), exercised separately."""
     merges, mr, _gl = _run_pending_member(
         mocker,
         [
             _pipeline(PipelineStatus.RUNNING, "skip-sha", source="push"),
-            _pipeline(PipelineStatus.FAILED, "skip-sha"),
+            _pipeline(PipelineStatus.FAILED, "skip-1"),
             _pipeline(PipelineStatus.SUCCESS, "human-sha"),
         ],
         {
             "skip-sha": _commit(_BOT_EMAIL, _DURING_LABEL),
+            "skip-1": _commit(_BOT_EMAIL, _DURING_LABEL),
             "human-sha": _commit(_HUMAN_EMAIL, _BEFORE_LABEL),
         },
         _one_group_events(),
@@ -5737,11 +5751,13 @@ def test_omm_later_pipeline_on_normal_bot_sha_still_ejects(
 def test_omm_skip_ci_pipeline_created_after_label_removed_still_dropped(
     mocker: MockerFixture,
 ) -> None:
-    """Jenkins may post after the label comes off. The commit time still counts."""
+    """Jenkins may post after the label comes off. The commit time still
+    counts. The head row here is a RUNNING shell; a FAILED row at the head
+    would eject instead (APPSRE-15956)."""
     merges, mr, _gl = _run_pending_member(
         mocker,
         [
-            _pipeline(PipelineStatus.FAILED, "skip-sha"),
+            _pipeline(PipelineStatus.RUNNING, "skip-sha"),
             _pipeline(PipelineStatus.SUCCESS, "a0"),
         ],
         {
@@ -6221,7 +6237,9 @@ def test_form_omm_group_admits_once_normal_bot_pipeline_exists() -> None:
     assert candidates == [mr]
 
 
-def test_form_omm_group_admits_on_older_success_when_skip_ci_failed() -> None:
+def test_form_omm_group_skips_admission_on_head_skip_ci_failure() -> None:
+    """A FAILED verdict at the live head keeps the MR out of the group,
+    even when an older SUCCESS survives the filters (APPSRE-15956)."""
     mr = _make_merge_mr(11, ["approved", "tenant-bar"], sha="a1", source_project_id=99)
     fresh = Mock()
     fresh.rebase_in_progress = False
@@ -6247,7 +6265,7 @@ def test_form_omm_group_admits_on_older_success_when_skip_ci_failed() -> None:
 
     candidates = form_omm_group(mocked_gl, [_make_merge_item(mr)], set())
 
-    assert candidates == [mr]
+    assert candidates == []
 
 
 def test_form_omm_group_admits_skip_ci_same_second_as_fractional_label_add() -> None:
@@ -6385,9 +6403,12 @@ def test_serial_merge_skips_when_bot_email_unconfigured(
     fresh.merge.assert_not_called()
 
 
-def test_serial_merge_drops_failed_skip_ci_and_merges_older_success(
+def test_serial_merge_blocks_head_skip_ci_failure_despite_older_success(
     mocker: MockerFixture,
 ) -> None:
+    """A FAILED verdict at the sha being merged blocks the serial merge,
+    even though the skip-ci drop removes the row from the filtered list
+    (APPSRE-15956)."""
     mr = _make_merge_mr(10, ["approved", "tenant-foo"], sha="a1", source_project_id=99)
     mocker.patch(
         "reconcile.gitlab_housekeeping.integration.preprocess_merge_requests",
@@ -6441,7 +6462,7 @@ def test_serial_merge_drops_failed_skip_ci_and_merges_older_success(
         pipeline_cache={},
     )
 
-    mr.merge.assert_called_once()
+    mr.merge.assert_not_called()
 
 
 def test_serial_merge_skips_stale_list_sha_after_bot_rebase(
@@ -6733,6 +6754,139 @@ def test_serial_merge_refetches_cache_when_skip_ci_filter_exposes_success(
     mr.merge.assert_not_called()
 
 
+def test_serial_merge_head_push_failure_blocks_when_omm_active(
+    mocker: MockerFixture,
+) -> None:
+    """multi_merge: the external-only filter drops the head's push row
+    (APPSRE-15890) and the head is an in-window bot commit, so the older
+    external SUCCESS would authorize the merge. The head-sha check judges
+    the raw list and blocks (APPSRE-15956; push rows carry Jenkins
+    verdicts, APPSRE-15342)."""
+    mr = _make_merge_mr(
+        10, ["approved", "tenant-foo"], sha="head-sha", source_project_id=99
+    )
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.integration.preprocess_merge_requests",
+        return_value=[_make_merge_item(mr)],
+    )
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.integration.is_rebased",
+        return_value=True,
+    )
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.integration.get_omm_group_lead",
+        return_value=None,
+    )
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.integration.get_omm_pending_mrs",
+        return_value=[],
+    )
+    mocked_gl = create_autospec(GitLabApi)
+    project = create_autospec(Project)
+    project.id = "proj-1"
+    project.name = "test-project"
+    project.squash_option = "never"
+    mocked_gl.project = project
+    mocked_gl.get_merge_request_pipelines.return_value = [
+        _pipeline(PipelineStatus.FAILED, "head-sha", source="push"),
+        _pipeline(PipelineStatus.SUCCESS, "a0", source="external"),
+    ]
+    mocked_gl.get_merge_request.return_value = mr
+    _arm_skip_ci_lookups(
+        mocked_gl,
+        {
+            "head-sha": _commit(_BOT_EMAIL, _DURING_LABEL),
+            "a0": _commit(_HUMAN_EMAIL, _BEFORE_LABEL),
+        },
+        [
+            _label_event("add", _LABEL_ON),
+            _label_event("remove", _LABEL_OFF),
+        ],
+    )
+
+    gl_h.merge_merge_requests(
+        dry_run=False,
+        gl=mocked_gl,
+        project_merge_requests=[],
+        reload_toggle=gl_h.ReloadToggle(reload=False),
+        merge_limit=10,
+        rebase=True,
+        app_sre_usernames=set(),
+        state=create_autospec(State),
+        multi_merge=True,
+        pipeline_cache={},
+    )
+
+    mr.merge.assert_not_called()
+
+
+def test_serial_merge_cached_stale_success_does_not_merge_head_failure(
+    mocker: MockerFixture,
+) -> None:
+    """The cache holds a stale head SUCCESS. The refetch shows the head's
+    real verdict FAILED. The skip-ci drop removes that row from the
+    filtered list; the head-sha check on the raw refetched list still
+    blocks the merge (APPSRE-15956)."""
+    mr = _make_merge_mr(10, ["approved", "tenant-foo"], sha="a1", source_project_id=99)
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.integration.preprocess_merge_requests",
+        return_value=[_make_merge_item(mr)],
+    )
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.integration.is_rebased",
+        return_value=True,
+    )
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.integration.get_omm_group_lead",
+        return_value=None,
+    )
+    mocker.patch(
+        "reconcile.gitlab_housekeeping.integration.get_omm_pending_mrs",
+        return_value=[],
+    )
+    mocked_gl = create_autospec(GitLabApi)
+    project = create_autospec(Project)
+    project.id = "proj-1"
+    project.name = "test-project"
+    project.squash_option = "never"
+    mocked_gl.project = project
+    cached = [
+        _pipeline(PipelineStatus.SUCCESS, "a1"),
+    ]
+    mocked_gl.get_merge_request_pipelines.return_value = [
+        _pipeline(PipelineStatus.FAILED, "a1"),
+        _pipeline(PipelineStatus.SUCCESS, "a0"),
+    ]
+    mocked_gl.get_merge_request.return_value = mr
+    _arm_skip_ci_lookups(
+        mocked_gl,
+        {
+            "a1": _commit(_BOT_EMAIL, _DURING_LABEL),
+            "a0": _commit(_HUMAN_EMAIL, _BEFORE_LABEL),
+        },
+        [
+            _label_event("add", _LABEL_ON),
+            _label_event("remove", _LABEL_OFF),
+        ],
+    )
+
+    gl_h.merge_merge_requests(
+        dry_run=False,
+        gl=mocked_gl,
+        project_merge_requests=[],
+        reload_toggle=gl_h.ReloadToggle(reload=False),
+        merge_limit=10,
+        rebase=True,
+        app_sre_usernames=set(),
+        state=create_autospec(State),
+        multi_merge=False,
+        pipeline_cache={10: cached},  # type: ignore[dict-item]
+    )
+
+    mocked_gl.get_merge_request_pipelines.assert_called_once()
+    mr.merge.assert_not_called()
+
+
 # --- Jenkins-only merge gating for OMM-active repos (APPSRE-15890) ---
 #
 # The 2026-12-07 red merge (APPSRE-15872) was authorized by a green GitLab
@@ -6769,6 +6923,65 @@ def test_filter_out_native_ci_pipelines_keeps_every_other_row() -> None:
     kept = filter_out_native_ci_pipelines(pipelines)
 
     assert [p.sha for p in kept] == ["sha-ext", "sha-push", "sha-web"]
+
+
+def test_head_sha_pipeline_failure_ignores_skipped_and_other_shas() -> None:
+    pipelines = [
+        _pipeline(PipelineStatus.SKIPPED, "head", source="push"),
+        _pipeline(PipelineStatus.FAILED, "other", source="external"),
+        _pipeline(PipelineStatus.SUCCESS, "head", source="external"),
+    ]
+
+    assert (
+        hk_helpers.head_sha_pipeline_failure(pipelines, "head", jenkins_only=True)
+        is None
+    )
+
+
+def test_head_sha_pipeline_failure_counts_push_rows() -> None:
+    """Jenkins verdicts sometimes land only on push rows (APPSRE-15342)."""
+    pipelines = [_pipeline(PipelineStatus.FAILED, "head", source="push")]
+
+    assert (
+        hk_helpers.head_sha_pipeline_failure(pipelines, "head", jenkins_only=True)
+        == PipelineStatus.FAILED
+    )
+
+
+def test_head_sha_pipeline_failure_failed_outranks_canceled() -> None:
+    pipelines = [
+        _pipeline(PipelineStatus.CANCELED, "head", source="external"),
+        _pipeline(PipelineStatus.FAILED, "head", source="push"),
+    ]
+
+    assert (
+        hk_helpers.head_sha_pipeline_failure(pipelines, "head", jenkins_only=True)
+        == PipelineStatus.FAILED
+    )
+
+
+def test_head_sha_pipeline_failure_native_rows_only_count_without_omm() -> None:
+    """On OMM-active repos native GitLab CI rows do not count (APPSRE-15890).
+    Repos without multi_merge judge their own verdicts."""
+    pipelines = [_pipeline(PipelineStatus.FAILED, "head", source="merge_request_event")]
+
+    assert (
+        hk_helpers.head_sha_pipeline_failure(pipelines, "head", jenkins_only=True)
+        is None
+    )
+    assert (
+        hk_helpers.head_sha_pipeline_failure(pipelines, "head", jenkins_only=False)
+        == PipelineStatus.FAILED
+    )
+
+
+def test_head_sha_pipeline_failure_no_sha_returns_none() -> None:
+    assert (
+        hk_helpers.head_sha_pipeline_failure(
+            [_pipeline(PipelineStatus.FAILED, "head")], None, jenkins_only=True
+        )
+        is None
+    )
 
 
 def _incident_pipelines() -> list[Mock]:
@@ -6810,9 +7023,10 @@ def test_omm_member_incident_shape_ejects(mocker: MockerFixture) -> None:
     gl.remove_label.assert_called_once_with(mr, "omm-pending")
 
 
-def test_omm_member_all_push_verdicts_stalls_not_merges(mocker: MockerFixture) -> None:
-    """No external verdicts at all: the member waits in the group (no
-    OMM signal), never a red merge. A stall, not an ejection."""
+def test_omm_member_head_push_failure_ejects(mocker: MockerFixture) -> None:
+    """The head's push row carries a real Jenkins verdict (APPSRE-15342
+    source drift). A FAILED verdict at the sha being merged ejects; no red
+    merge, no stall (APPSRE-15956)."""
     merges, mr, gl = _run_pending_member(
         mocker,
         [
@@ -6828,12 +7042,14 @@ def test_omm_member_all_push_verdicts_stalls_not_merges(mocker: MockerFixture) -
 
     assert merges == 0
     mr.merge.assert_not_called()
-    gl.remove_label.assert_not_called()
+    gl.remove_label.assert_called_once_with(mr, "omm-pending")
 
 
 def _run_serial_incident(
     mocker: MockerFixture,
     multi_merge: bool,
+    *,
+    with_head_failure: bool = True,
 ) -> tuple[Mock, Mock]:
     """Serial lane, post-group-expiry shape: stale in-window head with
     no usable rows; the merge-ref green is the newest revision."""
@@ -6866,7 +7082,10 @@ def _run_serial_incident(
     project.name = "test-project"
     project.squash_option = "never"
     mocked_gl.project = project
-    mocked_gl.get_merge_request_pipelines.return_value = _incident_pipelines()
+    pipelines = _incident_pipelines()
+    if not with_head_failure:
+        pipelines = pipelines[:-1]
+    mocked_gl.get_merge_request_pipelines.return_value = pipelines
     mocked_gl.get_merge_request.return_value = fresh
     _arm_skip_ci_lookups(
         mocked_gl,
@@ -6897,8 +7116,20 @@ def test_serial_merge_mergeref_green_merges_when_omm_disabled(
 ) -> None:
     """Repos without multi_merge keep today's semantics -- including
     native-CI-only repos, whose verdicts are their only check."""
-    listed, fresh = _run_serial_incident(mocker, multi_merge=False)
+    listed, fresh = _run_serial_incident(
+        mocker, multi_merge=False, with_head_failure=False
+    )
     listed.merge.assert_called_once()
+    fresh.merge.assert_not_called()
+
+
+def test_serial_merge_head_push_failure_blocks_when_omm_disabled(
+    mocker: MockerFixture,
+) -> None:
+    """A FAILED push-row verdict at the sha being merged blocks the serial
+    merge on non-OMM repos too (APPSRE-15956)."""
+    listed, fresh = _run_serial_incident(mocker, multi_merge=False)
+    listed.merge.assert_not_called()
     fresh.merge.assert_not_called()
 
 
