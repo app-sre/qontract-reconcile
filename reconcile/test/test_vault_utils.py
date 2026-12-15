@@ -4,10 +4,10 @@ import importlib
 import json
 import logging
 import os
-from functools import lru_cache
 import socket
 import threading
 from contextlib import contextmanager
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -681,6 +681,45 @@ def test_auth_connection_error_exhaustion(
 
     assert isinstance(raised.value.__cause__, requests.exceptions.ConnectionError)
     assert "retries exhausted" in caplog.text
+
+
+def test_get_instance_recovers_from_retry_error_auth_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test for the get_instance auth-check recovery path:
+    when lookup-self exhausts its status retries urllib3 raises
+    MaxRetryError, which requests surfaces as RetryError -- a sibling
+    of ConnectionError, not a subclass -- so without catching it the
+    error escapes the auth check and the stale cached client is never
+    replaced. The recovery must close the stale client and cache a
+    fresh one, exactly like the ConnectionError path."""
+    hvac_client = MagicMock()
+    hvac_client.is_authenticated.return_value = True
+    monkeypatch.setattr(vault.hvac, "Client", MagicMock(return_value=hvac_client))
+    monkeypatch.setattr(
+        vault,
+        "get_config",
+        lambda: {
+            "vault": {
+                "server": "https://vault.example.com",
+                "role_id": "role",
+                "secret_id": "secret",
+            }
+        },
+    )
+    monkeypatch.setattr(
+        vault.VaultClient, "_auto_refresh_client_auth", lambda self: None
+    )
+    stale = MagicMock()
+    stale._client.is_authenticated.side_effect = requests.exceptions.RetryError(
+        "too many 503 error responses"
+    )
+    monkeypatch.setattr(vault.VaultClient, "_instance", stale)
+
+    client = vault.VaultClient.get_instance()
+
+    stale.close.assert_called_once()
+    assert client is not stale
 
 
 @pytest.mark.parametrize(

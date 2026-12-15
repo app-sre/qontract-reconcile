@@ -80,6 +80,8 @@ if VAULT_AUTH_BACKOFF_MAX < VAULT_AUTH_BACKOFF_BASE:
 # which requests surfaces as ConnectionError (connect errors) or RetryError
 # (status errors) -- hvac never sees the individual 429/5xx responses at
 # all, so its mapped transient exceptions cannot escape this session.
+# get_instance's auth check catches both: they are sibling exceptions,
+# so RetryError needs its own entry in the except clause.
 _VAULT_RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
 
 
@@ -164,7 +166,10 @@ class VaultClient:
 
             try:
                 is_authenticated = cls._instance._client.is_authenticated()
-            except requests.exceptions.ConnectionError:
+            except (
+                requests.exceptions.ConnectionError,
+                requests.exceptions.RetryError,
+            ):
                 is_authenticated = False
 
             if is_authenticated:
