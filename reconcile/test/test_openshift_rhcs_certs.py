@@ -546,7 +546,9 @@ def test_openshift_rhcs_certs__early_exit_desired_state(
     assert result["state"].keys() == {"cluster"}
     cluster_entry = result["state"]["cluster"]
     assert cluster_entry["shard"] == "cluster"
-    assert cluster_entry["hash"]
+    # DeepHash.get silently returns None when the lookup object is not the
+    # exact object that was hashed: assert we get a real hash
+    assert isinstance(cluster_entry["hash"], str)
 
 
 def test_openshift_rhcs_certs__early_exit_desired_state__no_namespaces(

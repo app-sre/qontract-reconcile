@@ -372,15 +372,13 @@ def early_exit_desired_state(*args: Any, **kwargs: Any) -> dict[str, Any]:
     for ns in namespaces:
         state_for_clusters[ns.cluster.name].append(ns.model_dump())
 
-    return {
-        "state": {
-            cluster: {
-                "shard": cluster,
-                "hash": DeepHash((cert_provider, cluster_state)).get((
-                    cert_provider,
-                    cluster_state,
-                )),
-            }
-            for cluster, cluster_state in state_for_clusters.items()
+    state: dict[str, dict[str, Any]] = {}
+    for cluster, cluster_state in state_for_clusters.items():
+        # DeepHash keys unhashable objects by identity: the lookup must use
+        # the exact object that was hashed, not an equal copy
+        obj = (cert_provider, cluster_state)
+        state[cluster] = {
+            "shard": cluster,
+            "hash": DeepHash(obj).get(obj),
         }
-    }
+    return {"state": state}
