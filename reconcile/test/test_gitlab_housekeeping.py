@@ -6985,8 +6985,8 @@ def test_head_sha_pipeline_failure_no_sha_returns_none() -> None:
     )
 
 
-def _incident_pipelines() -> list[Mock]:
-    return [
+def _incident_pipelines(*, with_head_failure: bool = True) -> list[Mock]:
+    pipelines = [
         # Newest row: the GitLab CI pipeline on the merge ref -- green.
         _pipeline(PipelineStatus.SUCCESS, "mergeref-sha", source="merge_request_event"),
         # Older row: Jenkins's verdict on the last serial rebase SHA -- red.
@@ -6996,6 +6996,9 @@ def _incident_pipelines() -> list[Mock]:
         # -- dropped by the push pre-filter.
         _pipeline(PipelineStatus.FAILED, "head-sha", source="push"),
     ]
+    if not with_head_failure:
+        pipelines = pipelines[:-1]
+    return pipelines
 
 
 def _incident_commits() -> dict[str, Mock]:
@@ -7007,13 +7010,32 @@ def _incident_commits() -> dict[str, Mock]:
 
 
 def test_omm_member_incident_shape_ejects(mocker: MockerFixture) -> None:
-    """The APPSRE-15872 shape: the merge-ref green is filtered out and
-    the external FAILED on the serial-rebase SHA drives the ejection. The
-    formation-sha verdict stays push-source -- dropped by the push
-    pre-filter in every world."""
+    """The APPSRE-15872 shape with the head's failed push row: the raw
+    head-sha veto (APPSRE-15956) drives the ejection. The filter-driven
+    variant is covered separately below."""
     merges, mr, gl = _run_pending_member(
         mocker,
         _incident_pipelines(),
+        _incident_commits(),
+        _one_group_events(),
+        sha="head-sha",
+    )
+
+    assert merges == 0
+    mr.merge.assert_not_called()
+    gl.remove_label.assert_called_once_with(mr, "omm-pending")
+
+
+def test_omm_member_incident_shape_ejects_without_head_failure(
+    mocker: MockerFixture,
+) -> None:
+    """Same incident shape, no failed row at the head: the merge-ref green
+    must be filtered out so the external FAILED on the serial-rebase SHA
+    drives the ejection (APPSRE-15890). Guards the member's external-only
+    filter; the variant above guards the head veto."""
+    merges, mr, gl = _run_pending_member(
+        mocker,
+        _incident_pipelines(with_head_failure=False),
         _incident_commits(),
         _one_group_events(),
         sha="head-sha",
@@ -7083,9 +7105,7 @@ def _run_serial_incident(
     project.name = "test-project"
     project.squash_option = "never"
     mocked_gl.project = project
-    pipelines = _incident_pipelines()
-    if not with_head_failure:
-        pipelines = pipelines[:-1]
+    pipelines = _incident_pipelines(with_head_failure=with_head_failure)
     mocked_gl.get_merge_request_pipelines.return_value = pipelines
     mocked_gl.get_merge_request.return_value = fresh
     _arm_skip_ci_lookups(
