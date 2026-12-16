@@ -841,6 +841,43 @@ async def test_compile_users_from_pagerduty_maps_usernames(
     assert sorted(result) == ["alice", "carol"]
 
 
+@pytest.mark.asyncio
+async def test_compile_users_from_pagerduty_continues_after_schedule_error(
+    integration: SlackUsergroupsIntegration,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    instance = PagerDutyInstanceV1(token=_vault_secret("secret/pd"))
+    pagerduties = [
+        PagerDutyTargetV1(
+            name="broken-schedule",
+            instance=instance,
+            scheduleID="MISSING",
+            escalationPolicyID=None,
+        ),
+        PagerDutyTargetV1(
+            name="good-schedule",
+            instance=instance,
+            scheduleID="OK",
+            escalationPolicyID=None,
+        ),
+    ]
+
+    async def sched_side_effect(**kwargs: object) -> ScheduleUsersResponse:
+        if kwargs.get("schedule_id") == "MISSING":
+            raise RuntimeError("HTTP 404 Schedule Not Found")
+        return ScheduleUsersResponse(users=[PagerDutyUser(username="oncall")])
+
+    with patch(f"{_MOD}.pagerduty_schedule_users", side_effect=sched_side_effect):
+        result = await integration.compile_users_from_pagerduty_schedules(
+            pagerduties=pagerduties,
+            app_interface_users=[],
+            permission_name="test-perm",
+        )
+
+    assert result == ["oncall"]
+    assert any("MISSING" in r.message and "broken-schedule" in r.message for r in caplog.records)
+
+
 # --- GitHub org membership (APPSRE-15221) ---
 
 

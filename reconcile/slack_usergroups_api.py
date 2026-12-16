@@ -476,15 +476,46 @@ class SlackUsergroupsIntegration(
         # Extract usernames
         return list({username for usernames in results for username in usernames})
 
+    async def _pagerduty_users_labeled(
+        self,
+        kind: str,
+        target_id: str,
+        target_name: str,
+        permission_name: str | None,
+        coro: Coroutine[
+            Any, Any, EscalationPolicyUsersResponse | ScheduleUsersResponse
+        ],
+    ) -> EscalationPolicyUsersResponse | ScheduleUsersResponse | None:
+        """Fetch on-call users for one PD schedule or escalation policy.
+
+        Log and return None on API failure so one bad app-interface ref does not
+        abort compilation for every slack-usergroup permission.
+        """
+        prefix = f"[{permission_name}] " if permission_name else ""
+        try:
+            return await coro
+        except Exception as exc:
+            logging.error(
+                "%sPagerDuty %s %s (target %r) failed: %s",
+                prefix,
+                kind,
+                target_id,
+                target_name,
+                exc,
+            )
+            return None
+
     async def compile_users_from_pagerduty_schedules(
         self,
         pagerduties: Iterable[PagerDutyTargetV1] | None,
         app_interface_users: list[UserV1],
+        permission_name: str | None = None,
     ) -> list[str]:
         """Extract usernames from PagerDuty schedules and escalation policies.
 
         Args:
             pagerduties: List of PagerDuty targets (schedules/escalation policies)
+            permission_name: Slack usergroup handle (for error logs; GQL model has no permission name)
 
         Returns:
             List of usernames from PagerDuty
@@ -493,27 +524,43 @@ class SlackUsergroupsIntegration(
             return []
 
         tasks: list[
-            Coroutine[Any, Any, EscalationPolicyUsersResponse | ScheduleUsersResponse]
+            Coroutine[
+                Any,
+                Any,
+                EscalationPolicyUsersResponse | ScheduleUsersResponse | None,
+            ]
         ] = []
         for pagerduty in pagerduties:
             if pagerduty.schedule_id:
                 tasks.append(
-                    pagerduty_schedule_users(
-                        schedule_id=pagerduty.schedule_id,
-                        secret_manager_url=self.secret_manager_url,
-                        path=pagerduty.instance.token.path,
-                        field=pagerduty.instance.token.field,
-                        version=pagerduty.instance.token.version,
+                    self._pagerduty_users_labeled(
+                        "schedule",
+                        pagerduty.schedule_id,
+                        pagerduty.name,
+                        permission_name,
+                        pagerduty_schedule_users(
+                            schedule_id=pagerduty.schedule_id,
+                            secret_manager_url=self.secret_manager_url,
+                            path=pagerduty.instance.token.path,
+                            field=pagerduty.instance.token.field,
+                            version=pagerduty.instance.token.version,
+                        ),
                     )
                 )
             if pagerduty.escalation_policy_id:
                 tasks.append(
-                    pagerduty_escalation_policy_users(
-                        policy_id=pagerduty.escalation_policy_id,
-                        secret_manager_url=self.secret_manager_url,
-                        path=pagerduty.instance.token.path,
-                        field=pagerduty.instance.token.field,
-                        version=pagerduty.instance.token.version,
+                    self._pagerduty_users_labeled(
+                        "escalation_policy",
+                        pagerduty.escalation_policy_id,
+                        pagerduty.name,
+                        permission_name,
+                        pagerduty_escalation_policy_users(
+                            policy_id=pagerduty.escalation_policy_id,
+                            secret_manager_url=self.secret_manager_url,
+                            path=pagerduty.instance.token.path,
+                            field=pagerduty.instance.token.field,
+                            version=pagerduty.instance.token.version,
+                        ),
                     )
                 )
 
@@ -528,6 +575,7 @@ class SlackUsergroupsIntegration(
         return [
             users_map.get(user.username, user.username)
             for resp in responses
+            if resp is not None
             for user in resp.users or []
         ]
 
@@ -695,6 +743,7 @@ class SlackUsergroupsIntegration(
             await self.compile_users_from_pagerduty_schedules(
                 pagerduties=permission.pagerduty,
                 app_interface_users=app_interface_users,
+                permission_name=permission.handle,
             )
         )
         # Add users from Github org (if configured)
