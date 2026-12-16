@@ -7150,7 +7150,6 @@ def test_serial_merge_external_only_blocks_when_omm_active(
 # --- rebase-slot starvation fix (APPSRE-15879) ---
 
 
-
 def test_rebase_green_waiting_car_does_not_hold_slot(
     mocker: MockerFixture, gitlab_api: Mock, state: Mock
 ) -> None:
