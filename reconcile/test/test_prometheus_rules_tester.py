@@ -16,8 +16,9 @@ from reconcile.prometheus_rules_tester.integration import (
     check_rules_and_tests,
     run,
 )
-from reconcile.utils import gql
+from reconcile.utils import gql, promtool
 from reconcile.utils.status import ExitCodes
+from reconcile.utils.structs import CommandExecutionResult
 
 from .fixtures import Fixtures
 
@@ -110,6 +111,31 @@ class TestPrometheusRulesTester:
         assert len(failed) == 1
         assert "Error running promtool command" in str(failed[0].result)
 
+    # duplicate rules only make promtool emit a non-fatal lint warning, the
+    # batched check must keep treating such rules as passing
+    def test_ok_duplicate_rules(self) -> None:
+        self.ns_data = self.fxt.get_anymarkup("ns-duplicate-rules.yaml")
+        assert self.run_check() == []
+
+    @patch.object(promtool, "check_rules")
+    def test_batch_check_grouped_by_promtool_version(
+        self, mocker_check_rules: MagicMock
+    ) -> None:
+        self.ns_data = self.fxt.get_anymarkup("ns-promtool-versions.yaml")
+
+        calls: dict[str | None, int] = {}
+
+        def fake_check_rules(
+            yaml_specs: list[Any], promtool_version: str | None = None
+        ) -> list[CommandExecutionResult]:
+            calls[promtool_version] = len(yaml_specs)
+            return [CommandExecutionResult(True, "") for _ in yaml_specs]
+
+        mocker_check_rules.side_effect = fake_check_rules
+
+        assert self.run_check() == []
+        assert calls == {"2.55.1": 1, "3.9.1": 1}
+
     # Tests regarding filtering by cluster name.
     def test_2_ns_bad_alerting_service_unfiltered(self) -> None:
         self.ns_data = self.fxt.get_anymarkup("2-ns-ok-non-templated.yaml")
@@ -155,3 +181,90 @@ class TestPrometheusRulesTester:
             f"cluster {cluster_name[0]}: Error running promtool command"
         )
         assert error_msg in caplog.text
+
+
+class TestPromtoolCheckRules:
+    """Tests for batching multiple rule files into one promtool invocation.
+    These tests run the real promtool binary."""
+
+    OK_SPEC: dict[str, Any] = {
+        "groups": [
+            {
+                "name": "yak-shaver.rules",
+                "rules": [
+                    {
+                        "alert": "YakShaverIsDown",
+                        "annotations": {"message": "Yak Shaver is down."},
+                        "expr": 'absent(up{job="yak-shaver"} == 1)',
+                        "for": "1m",
+                        "labels": {"service": "yak-shaver", "severity": "high"},
+                    }
+                ],
+            }
+        ]
+    }
+    BAD_SPEC: dict[str, Any] = {
+        "groups": [
+            {
+                "name": "yak-shaver.rules",
+                "rules": [
+                    {
+                        "alert": "YakShaverIsDown",
+                        "expr": "this is (not valid promql +++",
+                    }
+                ],
+            }
+        ]
+    }
+    # emits a non-fatal duplicate-rule lint warning
+    DUPLICATE_SPEC: dict[str, Any] = {
+        "groups": [
+            {
+                "name": "yak-shaver.rules",
+                "rules": [
+                    {
+                        "alert": "YakShaverIsDown",
+                        "expr": 'absent(up{job="yak-shaver"} == 1)',
+                        "for": "1m",
+                        "labels": {"service": "yak-shaver", "severity": "high"},
+                    },
+                    {
+                        "alert": "YakShaverIsDown",
+                        "expr": 'absent(up{job="yak-shaver"} == 1)',
+                        "for": "1m",
+                        "labels": {"service": "yak-shaver", "severity": "high"},
+                    },
+                ],
+            }
+        ]
+    }
+
+    def test_no_specs(self) -> None:
+        assert promtool.check_rules([]) == []
+
+    @patch.object(promtool, "CHECK_RULES_BATCH_SIZE", 2)
+    def test_batch_success(self) -> None:
+        specs = [self.OK_SPEC, self.OK_SPEC, self.DUPLICATE_SPEC, self.OK_SPEC]
+        results = promtool.check_rules(specs)
+        assert len(results) == len(specs)
+        assert all(results)
+
+    @patch.object(promtool, "CHECK_RULES_BATCH_SIZE", 2)
+    def test_batch_failure_attribution(self) -> None:
+        specs = [
+            self.OK_SPEC,
+            self.OK_SPEC,
+            self.BAD_SPEC,
+            self.OK_SPEC,
+            self.OK_SPEC,
+        ]
+        results = promtool.check_rules(specs)
+        assert len(results) == len(specs)
+        assert results[0] and results[1] and results[3] and results[4]
+        assert not results[2]
+        assert "Error running promtool command" in str(results[2])
+
+    def test_lint_warnings_pass(self) -> None:
+        results = promtool.check_rules([self.DUPLICATE_SPEC])
+        assert len(results) == 1
+        assert results[0]

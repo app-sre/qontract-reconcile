@@ -13,10 +13,13 @@ from reconcile.utils.defer import defer
 from reconcile.utils.structs import CommandExecutionResult
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, MutableMapping
+    from collections.abc import Iterable, Mapping, MutableMapping, Sequence
 
 PROMTOOL_VERSION = ["2.55.1", "3.9.1"]
 PROMTOOL_VERSION_REGEX = r"^promtool,\sversion\s([\d]+\.[\d]+\.[\d]+).+$"
+
+# number of rule files passed to a single `promtool check rules` invocation
+CHECK_RULES_BATCH_SIZE = 100
 
 
 def _bin(version: str | None = None) -> str:
@@ -31,6 +34,52 @@ def check_rule(
     return _run_yaml_spec_cmd(
         cmd=[_bin(promtool_version), "check", "rules"], yaml_spec=yaml_spec
     )
+
+
+def check_rules(
+    yaml_specs: Sequence[Mapping],
+    promtool_version: str | None = None,
+) -> list[CommandExecutionResult]:
+    """Run promtool check rules on the given yaml specs, batching multiple rule
+    files into a single promtool invocation to save process startups.
+
+    Returns one result per spec, in the same order as the given specs. Promtool
+    checks every file independently and exits non-zero when any file fails
+    (lint warnings are non-fatal), so a failed invocation is followed up by
+    per-file checks to attribute the failure to the exact spec."""
+    if not yaml_specs:
+        return []
+
+    temp_files: list[str] = []
+    try:
+        for yaml_spec in yaml_specs:
+            with tempfile.NamedTemporaryFile(delete=False) as fp:
+                fp.write(yaml.dump(yaml_spec).encode())
+                temp_files.append(fp.name)
+    except Exception as e:
+        _cleanup(temp_files)
+        return [
+            CommandExecutionResult(False, f"Error creating temporary file: {e}")
+        ] * len(yaml_specs)
+
+    results: dict[int, CommandExecutionResult] = {}
+    cmd = [_bin(promtool_version), "check", "rules"]
+    try:
+        for start in range(0, len(temp_files), CHECK_RULES_BATCH_SIZE):
+            end = min(start + CHECK_RULES_BATCH_SIZE, len(temp_files))
+            batch_result = _run_cmd(cmd + temp_files[start:end])
+            if batch_result:
+                for i in range(start, end):
+                    results[i] = batch_result
+            else:
+                # a file in this batch failed - check the files of the batch
+                # individually to attribute the failure to the exact spec
+                for i in range(start, end):
+                    results[i] = check_rule(yaml_specs[i], promtool_version)
+    finally:
+        _cleanup(temp_files)
+
+    return [results[i] for i in range(len(yaml_specs))]
 
 
 def run_test(
@@ -82,16 +131,20 @@ def _run_yaml_spec_cmd(cmd: list[str], yaml_spec: Mapping) -> CommandExecutionRe
         except Exception as e:
             return CommandExecutionResult(False, f"Error creating temporary file: {e}")
 
-        try:
-            result = subprocess.run(cmd, capture_output=True, check=True)
-        except subprocess.CalledProcessError as e:
-            msg = f"Error running promtool command [{' '.join(cmd)}]"
-            if e.stdout:
-                msg += f" {e.stdout.decode()}"
-            if e.stderr:
-                msg += f" {e.stderr.decode()}"
+        return _run_cmd(cmd)
 
-            return CommandExecutionResult(False, msg)
+
+def _run_cmd(cmd: list[str]) -> CommandExecutionResult:
+    try:
+        result = subprocess.run(cmd, capture_output=True, check=True)
+    except subprocess.CalledProcessError as e:
+        msg = f"Error running promtool command [{' '.join(cmd)}]"
+        if e.stdout:
+            msg += f" {e.stdout.decode()}"
+        if e.stderr:
+            msg += f" {e.stderr.decode()}"
+
+        return CommandExecutionResult(False, msg)
 
     return CommandExecutionResult(True, result.stdout.decode())
 
