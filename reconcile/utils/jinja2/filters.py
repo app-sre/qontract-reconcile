@@ -9,6 +9,8 @@ import jinja2
 import jsonpath_ng
 import yaml
 
+from jinja2.sandbox import SandboxedEnvironment
+
 from reconcile.utils.jsonpath import jsonpath_parts, parse_jsonpath
 
 if TYPE_CHECKING:
@@ -79,7 +81,7 @@ def eval_filter(input: str, **kwargs: dict[str, Any]) -> str:
              input string
     :return: rendered string
     """
-    return jinja2.Template(input).render(**kwargs)
+    return SandboxedEnvironment().from_string(input).render(**kwargs)
 
 
 def hash_list(input: Iterable) -> str:
