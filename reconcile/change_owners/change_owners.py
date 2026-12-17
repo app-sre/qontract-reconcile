@@ -631,9 +631,18 @@ def run(
             merge_request = gl.get_merge_request(gitlab_merge_request_id)
             app_sre_usernames = {u.username for u in gl.get_app_sre_group_users()}
 
-            comments = gl.get_merge_request_comments(merge_request)
+            comments = gl.get_merge_request_comments(
+                merge_request,
+                include_description=True,
+                include_approvals=True,
+                approval_body=DecisionCommand.APPROVED.value,
+            )
+            # Only actual MR notes count as /ok-to-test commands.
             ok_to_test_approvers = {
-                c.username for c in comments if c.body.strip() == "/ok-to-test"
+                c.username
+                for c in comments
+                if c.note is not None
+                and c.body.strip() == DecisionCommand.OK_TO_TEST.value
             }
 
             mr_author = gl.get_merge_request_author_username(merge_request)
@@ -642,14 +651,7 @@ def run(
                 mr_author,
                 ok_to_test_approvers,
             )
-            approver_decisions = get_approver_decisions_from_mr_comments(
-                gl.get_merge_request_comments(
-                    merge_request,
-                    include_description=True,
-                    include_approvals=True,
-                    approval_body=DecisionCommand.APPROVED.value,
-                )
-            )
+            approver_decisions = get_approver_decisions_from_mr_comments(comments)
             change_decisions = apply_decisions_to_changes(
                 changes,
                 approver_decisions,
