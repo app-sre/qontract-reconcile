@@ -7,6 +7,8 @@ from datetime import (
 )
 from typing import TYPE_CHECKING
 
+import pytest
+
 from reconcile.aus.advanced_upgrade_service import AdvancedUpgradeServiceIntegration
 from reconcile.aus.base import (
     AdvancedUpgradeSchedulerBaseIntegrationParams,
@@ -18,8 +20,10 @@ from reconcile.aus.metrics import (
     UPGRADE_SCHEDULED_METRIC_VALUE,
     UPGRADE_STARTED_METRIC_VALUE,
     AUSClusterUpgradePolicyInfoMetric,
+    AUSControlPlaneUpgradePrecheckFailureTimestampGauge,
 )
-from reconcile.aus.models import NodePoolSpec
+from reconcile.aus.models import NodePoolSpec, OrganizationUpgradeSpec
+from reconcile.aus.ocm_upgrade_scheduler import control_plane_precheck_failure
 from reconcile.test.ocm.aus.fixtures import (
     build_cluster_health,
     build_cluster_upgrade_policy,
@@ -30,9 +34,116 @@ from reconcile.test.ocm.aus.fixtures import (
     build_upgrade_policy,
 )
 from reconcile.test.ocm.fixtures import build_ocm_cluster
+from reconcile.utils.ocm.base import OCMClusterServiceLog, OCMServiceLogSeverity
 
 if TYPE_CHECKING:
     from pytest_mock import MockFixture
+
+
+def _control_plane_log(
+    event: str, timestamp: datetime, description: str = "Upgrade failed"
+) -> OCMClusterServiceLog:
+    return OCMClusterServiceLog(
+        id=event,
+        href=f"/{event}",
+        event_stream_id=event,
+        username="",
+        cluster_id="cluster-id",
+        cluster_uuid="cluster-uuid",
+        service_name="ClusterService",
+        summary=f"Control Plane upgrade maintenance {event}",
+        description=description,
+        severity=OCMServiceLogSeverity.Low,
+        timestamp=timestamp,
+    )
+
+
+@pytest.mark.parametrize(
+    ("outcome", "began", "expected_version"),
+    [
+        ("failed", False, "5.0.6"),
+        ("failed", True, None),
+        ("completed", True, None),
+        ("cancelled", False, None),
+    ],
+)
+def test_control_plane_precheck_failure(
+    outcome: str, began: bool, expected_version: str | None
+) -> None:
+    window = datetime(2026, 12, 16, 14, tzinfo=UTC)
+    finished_at = window + timedelta(minutes=3)
+    logs = [
+        _control_plane_log(outcome, finished_at),
+        _control_plane_log(
+            "scheduled",
+            window - timedelta(hours=1),
+            "Cluster is scheduled for control plane upgrade maintenance "
+            "to version '5.0.6' on 2026-12-16 at 14:00 UTC",
+        ),
+    ]
+    if began:
+        logs.append(_control_plane_log("beginning", window + timedelta(minutes=1)))
+
+    expected = (finished_at, expected_version) if expected_version else None
+    assert control_plane_precheck_failure(logs, window) == expected
+    assert control_plane_precheck_failure(logs, window + timedelta(hours=1)) is None
+
+
+def test_control_plane_precheck_failure_missing_scheduling_log() -> None:
+    window = datetime(2026, 12, 16, 14, tzinfo=UTC)
+    failed_at = window + timedelta(minutes=3)
+    assert control_plane_precheck_failure(
+        [_control_plane_log("failed", failed_at)], window
+    ) == (failed_at, "unknown")
+
+
+def test_expose_control_plane_precheck_failure(mocker: MockFixture) -> None:
+    scheduler = "reconcile.aus.ocm_upgrade_scheduler"
+    window = datetime(2026, 12, 16, 14, tzinfo=UTC)
+    failed_at = window + timedelta(minutes=3)
+    mocker.patch(f"{scheduler}.utc_now", return_value=window + timedelta(minutes=10))
+    service_logs = mocker.patch(
+        f"{scheduler}.get_service_logs_for_cluster_uuid",
+        return_value=[
+            _control_plane_log(
+                "scheduled", window - timedelta(hours=1), "To version '5.0.6'"
+            ),
+            _control_plane_log("failed", failed_at),
+        ],
+    )
+    set_gauge = mocker.patch(f"{scheduler}.metrics.set_gauge")
+    org = build_organization()
+    hcp = build_cluster_upgrade_spec(name="stage", org=org, hypershift=True)
+    hcp.upgrade_policy.schedule = "0 14 * * 1-5"
+    classic = build_cluster_upgrade_spec(name="classic", org=org)
+    classic.upgrade_policy.schedule = hcp.upgrade_policy.schedule
+    outside_window = build_cluster_upgrade_spec(name="later", org=org, hypershift=True)
+    outside_window.upgrade_policy.schedule = "0 16 * * 1-5"
+    ocm_api = mocker.Mock()
+    integration = mocker.Mock(spec=AdvancedUpgradeServiceIntegration)
+    integration.name = "advanced-upgrade-scheduler"
+    AdvancedUpgradeServiceIntegration.expose_control_plane_precheck_failures(
+        integration,
+        ocm_api,
+        OrganizationUpgradeSpec(org=org, specs=[classic, hcp, outside_window]),
+    )
+    service_logs.assert_called_once()
+    assert service_logs.call_args.args[:2] == (ocm_api, hcp.cluster_uuid)
+    assert (
+        "Control Plane upgrade maintenance%" in service_logs.call_args.args[2].render()
+    )
+    set_gauge.assert_called_once_with(
+        AUSControlPlaneUpgradePrecheckFailureTimestampGauge(
+            integration=integration.name,
+            ocm_env=org.environment.name,
+            org_id=org.org_id,
+            cluster_uuid=hcp.cluster_uuid,
+            cluster_name=hcp.name,
+            subscription_id=hcp.cluster.subscription.id,
+            target_version="5.0.6",
+        ),
+        failed_at.timestamp(),
+    )
 
 
 def test_remaining_soak_day_metric_values_for_cluster_skip_early_ready() -> None:
