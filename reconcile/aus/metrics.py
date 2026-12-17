@@ -45,13 +45,24 @@ class AUSClusterVersionRemainingSoakDaysGauge(AUSBaseMetric, GaugeMetric):
         return "aus_cluster_version_remaining_soak_days"
 
 
-class AUSControlPlaneUpgradePrecheckFailureTimestampGauge(AUSBaseMetric, GaugeMetric):
-    """Unix timestamp of a control-plane upgrade failure before it began."""
+class AUSControlPlaneUpgradePrecheckFailuresGauge(AUSBaseMetric, GaugeMetric):
+    """Control-plane precheck failures in the last seven days since the last success."""
 
     org_id: str
     cluster_uuid: str
     cluster_name: str
     subscription_id: str
+
+    @classmethod
+    def name(cls) -> str:
+        return "aus_control_plane_upgrade_precheck_failures"
+
+
+class AUSControlPlaneUpgradePrecheckFailureTimestampGauge(
+    AUSControlPlaneUpgradePrecheckFailuresGauge
+):
+    """Unix timestamp of the latest control-plane precheck failure."""
+
     target_version: str
 
     @classmethod

@@ -20,10 +20,11 @@ from reconcile.aus.metrics import (
     UPGRADE_SCHEDULED_METRIC_VALUE,
     UPGRADE_STARTED_METRIC_VALUE,
     AUSClusterUpgradePolicyInfoMetric,
+    AUSControlPlaneUpgradePrecheckFailuresGauge,
     AUSControlPlaneUpgradePrecheckFailureTimestampGauge,
 )
 from reconcile.aus.models import NodePoolSpec, OrganizationUpgradeSpec
-from reconcile.aus.ocm_upgrade_scheduler import control_plane_precheck_failure
+from reconcile.aus.ocm_upgrade_scheduler import control_plane_precheck_failures
 from reconcile.test.ocm.aus.fixtures import (
     build_cluster_health,
     build_cluster_upgrade_policy,
@@ -44,7 +45,7 @@ def _control_plane_log(
     event: str, timestamp: datetime, description: str = "Upgrade failed"
 ) -> OCMClusterServiceLog:
     return OCMClusterServiceLog(
-        id=event,
+        id=f"{event}-{timestamp.isoformat()}",
         href=f"/{event}",
         event_stream_id=event,
         username="",
@@ -84,17 +85,53 @@ def test_control_plane_precheck_failure(
     if began:
         logs.append(_control_plane_log("beginning", window + timedelta(minutes=1)))
 
-    expected = (finished_at, expected_version) if expected_version else None
-    assert control_plane_precheck_failure(logs, window) == expected
-    assert control_plane_precheck_failure(logs, window + timedelta(hours=1)) is None
+    expected = [(finished_at, expected_version)] if expected_version else []
+    assert control_plane_precheck_failures(logs, window) == expected
+    assert control_plane_precheck_failures(logs, window + timedelta(hours=1)) == []
 
 
 def test_control_plane_precheck_failure_missing_scheduling_log() -> None:
     window = datetime(2026, 12, 16, 14, tzinfo=UTC)
     failed_at = window + timedelta(minutes=3)
-    assert control_plane_precheck_failure(
+    assert control_plane_precheck_failures(
         [_control_plane_log("failed", failed_at)], window
-    ) == (failed_at, "unknown")
+    ) == [(failed_at, "unknown")]
+
+
+@pytest.mark.parametrize("terminal", ["failed", "completed", "cancelled"])
+def test_control_plane_precheck_failure_retains_tied_beginning(terminal: str) -> None:
+    since = datetime(2026, 12, 16, 14, tzinfo=UTC)
+    started_at = since + timedelta(minutes=3)
+    logs = [
+        _control_plane_log("scheduled", since, "To version '5.0.6'"),
+        _control_plane_log(terminal, started_at),
+        _control_plane_log("beginning", started_at),
+        _control_plane_log("failed", started_at + timedelta(minutes=1)),
+    ]
+    assert control_plane_precheck_failures(logs, since) == []
+    assert control_plane_precheck_failures(reversed(logs), since) == []
+
+
+def test_control_plane_precheck_failures_deduplicate_and_reset_on_success() -> None:
+    since = datetime(2026, 12, 12, 14, tzinfo=UTC)
+    logs = [
+        _control_plane_log("failed", since - timedelta(minutes=1)),
+        _control_plane_log("failed", since),
+        _control_plane_log("completed", since + timedelta(days=1)),
+    ]
+    expected = []
+    for day, version in enumerate(("5.0.4", "5.0.5", "5.0.6"), start=2):
+        failed_at = since + timedelta(days=day)
+        failure = _control_plane_log("failed", failed_at)
+        logs.extend([
+            _control_plane_log(
+                "scheduled", failed_at - timedelta(hours=1), f"To version '{version}'"
+            ),
+            failure,
+            failure,
+        ])
+        expected.append((failed_at, version))
+    assert control_plane_precheck_failures(logs, since) == expected
 
 
 def test_expose_control_plane_precheck_failure(mocker: MockFixture) -> None:
@@ -132,7 +169,19 @@ def test_expose_control_plane_precheck_failure(mocker: MockFixture) -> None:
     assert (
         "Control Plane upgrade maintenance%" in service_logs.call_args.args[2].render()
     )
-    set_gauge.assert_called_once_with(
+    assert set_gauge.call_count == 2
+    set_gauge.assert_any_call(
+        AUSControlPlaneUpgradePrecheckFailuresGauge(
+            integration=integration.name,
+            ocm_env=org.environment.name,
+            org_id=org.org_id,
+            cluster_uuid=hcp.cluster_uuid,
+            cluster_name=hcp.name,
+            subscription_id=hcp.cluster.subscription.id,
+        ),
+        1,
+    )
+    set_gauge.assert_any_call(
         AUSControlPlaneUpgradePrecheckFailureTimestampGauge(
             integration=integration.name,
             ocm_env=org.environment.name,
