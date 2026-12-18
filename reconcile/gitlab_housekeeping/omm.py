@@ -13,6 +13,7 @@ from reconcile.gitlab_housekeeping.helpers import (
     SQUASH_OPTION_ALWAYS,
     calculate_time_since_approval,
     clean_pipelines,
+    cleanup_merged_source_branch,
     filter_external_ci_pipelines,
     get_timed_out_pipelines,
     is_rebased,
@@ -900,7 +901,8 @@ def _process_omm_member(
         if not dry_run:
             try:
                 squash = (gl.project.squash_option == SQUASH_OPTION_ALWAYS) or mr.squash
-                mr.merge(squash=squash)
+                merged = mr.merge(squash=squash)
+                cleanup_merged_source_branch(gl, merged)
                 labels = mr.labels
                 merged_merge_requests.labels(
                     project_id=mr.target_project_id,
