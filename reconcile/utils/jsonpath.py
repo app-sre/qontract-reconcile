@@ -1,5 +1,7 @@
 import logging
+import threading
 from functools import (
+    cached_property,
     lru_cache,
     reduce,
 )
@@ -7,6 +9,23 @@ from itertools import zip_longest
 
 import jsonpath_ng
 import jsonpath_ng.ext.filter
+from jsonpath_ng.ext.parser import ExtendedJsonPathParser
+from jsonpath_ng.parser import JsonPathParser
+
+
+class _Parsers(threading.local):
+    # Building the grammar is expensive. PLY mutates parser state during
+    # parsing, so keep each grammar local to the calling thread.
+    @cached_property
+    def regular(self) -> JsonPathParser:
+        return JsonPathParser()
+
+    @cached_property
+    def extended(self) -> ExtendedJsonPathParser:
+        return ExtendedJsonPathParser()
+
+
+_parsers = _Parsers()
 
 
 @lru_cache(maxsize=256)
@@ -19,7 +38,7 @@ def parse_jsonpath(jsonpath_expression: str) -> jsonpath_ng.JSONPath:
         try:
             # the regular parser is faster, but does not support filters
             # we will success in this branch most of the time
-            return jsonpath_ng.parse(jsonpath_expression)
+            return _parsers.regular.parse(jsonpath_expression)
         except Exception:
             # something we did not cover in our prechecks prevented the use of the
             # regular parser. we will try the extended parser, which supports filters
@@ -28,7 +47,7 @@ def parse_jsonpath(jsonpath_expression: str) -> jsonpath_ng.JSONPath:
                 f"Unable to parse '{jsonpath_expression}' with the regular parser"
             )
 
-    return jsonpath_ng.ext.parse(jsonpath_expression)
+    return _parsers.extended.parse(jsonpath_expression)
 
 
 def narrow_jsonpath_node(
