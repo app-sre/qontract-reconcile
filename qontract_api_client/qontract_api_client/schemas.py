@@ -362,6 +362,88 @@ class GitlabMembersTaskResult(pydantic.BaseModel):
     status: TaskStatus
 
 
+class GitlabOwnersActionAddLabel(pydantic.BaseModel):
+    action_type: typing.Literal["add_label"] = "add_label"
+    label: str
+    merge_request_iid: int
+    repo_url: str
+
+
+class GitlabOwnersActionCreateComment(pydantic.BaseModel):
+    action_type: typing.Literal["create_comment"] = "create_comment"
+    body: str
+    merge_request_iid: int
+    repo_url: str
+
+
+class GitlabOwnersActionDeleteComment(pydantic.BaseModel):
+    action_type: typing.Literal["delete_comment"] = "delete_comment"
+    merge_request_iid: int
+    note_id: int
+    repo_url: str
+
+
+class GitlabOwnersActionRemoveLabel(pydantic.BaseModel):
+    action_type: typing.Literal["remove_label"] = "remove_label"
+    label: str
+    merge_request_iid: int
+    repo_url: str
+
+
+class GitlabOwnersInstanceConfig(pydantic.BaseModel):
+    name: str
+    repos: list[GitlabOwnersRepoConfig] | None = None
+    ssl_verify: bool = True
+    token: Secret
+    url: str
+
+
+class GitlabOwnersReconcileRequest(pydantic.BaseModel):
+    dry_run: bool = True
+    instances: list[GitlabOwnersInstanceConfig]
+
+
+class GitlabOwnersRepoConfig(pydantic.BaseModel):
+    persistent_lgtm: bool = False
+    url: str
+
+
+class GitlabOwnersTaskResponse(pydantic.BaseModel):
+    id: str
+    status: TaskStatus | None = None
+    status_url: str
+
+
+class GitlabOwnersTaskResult(pydantic.BaseModel):
+    actions: (
+        list[
+            typing.Annotated[
+                GitlabOwnersActionAddLabel
+                | GitlabOwnersActionRemoveLabel
+                | GitlabOwnersActionCreateComment
+                | GitlabOwnersActionDeleteComment,
+                pydantic.Field(discriminator="action_type"),
+            ]
+        ]
+        | None
+    ) = None
+    applied_actions: (
+        list[
+            typing.Annotated[
+                GitlabOwnersActionAddLabel
+                | GitlabOwnersActionRemoveLabel
+                | GitlabOwnersActionCreateComment
+                | GitlabOwnersActionDeleteComment,
+                pydantic.Field(discriminator="action_type"),
+            ]
+        ]
+        | None
+    ) = None
+    applied_count: int = 0
+    errors: list[str] = []
+    status: TaskStatus
+
+
 class GitlabProjectActionCreate(pydantic.BaseModel):
     action_type: typing.Literal["create"] = "create"
     group: str

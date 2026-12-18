@@ -18,7 +18,12 @@ logger = get_logger(__name__)
 
 
 def create_vcs_workspace_client(
-    repo_url: str, token: str, cache: CacheBackend, settings: Settings
+    repo_url: str,
+    token: str,
+    cache: CacheBackend,
+    settings: Settings,
+    *,
+    ssl_verify: bool = True,
 ) -> VCSWorkspaceClient:
     """Create VCSWorkspaceClient with provider registry pattern.
 
@@ -65,4 +70,5 @@ def create_vcs_workspace_client(
         provider_factory=provider_factory,
         cache=cache,
         settings=settings,
+        ssl_verify=ssl_verify,
     )

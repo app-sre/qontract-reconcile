@@ -492,6 +492,14 @@ class GitlabProjectsSettings(BaseModel):
         default=60 * 60,
         description="GitLab group members list cache TTL in seconds (one hour)",
     )
+    group_not_found_cache_ttl: int = Field(
+        default=60 * 10,
+        description=(
+            "GitLab missing-group cache TTL in seconds (ten minutes). "
+            "OWNERS entries are usually usernames, so failed group lookups "
+            "repeat often and benefit from negative caching."
+        ),
+    )
 
 
 class QuaySettings(BaseModel):

@@ -412,3 +412,40 @@ def test_call_context_immutable() -> None:
     context = GitlabApiCallContext(method="get_group", url="https://gitlab.example.com")
     with pytest.raises(AttributeError):
         context.method = "different"  # type: ignore[misc]
+
+
+# ---------------------------------------------------------------------------
+# group_exists
+# ---------------------------------------------------------------------------
+
+
+def test_group_exists_returns_true_without_listing_projects(
+    gitlab_api: GitlabApi, mock_gitlab_client: MagicMock
+) -> None:
+    group = MagicMock()
+    mock_gitlab_client.groups.get.return_value = group
+
+    assert gitlab_api.group_exists("team/sub") is True
+    mock_gitlab_client.groups.get.assert_called_once_with("team/sub")
+    group.projects.list.assert_not_called()
+
+
+def test_group_exists_returns_false_on_not_found(
+    gitlab_api: GitlabApi, mock_gitlab_client: MagicMock
+) -> None:
+    mock_gitlab_client.groups.get.side_effect = gitlab.GitlabGetError(
+        "404", response_code=404
+    )
+
+    assert gitlab_api.group_exists("missing") is False
+
+
+def test_group_exists_raises_on_server_error(
+    gitlab_api: GitlabApi, mock_gitlab_client: MagicMock
+) -> None:
+    mock_gitlab_client.groups.get.side_effect = gitlab.GitlabGetError(
+        "500", response_code=500
+    )
+
+    with pytest.raises(gitlab.GitlabGetError):
+        gitlab_api.group_exists("team")

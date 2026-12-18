@@ -11,8 +11,16 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from qontract_utils.hooks import Hooks
-    from qontract_utils.vcs.models import Provider
+    from qontract_utils.vcs.models import (
+        MergeRequest,
+        MergeRequestNote,
+        Provider,
+        RepoProjectMetadata,
+        RepoTreeItem,
+    )
 
 AUTO_MERGE_LABEL = "bot/automerge"
 """Label used to trigger automatic merging of merge requests."""
@@ -90,6 +98,54 @@ class VCSApiProtocol(Protocol):
         Returns:
             URL of the open merge request, or None if not found
         """
+        ...
+
+    def get_project_metadata(self) -> RepoProjectMetadata:
+        """Return repository metadata, including the default branch."""
+        ...
+
+    def get_repository_tree(self, ref: str, *, recursive: bool) -> list[RepoTreeItem]:
+        """List files and directories in the repository at ``ref``."""
+        ...
+
+    def get_ref_commit_sha(self, ref: str) -> str:
+        """Return the commit SHA at the tip of ``ref``."""
+        ...
+
+    def list_open_merge_requests(self) -> list[MergeRequest]:
+        """List open merge requests."""
+        ...
+
+    def get_latest_commit_created_at(self, iid: int) -> datetime | None:
+        """Return the newest commit timestamp on a merge request, if any."""
+        ...
+
+    def get_changed_paths(self, iid: int) -> list[str]:
+        """Return the files changed by a merge request."""
+        ...
+
+    def list_notes(self, iid: int) -> list[MergeRequestNote]:
+        """Return non-system notes on a merge request."""
+        ...
+
+    def current_username(self) -> str:
+        """Return the username of the authenticated API user."""
+        ...
+
+    def add_label(self, iid: int, label: str) -> None:
+        """Add a label to a merge request, refreshing it first."""
+        ...
+
+    def remove_label(self, iid: int, label: str) -> None:
+        """Remove a label from a merge request, refreshing it first."""
+        ...
+
+    def create_note(self, iid: int, body: str) -> None:
+        """Create a note on a merge request."""
+        ...
+
+    def delete_note(self, iid: int, note_id: int) -> None:
+        """Delete a note from a merge request."""
         ...
 
 
