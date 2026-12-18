@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING
 
 import yaml
 
-from reconcile.utils.defer import defer
 from reconcile.utils.structs import CommandExecutionResult
 
 if TYPE_CHECKING:
@@ -48,29 +47,34 @@ def run_test(
     """
     temp_rule_files = {}
     try:
-        for rule_file, yaml_spec in rule_files.items():
-            with tempfile.NamedTemporaryFile(delete=False) as fp:
-                fp.write(yaml.dump(yaml_spec).encode())
-                temp_rule_files[rule_file] = fp.name
-    except Exception as e:
-        return CommandExecutionResult(False, f"Error building temp rule files: {e}")
+        try:
+            for rule_file, yaml_spec in rule_files.items():
+                with tempfile.NamedTemporaryFile(delete=False) as fp:
+                    # register the file before writing so the finally
+                    # cleanup also removes it if writing raises
+                    temp_rule_files[rule_file] = fp.name
+                    fp.write(yaml.dump(yaml_spec).encode())
+        except Exception as e:
+            return CommandExecutionResult(False, f"Error building temp rule files: {e}")
 
-    # build a test yaml prometheus files that uses the temp files created
-    new_rule_files = []
-    for rule_file in test_yaml_spec["rule_files"]:
-        if rule_file not in temp_rule_files:
-            return CommandExecutionResult(False, f"{rule_file} not in rule_files dict")
+        # build a test yaml prometheus files that uses the temp files created
+        new_rule_files = []
+        for rule_file in test_yaml_spec["rule_files"]:
+            if rule_file not in temp_rule_files:
+                return CommandExecutionResult(
+                    False, f"{rule_file} not in rule_files dict"
+                )
 
-        new_rule_files.append(temp_rule_files[rule_file])
+            new_rule_files.append(temp_rule_files[rule_file])
 
-    temp_test_yaml_spec = copy.deepcopy(test_yaml_spec)
-    temp_test_yaml_spec["rule_files"] = new_rule_files
+        temp_test_yaml_spec = copy.deepcopy(test_yaml_spec)
+        temp_test_yaml_spec["rule_files"] = new_rule_files
 
-    defer(lambda: _cleanup(temp_rule_files.values()))
-
-    return _run_yaml_spec_cmd(
-        cmd=[_bin(promtool_version), "test", "rules"], yaml_spec=temp_test_yaml_spec
-    )
+        return _run_yaml_spec_cmd(
+            cmd=[_bin(promtool_version), "test", "rules"], yaml_spec=temp_test_yaml_spec
+        )
+    finally:
+        _cleanup(temp_rule_files.values())
 
 
 def _run_yaml_spec_cmd(cmd: list[str], yaml_spec: Mapping) -> CommandExecutionResult:
