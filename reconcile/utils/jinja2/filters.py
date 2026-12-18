@@ -69,7 +69,7 @@ def urlunescape(string: str, encoding: str | None = None) -> str:
     return parse.unquote(string, encoding=encoding)
 
 
-def eval_filter(input: str, **kwargs: dict[str, Any]) -> str:
+def eval_filter(input: str, **kwargs: Any) -> str:
     """Jinja2 filter be used when the string
     is in itself a jinja2 template that must be
     evaluated with kwargs. For example in the case

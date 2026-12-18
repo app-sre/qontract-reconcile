@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-import jinja2
 import pytest
+from jinja2.exceptions import SecurityError
 
 from reconcile.utils.jinja2.filters import eval_filter
 from reconcile.utils.jinja2.utils import (
@@ -129,5 +129,5 @@ def test_eval_filter_renders_slo_expressions() -> None:
 
 def test_eval_filter_blocks_sandbox_escape() -> None:
     payload = "{{ cycler.__init__.__globals__.os.popen('id').read() }}"
-    with pytest.raises(jinja2.sandbox.SecurityError):
+    with pytest.raises(SecurityError):
         eval_filter(payload)
