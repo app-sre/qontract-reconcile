@@ -131,6 +131,7 @@ if TYPE_CHECKING:
     from reconcile.utils.secret_reader import SecretReaderBase
 
 MIN_DELTA_MINUTES = 6
+UPGRADE_SCHEDULING_WINDOW = timedelta(hours=2)
 
 
 class RosaRoleUpgradeHandlerParams(PydanticRunParams):
@@ -1048,16 +1049,13 @@ def verify_schedule_should_skip(
     next_schedule = iter.get_next(
         datetime, start_time=now + timedelta(minutes=delay_minutes)
     )
-    next_schedule_in_seconds = (next_schedule - now).total_seconds()
-    next_schedule_in_hours = next_schedule_in_seconds / 3600  # seconds in hour
-
     # ignore clusters with an upgrade schedule not within the next 2 hours
-    within_upgrade_timeframe = next_schedule_in_hours <= 2
+    within_upgrade_timeframe = next_schedule - now <= UPGRADE_SCHEDULING_WINDOW
     if addon_id:
         # addons upgrade cannot be scheduled in advance as the "next_run" field
         # is not supported. So we run this only 10min before schedule to be somewhat
         # correct
-        within_upgrade_timeframe = next_schedule_in_seconds / 60 <= 10
+        within_upgrade_timeframe = next_schedule - now <= timedelta(minutes=10)
     if not within_upgrade_timeframe:
         logging.debug(
             f"[{desired.org.org_id}/{desired.org.name}/{desired.cluster.name}] skipping cluster with no upcoming upgrade"
