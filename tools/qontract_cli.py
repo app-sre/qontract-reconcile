@@ -158,6 +158,7 @@ from reconcile.utils.gitlab_api import (
 )
 from reconcile.utils.glitchtip.client import GlitchtipClient
 from reconcile.utils.gql import GqlApiSingleton
+from reconcile.utils.jinja2.utils import Jinja2TemplateCache
 from reconcile.utils.membershipsources.resolver import resolve_role_members
 from reconcile.utils.mr.labels import (
     AVS,
@@ -3870,6 +3871,8 @@ def run_prometheus_test(
         rule=rtf,
         secret_reader=create_secret_reader(use_vault=secret_reader == "vault"),
         repo_url=get_openshift_resources_settings().repo_url,
+        cache=Jinja2TemplateCache(),
+        test_content_cache={},
     )
     ptr.run_test(test=test, alerting_services=get_alerting_services())
 
