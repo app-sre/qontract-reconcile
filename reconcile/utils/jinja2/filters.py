@@ -5,10 +5,8 @@ import json
 from typing import TYPE_CHECKING, Any
 from urllib import parse
 
-import jinja2
 import jsonpath_ng
 import yaml
-
 from jinja2.sandbox import SandboxedEnvironment
 
 from reconcile.utils.jsonpath import jsonpath_parts, parse_jsonpath

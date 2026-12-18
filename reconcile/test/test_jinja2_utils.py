@@ -1,9 +1,9 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import jinja2
 import pytest
-
-from typing import TYPE_CHECKING
 
 from reconcile.utils.jinja2.filters import eval_filter
 from reconcile.utils.jinja2.utils import (
@@ -120,7 +120,7 @@ def test_eval_filter_renders_nested_templates() -> None:
 
 
 def test_eval_filter_renders_slo_expressions() -> None:
-    expr = "rate(http_requests_total{job=\"{{ job }}\"}[{{ window }}])"
+    expr = 'rate(http_requests_total{job="{{ job }}"}[{{ window }}])'
     assert (
         eval_filter(expr, job="api", window="5m")
         == 'rate(http_requests_total{job="api"}[5m])'
