@@ -226,11 +226,23 @@ def check_rule_length(rule_length: int) -> CommandExecutionResult:
     return CommandExecutionResult(True, "")
 
 
-def run_test(test: Test, alerting_services: Iterable[str]) -> None:
-    """Checks rules, run tests and stores the result in test.result"""
-    check_rule_result = promtool.check_rule(
-        test.rule["spec"], promtool_version=test.promtool_version
-    )
+def run_test(
+    test: Test,
+    alerting_services: Iterable[str],
+    check_rule_results: Mapping[str, CommandExecutionResult] | None = None,
+) -> None:
+    """Checks rules, run tests and stores the result in test.result
+
+    check_rule_results is the precomputed promtool check rules result per
+    test content hash, as built by _check_rules for the batched integration
+    run. Single-rule callers (qontract-cli run-prometheus-test) omit it and
+    get the rule checked inline."""
+    if check_rule_results is None:
+        check_rule_result = promtool.check_rule(
+            test.rule["spec"], promtool_version=test.promtool_version
+        )
+    else:
+        check_rule_result = check_rule_results[test.content_hash]
     valid_services_result = check_valid_services(test.rule, alerting_services)
     rule_length_result = check_rule_length(test.rule_length)
     test.result = check_rule_result and valid_services_result and rule_length_result
@@ -244,6 +256,25 @@ def run_test(test: Test, alerting_services: Iterable[str]) -> None:
             t.test, rule_files, promtool_version=test.promtool_version
         )
         test.result = test.result and result
+
+
+def _check_rules(representatives: Iterable[Test]) -> dict[str, CommandExecutionResult]:
+    """Batch-check the rule specs of the given tests with promtool, grouped by
+    promtool version. Returns the check result per test content hash."""
+    reps_by_version: dict[str, list[Test]] = defaultdict(list)
+    for representative in representatives:
+        reps_by_version[representative.promtool_version].append(representative)
+
+    check_rule_results: dict[str, CommandExecutionResult] = {}
+    for promtool_version, reps in reps_by_version.items():
+        results = promtool.check_rules(
+            [rep.rule["spec"] for rep in reps],
+            promtool_version=promtool_version,
+        )
+        for rep, result in zip(reps, results, strict=True):
+            check_rule_results[rep.content_hash] = result
+
+    return check_rule_results
 
 
 def check_rules_and_tests(
@@ -266,11 +297,14 @@ def check_rules_and_tests(
 
     representatives = [group[0] for group in groups.values()]
 
+    check_rule_results = _check_rules(representatives)
+
     threaded.run(
         func=run_test,
         iterable=representatives,
         thread_pool_size=thread_pool_size,
         alerting_services=alerting_services,
+        check_rule_results=check_rule_results,
     )
 
     for group in groups.values():
