@@ -54,8 +54,10 @@ def check_rules(
     try:
         for yaml_spec in yaml_specs:
             with tempfile.NamedTemporaryFile(delete=False) as fp:
-                fp.write(yaml.dump(yaml_spec).encode())
+                # register the file before writing so the error and
+                # finally cleanups also remove it if writing raises
                 temp_files.append(fp.name)
+                fp.write(yaml.dump(yaml_spec).encode())
     except Exception as e:
         _cleanup(temp_files)
         return [
