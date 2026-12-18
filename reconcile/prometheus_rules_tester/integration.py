@@ -229,10 +229,20 @@ def check_rule_length(rule_length: int) -> CommandExecutionResult:
 def run_test(
     test: Test,
     alerting_services: Iterable[str],
-    check_rule_results: Mapping[str, CommandExecutionResult],
+    check_rule_results: Mapping[str, CommandExecutionResult] | None = None,
 ) -> None:
-    """Checks rules, run tests and stores the result in test.result"""
-    check_rule_result = check_rule_results[test.content_hash]
+    """Checks rules, run tests and stores the result in test.result
+
+    check_rule_results is the precomputed promtool check rules result per
+    test content hash, as built by _check_rules for the batched integration
+    run. Single-rule callers (qontract-cli run-prometheus-test) omit it and
+    get the rule checked inline."""
+    if check_rule_results is None:
+        check_rule_result = promtool.check_rule(
+            test.rule["spec"], promtool_version=test.promtool_version
+        )
+    else:
+        check_rule_result = check_rule_results[test.content_hash]
     valid_services_result = check_valid_services(test.rule, alerting_services)
     rule_length_result = check_rule_length(test.rule_length)
     test.result = check_rule_result and valid_services_result and rule_length_result

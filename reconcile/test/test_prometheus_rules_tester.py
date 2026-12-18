@@ -15,6 +15,7 @@ from reconcile.prometheus_rules_tester.integration import Test as PTest
 from reconcile.prometheus_rules_tester.integration import (
     check_rules_and_tests,
     run,
+    run_test,
 )
 from reconcile.utils import gql, promtool
 from reconcile.utils.status import ExitCodes
@@ -135,6 +136,32 @@ class TestPrometheusRulesTester:
 
         assert self.run_check() == []
         assert calls == {"2.55.1": 1, "3.9.1": 1}
+
+    # qontract-cli's run-prometheus-test calls run_test for a single rule
+    # without precomputed check results; the rule must then be checked inline.
+    def test_run_test_single_rule_without_precomputed_check(self) -> None:
+        test = PTest(
+            cluster_name="cluster-1",
+            namespace_name="namespace-1",
+            rule_path="/prometheusrules/ok.yaml",
+            rule={
+                "spec": {
+                    "groups": [
+                        {"name": "g", "rules": [{"record": "a", "expr": "vector(1)"}]}
+                    ]
+                }
+            },
+            rule_length=100,
+            tests=[],
+            promtool_version="3.9.1",
+            content_hash="hash",
+        )
+        run_test(test=test, alerting_services=self.alerting_services)
+        assert test.result
+
+        test.rule["spec"]["groups"][0]["rules"][0]["expr"] = "not promql ("
+        run_test(test=test, alerting_services=self.alerting_services)
+        assert not test.result
 
     # Tests regarding filtering by cluster name.
     def test_2_ns_bad_alerting_service_unfiltered(self) -> None:
