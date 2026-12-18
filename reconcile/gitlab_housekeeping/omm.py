@@ -16,6 +16,7 @@ from reconcile.gitlab_housekeeping.helpers import (
     cleanup_merged_source_branch,
     filter_external_ci_pipelines,
     get_timed_out_pipelines,
+    head_sha_pipeline_failure,
     is_rebased,
     merged_merge_requests,
     omm_group_expanded,
@@ -603,6 +604,18 @@ def form_omm_group(
                 mr.iid,
             ])
             continue
+        # Fail closed on the raw list (APPSRE-15956): a FAILED/CANCELED
+        # verdict at the live head must not be hidden by the push-source or
+        # skip-ci bot drops and must keep the MR out of the group.
+        if head_sha_pipeline_failure(pipelines, fresh.sha, jenkins_only=True):
+            logging.info([
+                "omm-group",
+                "skip-admission-head-pipeline-failed",
+                gl.project.name,
+                mr.iid,
+                fresh.sha,
+            ])
+            continue
         if _bot_head_awaiting_pipeline(gl, fresh, visible):
             logging.info([
                 "omm-group",
@@ -780,7 +793,7 @@ def _process_omm_member(
         ).inc()
         return _MemberResult()
 
-    pipelines = gl.get_merge_request_pipelines(mr)
+    raw_pipelines = pipelines = gl.get_merge_request_pipelines(mr)
 
     if pipeline_timeout is not None and pipelines:
         timed_out = get_timed_out_pipelines(pipelines, pipeline_timeout)
@@ -823,6 +836,29 @@ def _process_omm_member(
         optimistic_merge_rejected.labels(
             project_id=mr.target_project_id,
             reason="ref_not_found",
+        ).inc()
+        return _MemberResult()
+
+    # The newest usable verdict on the sha being merged is the only result
+    # that counts (APPSRE-15956). The filters above can drop a FAILED row
+    # at the head (push-source drop, skip-ci bot drop), and an older
+    # SUCCESS must never authorize merging over it. Fail closed on the raw
+    # list, before any older-sha judgment.
+    if failure := head_sha_pipeline_failure(
+        raw_pipelines, fresh_mr.sha, jenkins_only=True
+    ):
+        logging.info([
+            "omm-group",
+            "eject-head-failed",
+            gl.project.name,
+            mr.iid,
+            failure,
+        ])
+        if not dry_run:
+            gl.remove_label(mr, OMM_PENDING)
+        optimistic_merge_rejected.labels(
+            project_id=mr.target_project_id,
+            reason=f"pipeline_{_pipeline_status_label(failure)}",
         ).inc()
         return _MemberResult()
 
