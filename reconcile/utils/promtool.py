@@ -50,8 +50,10 @@ def run_test(
         try:
             for rule_file, yaml_spec in rule_files.items():
                 with tempfile.NamedTemporaryFile(delete=False) as fp:
-                    fp.write(yaml.dump(yaml_spec).encode())
+                    # register the file before writing so the finally
+                    # cleanup also removes it if writing raises
                     temp_rule_files[rule_file] = fp.name
+                    fp.write(yaml.dump(yaml_spec).encode())
         except Exception as e:
             return CommandExecutionResult(False, f"Error building temp rule files: {e}")
 
