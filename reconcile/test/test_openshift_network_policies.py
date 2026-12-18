@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
@@ -185,3 +185,81 @@ def test_cross_cluster_grant_disables_cleanup(
     assert exc.value.code == 1
     for client in clients.values():
         client.delete.assert_not_called()
+
+
+def test_early_exit_desired_state(
+    namespaces: list[NamespaceV1],
+) -> None:
+    query_func = lambda *args, **kwargs: {
+        "namespaces": [ns.model_dump(by_alias=True) for ns in namespaces]
+    }
+
+    state = sut.early_exit_desired_state(query_func=query_func)
+
+    assert set(state["state"]) == {"cluster-a", "cluster-b"}
+    assert state["state"]["cluster-a"]["shard"] == "cluster-a"
+    # deterministic: same input produces the same state
+    assert state == sut.early_exit_desired_state(query_func=query_func)
+
+
+def test_early_exit_desired_state_ignores_irrelevant_namespaces(
+    gql_class_factory: Callable,
+) -> None:
+    def _ns(name: str, delete: Any, allow: list[dict[str, Any]]) -> NamespaceV1:
+        return gql_class_factory(
+            NamespaceV1,
+            {
+                "name": name,
+                "cluster": {"name": "c"},
+                "clusterAdmin": None,
+                "delete": delete,
+                "networkPoliciesAllow": allow,
+            },
+        )
+
+    irrelevant = [
+        # deleted namespace
+        _ns(
+            "deleted",
+            True,
+            [{"name": "src", "cluster": {"name": "c"}}],
+        ),
+        # namespace without allow entries
+        _ns("no-policies", None, []),
+    ]
+
+    state = sut.early_exit_desired_state(
+        query_func=lambda *args, **kwargs: {
+            "namespaces": [ns.model_dump(by_alias=True) for ns in irrelevant]
+        }
+    )
+
+    assert state["state"] == {}
+
+
+def test_early_exit_changes_on_allow_list_change(
+    namespaces: list[NamespaceV1],
+    gql_class_factory: Callable,
+) -> None:
+    before = sut.early_exit_desired_state(
+        query_func=lambda *args, **kwargs: {
+            "namespaces": [ns.model_dump(by_alias=True) for ns in namespaces]
+        }
+    )
+
+    changed = [ns.model_dump(by_alias=True) for ns in namespaces]
+    changed[0]["networkPoliciesAllow"] = [
+        {"name": "other-source", "cluster": {"name": "cluster-a"}}
+    ]
+    after = sut.early_exit_desired_state(
+        query_func=lambda *args, **kwargs: {"namespaces": changed}
+    )
+    assert before != after
+    assert before["state"]["cluster-a"]["hash"] != after["state"]["cluster-a"]["hash"]
+
+
+def test_desired_state_shard_config() -> None:
+    config = sut.desired_state_shard_config()
+    assert config.shard_arg_name == "cluster_name"
+    assert config.shard_arg_is_collection
+    assert config.shard_path_selectors == {"state.*.shard"}
