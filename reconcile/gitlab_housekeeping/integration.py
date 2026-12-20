@@ -23,6 +23,7 @@ from reconcile.gitlab_housekeeping.helpers import (
     filter_external_ci_pipelines,
     get_timed_out_pipelines,
     gitlab_token_expiration,
+    head_sha_pipeline_failure,
     init_optimistic_merge_rejection_metrics,
     init_skip_ci_metrics,
     is_rebased,
@@ -297,6 +298,7 @@ def merge_merge_requests(
             pipelines = gl.get_merge_request_pipelines(mr)
         if not pipelines:
             continue
+        raw_pipelines = pipelines
 
         def _usable_pipelines(
             raw: list[ProjectMergeRequestPipeline],
@@ -317,7 +319,9 @@ def merge_merge_requests(
                 # authorize what Jenkins rejected (APPSRE-15890).
                 kept = filter_external_ci_pipelines(kept)
             # Same skip-ci drop as OMM. After a group expires, a failed
-            # pipeline on a skip-ci SHA must not block older success.
+            # pipeline on a skip-ci SHA must not block older success --
+            # except at the sha being merged, which the head-sha check
+            # below judges on the raw list (APPSRE-15956).
             return _without_skip_ci_bot_pipelines(gl, current_mr, kept)
 
         pipelines = _usable_pipelines(pipelines, mr)
@@ -326,7 +330,7 @@ def merge_merge_requests(
         # Cached skip-ci failure is not refetched above. Filtering it can
         # leave an older SUCCESS; refetch so a newer real failure is seen.
         if cached and pipelines[0].status == PipelineStatus.SUCCESS:
-            pipelines = gl.get_merge_request_pipelines(mr)
+            raw_pipelines = pipelines = gl.get_merge_request_pipelines(mr)
             if not pipelines:
                 continue
             pipelines = _usable_pipelines(pipelines, mr)
@@ -356,6 +360,21 @@ def merge_merge_requests(
             ])
             continue
         if rebase and not is_rebased(fresh, gl):
+            continue
+
+        # Fail closed on the raw list (APPSRE-15956): a FAILED/CANCELED
+        # verdict at the live head must not be hidden by the push-source
+        # or skip-ci bot drops; an older SUCCESS must not merge over it.
+        if head_sha_pipeline_failure(
+            raw_pipelines, fresh.sha, jenkins_only=multi_merge
+        ):
+            logging.info([
+                "skip merge",
+                "head-pipeline-failed",
+                gl.project.name,
+                mr.iid,
+                fresh.sha,
+            ])
             continue
 
         if wait_for_pipeline:
