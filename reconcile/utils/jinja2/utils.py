@@ -123,7 +123,7 @@ def init_github() -> Github:
 
 
 class Jinja2TemplateCache:
-    """Scoped cache for Jinja2 template external lookups (vault, github, s3, query).
+    """Scoped cache for Jinja2 template lookups and rendered Tekton resources.
 
     Create one instance per integration run and pass it to process_jinja2_template
     so all template renderings within a run share cached results. A fresh instance
@@ -137,6 +137,7 @@ class Jinja2TemplateCache:
     S3_LS = "s3_ls"
     VAULT = "vault"
     DYNAMIC_QUERY = "dynamic_query"
+    TEKTON_TEMPLATE = "tekton_template"
 
     _NAMESPACES = (
         GITHUB,
@@ -146,6 +147,7 @@ class Jinja2TemplateCache:
         S3_LS,
         VAULT,
         DYNAMIC_QUERY,
+        TEKTON_TEMPLATE,
     )
 
     def __init__(self) -> None:
