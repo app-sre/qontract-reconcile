@@ -131,6 +131,7 @@ class Jinja2TemplateCache:
 
     GITHUB = "github"
     QUERY = "query"
+    QUERY_FILE = "query_file"
     S3 = "s3"
     S3_LS = "s3_ls"
     VAULT = "vault"
@@ -139,6 +140,7 @@ class Jinja2TemplateCache:
     _NAMESPACES = (
         GITHUB,
         QUERY,
+        QUERY_FILE,
         S3,
         S3_LS,
         VAULT,
@@ -231,9 +233,17 @@ def lookup_graphql_query_results(
         kwargs_key = str(sorted((k, repr(v)) for k, v in kwargs.items()))
     cache_key = (query, kwargs_key)
 
+    def _fetch_query_file() -> str:
+        gqlapi = gql.get_api()
+        return gqlapi.get_resource(query)["content"]
+
     def _fetch() -> list[Any]:
         gqlapi = gql.get_api()
-        resource = gqlapi.get_resource(query)["content"]
+        # the query file content only depends on the query path, not on the
+        # kwargs. cache it separately so per-kwarg lookups do not re-fetch it.
+        resource = cache.get_or_set(
+            Jinja2TemplateCache.QUERY_FILE, query, _fetch_query_file
+        )
         rendered_resource = jinja2.Template(resource).render(**kwargs)
         return next(iter(gqlapi.query(rendered_resource).values()))
 

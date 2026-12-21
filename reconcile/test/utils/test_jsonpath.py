@@ -1,3 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
+from typing import TYPE_CHECKING
+
 import pytest
 from jsonpath_ng import (
     Child,
@@ -6,11 +9,13 @@ from jsonpath_ng import (
     Slice,
     This,
 )
+from jsonpath_ng.exceptions import JsonPathParserError
 from jsonpath_ng.ext import parse
 from jsonpath_ng.ext.filter import (
     Expression,
     Filter,
 )
+from jsonpath_ng.parser import JsonPathParser
 
 from reconcile.utils.jsonpath import (
     apply_constraint_to_path,
@@ -20,6 +25,9 @@ from reconcile.utils.jsonpath import (
     remove_prefix_from_path,
     sortable_jsonpath_string_repr,
 )
+
+if TYPE_CHECKING:
+    from pytest_mock import MockerFixture
 
 #
 # test jsonpath splitting
@@ -282,3 +290,28 @@ def test_remove_prefix_from_path(path: str, prefix: str, expected: str | None) -
 )
 def test_parse_jsonpath(path: str, rendered: str) -> None:
     assert str(parse_jsonpath(path)) == rendered
+
+
+def test_parser_reuse_is_thread_local(mocker: MockerFixture) -> None:
+    spy = mocker.spy(JsonPathParser, "parse")
+    for prefix in ("first_worker", "second_worker"):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            for path in (
+                prefix,
+                f"{prefix}.x",
+                f"{prefix}[?(@.x)]",
+                f"{prefix}[?(@.y)]",
+            ):
+                pool.submit(parse_jsonpath, path).result()
+
+    parsers = [call.args[0] for call in spy.call_args_list]
+    assert len(parsers) == 8
+    assert all(a is b for a, b in zip(parsers[::2], parsers[1::2], strict=True))
+    assert len({id(parser) for parser in parsers}) == 4
+
+
+def test_parser_recovery_and_extended_fallback() -> None:
+    with pytest.raises(JsonPathParserError):
+        parse_jsonpath("invalid[")
+    assert parse_jsonpath("valid.path") == Child(Fields("valid"), Fields("path"))
+    assert parse_jsonpath("a + b") == parse("a + b")

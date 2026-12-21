@@ -1525,6 +1525,38 @@ class TestSoakDays(TestCase):
         self.assertFalse(result)
 
 
+def test_config_diff_checks_largest_file_first_and_preserves_trigger_order(
+    gql_class_factory: Callable[..., SaasFile], mocker: MockerFixture
+) -> None:
+    raw = Fixtures("saasherder").get_anymarkup("saas.gql.yml")
+    large = gql_class_factory(SaasFile, raw)
+    small = large.model_copy(deep=True)
+    small.name = "small"
+    small.resource_templates[0].targets.pop()
+    state = mocker.Mock()
+    state.get.return_value = None
+    herder = SaasHerder(
+        [small, large],
+        secret_reader=MockSecretReader(),
+        thread_pool_size=1,  # Make the order of state reads deterministic.
+        state=state,
+        integration="openshift-saas-deploy-trigger-configs",
+        integration_version="1.0.0",
+        hash_length=24,
+        repo_url="https://repo-url.com",
+    )
+
+    triggers = herder.get_configs_diff()
+
+    assert [t.saas_file_name for t in triggers] == [small.name, large.name, large.name]
+    assert [call.args[0] for call in state.get.call_args_list] == [
+        triggers[1].state_key,
+        triggers[2].state_key,
+        triggers[0].state_key,
+    ]
+    assert herder.saas_files == [small, large]
+
+
 @pytest.mark.usefixtures("inject_gql_class_factory")
 class TestConfigHashTrigger(TestCase):
     """TestCase to test Openshift SAAS deploy configs trigger. SaasHerder is

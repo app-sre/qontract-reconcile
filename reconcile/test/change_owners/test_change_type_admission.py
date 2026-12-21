@@ -23,6 +23,7 @@ from reconcile.test.change_owners.fixtures import (
     build_bundle_datafile_change,
     change_type_to_processor,
 )
+from reconcile.utils.gitlab_api import Comment
 from reconcile.utils.mr.labels import RESTRICTED
 
 if TYPE_CHECKING:
@@ -179,7 +180,10 @@ def change_owners_gitlab(mocker: MockerFixture) -> MagicMock:
 
 
 @pytest.mark.parametrize("dry_run", [True, False])
-@pytest.mark.parametrize("admitted", [True, False])
+@pytest.mark.parametrize(
+    ("author", "has_note", "admitted"),
+    [("foo", False, True), ("baz", True, True), ("baz", False, False)],
+)
 @pytest.mark.parametrize("report_writable", [True, False])
 def test_run_preserves_admission_when_writing_report(
     mocker: MockerFixture,
@@ -188,6 +192,8 @@ def test_run_preserves_admission_when_writing_report(
     change_owners_gitlab: MagicMock,
     restrictive_type: ChangeTypeV1,
     dry_run: bool,
+    author: str,
+    has_note: bool,
     admitted: bool,
     report_writable: bool,
 ) -> None:
@@ -210,7 +216,16 @@ def test_run_preserves_admission_when_writing_report(
 
     mocker.patch.object(change_owners, "fetch_bundle_changes", return_value=[change])
     gl = change_owners_gitlab
-    gl.get_merge_request_author_username.return_value = "foo" if admitted else "baz"
+    gl.get_merge_request_author_username.return_value = author
+    gl.get_merge_request_comments.return_value = [
+        Comment(
+            id=1 if has_note else 0,
+            username="foo",
+            body="/ok-to-test",
+            created_at="2026-01-01T00:00:00Z",
+            note=mocker.Mock() if has_note else None,
+        )
+    ]
 
     report_file = (tmp_path if report_writable else tmp_path / "missing") / "report.md"
     expected_exit = (
@@ -229,6 +244,12 @@ def test_run_preserves_admission_when_writing_report(
             mr_report_file=str(report_file),
         )
 
+    gl.get_merge_request_comments.assert_called_once_with(
+        gl.get_merge_request.return_value,
+        include_description=True,
+        include_approvals=True,
+        approval_body=DecisionCommand.APPROVED.value,
+    )
     gl.set_labels_on_merge_request.assert_called_once()
     _, labels = gl.set_labels_on_merge_request.call_args.args
     assert (RESTRICTED in labels) is not admitted
