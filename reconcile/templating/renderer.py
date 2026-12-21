@@ -295,7 +295,8 @@ def _uses_only_collection_variables(source: str) -> bool:
 
 
 def _is_read_only_patch_check(template: TemplateV1) -> bool:
-    # JSONPath filters can also mutate the document when a patch is skipped.
+    # When filtering a nested mapping, jsonpath-ng can replace it with a list
+    # via the DatumInContext.value setter even when the patch is skipped.
     patch = template.patch
     return (
         patch is not None
