@@ -20,7 +20,10 @@ from reconcile.utils import (
     gql,
     promtool,
 )
-from reconcile.utils.jinja2.utils import process_extracurlyjinja2_template
+from reconcile.utils.jinja2.utils import (
+    Jinja2TemplateCache,
+    process_extracurlyjinja2_template,
+)
 from reconcile.utils.runtime.integration import DesiredStateShardConfig
 from reconcile.utils.secret_reader import create_secret_reader
 from reconcile.utils.semver_helper import make_semver
@@ -78,7 +81,11 @@ class RuleToFetch(BaseModel):
 
 
 def fetch_rule_and_tests(
-    rule: RuleToFetch, secret_reader: SecretReaderBase, repo_url: str
+    rule: RuleToFetch,
+    secret_reader: SecretReaderBase,
+    repo_url: str,
+    cache: Jinja2TemplateCache,
+    test_content_cache: dict[str, str],
 ) -> Test:
     """Fetches associated data from a rule and builds a Test object"""
     if "add_path_to_prom_rules" not in rule.resource:
@@ -89,6 +96,7 @@ def fetch_rule_and_tests(
         parent=rule.namespace,
         secret_reader=secret_reader,
         repo_url=repo_url,
+        cache=cache,
     )
 
     rule_body = openshift_resource.body
@@ -102,13 +110,19 @@ def fetch_rule_and_tests(
 
     tests: list[TestContent] = []
     for test_path in rule.resource.get("tests") or []:
-        test_raw_yaml = gql.get_resource(test_path)["content"]
+        # the same test file is usually referenced from many clusters.
+        # fetch each test file only once per run. concurrent fetches of the
+        # same path are possible but harmless (the content is identical).
+        if test_path not in test_content_cache:
+            test_content_cache[test_path] = gql.get_resource(test_path)["content"]
+        test_raw_yaml = test_content_cache[test_path]
 
         if rule.resource["type"] == "resource-template-extracurlyjinja2":
             test_raw_yaml = process_extracurlyjinja2_template(
                 body=test_raw_yaml,
                 vars=variables,
                 secret_reader=secret_reader,
+                cache=cache,
             )
 
         test_yaml_spec = yaml.safe_load(test_raw_yaml)
@@ -170,6 +184,10 @@ def get_rules_and_tests(
         thread_pool_size=thread_pool_size,
         secret_reader=create_secret_reader(use_vault=settings.vault),
         repo_url=settings.repo_url,
+        # one cache per run so all template renders share the results of the
+        # external lookups (vault, github, s3, graphql queries) they perform
+        cache=Jinja2TemplateCache(),
+        test_content_cache={},
     )
 
 
