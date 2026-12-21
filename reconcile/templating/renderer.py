@@ -6,10 +6,12 @@ import os
 import tempfile
 from abc import ABC, abstractmethod
 from copy import deepcopy
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 
+import jinja2.meta
+from jinja2.sandbox import SandboxedEnvironment
 from qontract_utils.ruamel import create_ruamel_instance, yaml
 
 from reconcile.gql_definitions.templating.template_collection import (
@@ -281,16 +283,26 @@ def join_path(base: str, sub: str) -> str:
     return os.path.join(base, sub.lstrip(APP_INTERFACE_PATH_SEPERATOR))
 
 
+@lru_cache
+def _uses_only_collection_variables(source: str) -> bool:
+    # Helpers such as vault can render their arguments with access to current.
+    try:
+        ast = SandboxedEnvironment().parse(source)
+        return jinja2.meta.find_undeclared_variables(ast) <= {"static", "dynamic"}
+    except jinja2.TemplateError:
+        # A skipped body or a custom filter may be unavailable to the parser.
+        return False
+
+
 def _is_read_only_patch_check(template: TemplateV1) -> bool:
-    # JSONPath filters and Jinja expressions using current can mutate the
-    # parsed document even when the patch is skipped.
+    # JSONPath filters can also mutate the document when a patch is skipped.
     patch = template.patch
     return (
         patch is not None
         and patch.path.removeprefix("$.").isidentifier()
         and "?" not in (patch.identifier or "")
-        and "current" not in (template.condition or "")
-        and "current" not in template.template
+        and _uses_only_collection_variables(template.condition or "")
+        and _uses_only_collection_variables(template.template)
     )
 
 
