@@ -1870,10 +1870,26 @@ class SaasHerder:
         return trigger_specs
 
     def get_configs_diff(self) -> list[TriggerSpecConfig]:
-        results = threaded.run(
-            self.get_configs_diff_saas_file, self.saas_files, self.thread_pool_size
+        # Each worker reads one file's targets sequentially. Start the largest
+        # files first so their reads overlap with as much other work as possible.
+        order = sorted(
+            range(len(self.saas_files)),
+            key=lambda i: sum(
+                len(rt.targets) for rt in self.saas_files[i].resource_templates
+            ),
+            reverse=True,
         )
-        trigger_config_spec_list = list(itertools.chain.from_iterable(results))
+        results = threaded.run(
+            self.get_configs_diff_saas_file,
+            [self.saas_files[i] for i in order],
+            self.thread_pool_size,
+        )
+        # Restore the original file order before applying SLO checks.
+        trigger_config_spec_list = [
+            spec
+            for _, specs in sorted(zip(order, results, strict=True))
+            for spec in specs
+        ]
         return self.filter_slo_breached_triggers(trigger_config_spec_list)
 
     def filter_slo_breached_triggers(
