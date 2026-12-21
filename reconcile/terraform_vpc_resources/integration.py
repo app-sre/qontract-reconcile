@@ -21,6 +21,7 @@ from reconcile.typed_queries.github_orgs import get_github_orgs
 from reconcile.typed_queries.gitlab_instances import get_gitlab_instances
 from reconcile.utils import gql
 from reconcile.utils.disabled_integrations import integration_is_enabled
+from reconcile.utils.jinja2.sandbox import compile_sandboxed_template
 from reconcile.utils.runtime.integration import (
     DesiredStateShardConfig,
     PydanticRunParams,
@@ -141,7 +142,7 @@ class TerraformVpcResources(QontractReconcileIntegration[TerraformVpcResourcesPa
         return outputs_per_request
 
     def _render_template(self, template: str, data: Mapping[str, Any]) -> str:
-        return jinja2.Template(
+        return compile_sandboxed_template(
             template,
             undefined=jinja2.StrictUndefined,
             trim_blocks=False,

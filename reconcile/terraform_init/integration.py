@@ -21,6 +21,7 @@ from reconcile.utils import gql
 from reconcile.utils.datetime_util import utc_now
 from reconcile.utils.defer import defer
 from reconcile.utils.disabled_integrations import integration_is_enabled
+from reconcile.utils.jinja2.sandbox import compile_sandboxed_template
 from reconcile.utils.runtime.integration import (
     PydanticRunParams,
     QontractReconcileIntegration,
@@ -99,7 +100,7 @@ class TerraformInitIntegration(
         bucket_name: str,
         account: AWSAccountV1,
     ) -> str:
-        return jinja2.Template(
+        return compile_sandboxed_template(
             template,
             undefined=jinja2.StrictUndefined,
             trim_blocks=True,

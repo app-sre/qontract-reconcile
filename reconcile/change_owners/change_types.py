@@ -21,10 +21,10 @@ from typing import (
     Any,
 )
 
-import jinja2
 import jinja2.meta
 import jsonpath_ng
 import networkx
+from jinja2.sandbox import SandboxedEnvironment
 from pydantic import Json
 
 from reconcile.change_owners.approver import (
@@ -238,7 +238,7 @@ class PathExpression:
         self.jsonpath_expression = jsonpath_expression
         self.parsed_jsonpath = None
         if "{{" in jsonpath_expression:
-            env = jinja2.Environment()
+            env = SandboxedEnvironment()
             ast = env.parse(self.jsonpath_expression)
             used_variable = jinja2.meta.find_undeclared_variables(ast)
             if used_variable - self.SUPPORTED_VARS:

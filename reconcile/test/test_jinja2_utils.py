@@ -2,6 +2,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import jinja2
+import pytest
+from jinja2.exceptions import SecurityError
+
+from reconcile.utils.jinja2.filters import eval_filter
+from reconcile.utils.jinja2.sandbox import compile_sandboxed_template
 from reconcile.utils.jinja2.utils import (
     Jinja2TemplateCache,
     list_s3_objects,
@@ -109,3 +115,85 @@ def test_vault_templated_pin_is_normalized_before_caching(
         "field": "",
         "version": 2,
     })
+
+
+def test_compile_sandboxed_template_renders_variables() -> None:
+    assert compile_sandboxed_template("hello {{ name }}").render(name="world") == (
+        "hello world"
+    )
+
+
+def test_compile_sandboxed_template_matches_plain_template_semantics() -> None:
+    body = "{{ missing }}"
+    assert compile_sandboxed_template(body).render() == jinja2.Template(body).render()
+
+
+def test_compile_sandboxed_template_strict_undefined_raises() -> None:
+    with pytest.raises(jinja2.exceptions.UndefinedError):
+        compile_sandboxed_template(
+            "{{ missing }}", undefined=jinja2.StrictUndefined
+        ).render()
+
+
+def test_compile_sandboxed_template_keeps_trailing_newline() -> None:
+    body = "x\n"
+    assert (
+        compile_sandboxed_template(body, keep_trailing_newline=True).render() == "x\n"
+    )
+    assert compile_sandboxed_template(body).render() == "x"
+
+
+def test_compile_sandboxed_template_blocks_sandbox_escape() -> None:
+    payload = "{{ cycler.__init__.__globals__.os.popen('id').read() }}"
+    with pytest.raises(SecurityError):
+        compile_sandboxed_template(payload).render()
+
+
+def test_compile_sandboxed_template_blocks_dunder_attribute_access() -> None:
+    class Example:
+        secret = "s3cr3t"
+
+    rendered = compile_sandboxed_template(
+        "{{ example.__class__ }} {{ example.__dict__ }}"
+    ).render(example=Example())
+
+    # Unsafe attributes resolve to an empty "unsafe undefined" value:
+    # the class and its attributes must not leak into the output.
+    assert not rendered.strip()
+
+
+def test_compile_sandboxed_template_blocks_class_traversal_escape() -> None:
+    payload = "{{ ''.__class__.__mro__[1].__subclasses__() }}"
+    with pytest.raises(SecurityError):
+        compile_sandboxed_template(payload).render()
+
+
+def test_eval_filter_renders_nested_templates() -> None:
+    assert eval_filter("{{ value | upper }}", value="x") == "X"
+
+
+def test_eval_filter_renders_slo_expressions() -> None:
+    expr = 'rate(http_requests_total{job="{{ job }}"}[{{ window }}])'
+    assert (
+        eval_filter(expr, job="api", window="5m")
+        == 'rate(http_requests_total{job="api"}[5m])'
+    )
+
+
+def test_eval_filter_blocks_sandbox_escape() -> None:
+    payload = "{{ cycler.__init__.__globals__.os.popen('id').read() }}"
+    with pytest.raises(SecurityError):
+        eval_filter(payload)
+
+
+def test_lookup_graphql_query_results_blocks_sandbox_escape(
+    mocker: MockerFixture,
+) -> None:
+    api = mocker.patch("reconcile.utils.jinja2.utils.gql.get_api").return_value
+    api.get_resource.return_value = {
+        "content": "{{ cycler.__init__.__globals__.os.popen('id').read() }}"
+    }
+    cache = Jinja2TemplateCache()
+
+    with pytest.raises(SecurityError):
+        lookup_graphql_query_results("some/query.gql", cache=cache)

@@ -37,6 +37,7 @@ from reconcile.utils.extended_early_exit import (
     ExtendedEarlyExitRunnerResult,
     extended_early_exit_run,
 )
+from reconcile.utils.jinja2.sandbox import compile_sandboxed_template
 from reconcile.utils.oc_map import OCMap, init_oc_map_from_namespaces
 from reconcile.utils.runtime.integration import (
     PydanticRunParams,
@@ -99,7 +100,7 @@ def render_template(template: str, endpoint_name: str, route: Route) -> dict:
     """Render the endpoint yaml template used in the merge request."""
     yml = create_ruamel_instance()
     return yml.load(
-        jinja2.Template(
+        compile_sandboxed_template(
             template,
             undefined=jinja2.StrictUndefined,
             trim_blocks=True,

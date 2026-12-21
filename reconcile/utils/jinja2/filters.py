@@ -5,10 +5,10 @@ import json
 from typing import TYPE_CHECKING, Any
 from urllib import parse
 
-import jinja2
 import jsonpath_ng
 import yaml
 
+from reconcile.utils.jinja2.sandbox import compile_sandboxed_template
 from reconcile.utils.jsonpath import jsonpath_parts, parse_jsonpath
 
 if TYPE_CHECKING:
@@ -69,7 +69,7 @@ def urlunescape(string: str, encoding: str | None = None) -> str:
     return parse.unquote(string, encoding=encoding)
 
 
-def eval_filter(input: str, **kwargs: dict[str, Any]) -> str:
+def eval_filter(input: str, **kwargs: Any) -> str:
     """Jinja2 filter be used when the string
     is in itself a jinja2 template that must be
     evaluated with kwargs. For example in the case
@@ -79,7 +79,7 @@ def eval_filter(input: str, **kwargs: dict[str, Any]) -> str:
              input string
     :return: rendered string
     """
-    return jinja2.Template(input).render(**kwargs)
+    return compile_sandboxed_template(input).render(**kwargs)
 
 
 def hash_list(input: Iterable) -> str:
