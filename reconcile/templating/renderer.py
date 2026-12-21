@@ -281,10 +281,24 @@ def join_path(base: str, sub: str) -> str:
     return os.path.join(base, sub.lstrip(APP_INTERFACE_PATH_SEPERATOR))
 
 
+def _is_read_only_patch_check(template: TemplateV1) -> bool:
+    # JSONPath filters and Jinja expressions using current can mutate the
+    # parsed document even when the patch is skipped.
+    patch = template.patch
+    return (
+        patch is not None
+        and patch.path.removeprefix("$.").isidentifier()
+        and "?" not in (patch.identifier or "")
+        and "current" not in (template.condition or "")
+        and "current" not in template.template
+    )
+
+
 class TemplateRendererIntegration(QontractReconcileIntegration):
     def __init__(self, params: TemplateRendererIntegrationParams) -> None:
         super().__init__(params)
         self._cache = Jinja2TemplateCache()
+        self._parsed_targets: dict[str, dict[str, Any]] = {}
 
     @staticmethod
     def _create_renderer(
@@ -330,7 +344,10 @@ class TemplateRendererIntegration(QontractReconcileIntegration):
             raise ValueError(f"Can not patch non-existing file {target_path}")
 
         if current_file:
-            r.data.current = ruaml_instance.load(current_file)
+            # Take ownership before rendering, which may mutate the document.
+            r.data.current = self._parsed_targets.pop(current_file, None)
+            if r.data.current is None:
+                r.data.current = ruaml_instance.load(current_file)
 
         if r.render_condition():
             output = r.render_output()
@@ -345,6 +362,12 @@ class TemplateRendererIntegration(QontractReconcileIntegration):
                     is_new=current_file is None,
                     auto_approved=template.auto_approved or False,
                 )
+        elif (
+            current_file
+            and r.data.current is not None
+            and _is_read_only_patch_check(template)
+        ):
+            self._parsed_targets[current_file] = r.data.current
         return None
 
     def reconcile_template_collection(
@@ -383,6 +406,7 @@ class TemplateRendererIntegration(QontractReconcileIntegration):
         self, persistence: FilePersistence, ruamel_instance: yaml.YAML
     ) -> None:
         self._cache = Jinja2TemplateCache()
+        self._parsed_targets.clear()
         for collection in get_template_collections(
             name=self.params.template_collection_name
         ):

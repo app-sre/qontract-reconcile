@@ -559,6 +559,42 @@ def test_process_template_overwrite(
     assert output.content == "template"
 
 
+def test_reuse_unmodified_patch_target(
+    mocker: MockerFixture,
+    template_patch: TemplateV1,
+    ruaml_instance: yaml.YAML,
+    secret_reader: SecretReader,
+) -> None:
+    t = TemplateRendererIntegration(TemplateRendererIntegrationParams())
+    t._secret_reader = secret_reader
+    persistence = mocker.Mock(spec=LocalFilePersistence)
+    persistence.read.return_value = "patch_path: [{identifier: existing}]"
+    load = mocker.spy(ruaml_instance, "load")
+    template_patch.template = "identifier: {{ name }}"
+
+    def render(name: str) -> TemplateOutput | None:
+        return t.process_template(
+            template_patch, {"name": name}, persistence, ruaml_instance
+        )
+
+    assert render("existing") is None
+    assert render("existing") is None
+    assert load.call_count == 1
+
+    # A condition can change current even when it skips the patch.
+    template_patch.condition = "{{ current.patch_path.clear() }}"
+    assert render("existing") is None
+    template_patch.condition = None
+    assert render("existing") is None
+
+    # A dry run still reads the original contents after a proposed patch.
+    output = render("new")
+    assert output is not None
+    assert render("new") == output
+    persistence.read.return_value = output.content
+    assert render("new") is None
+
+
 def test_process_template_patch_fail(
     template_patch: TemplateV1,
     local_file_persistence: LocalFilePersistence,
