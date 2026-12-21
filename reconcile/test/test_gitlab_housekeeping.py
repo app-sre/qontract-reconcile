@@ -17,6 +17,7 @@ import pytest
 from gitlab import Gitlab
 from gitlab.const import PipelineStatus
 from gitlab.exceptions import (
+    GitlabDeleteError,
     GitlabGetError,
     GitlabMRClosedError,
     GitlabMRRebaseError,
@@ -298,6 +299,7 @@ def success_merge_request_pipeline() -> ProjectMergeRequestPipeline:
     ],
 )
 def test_merge_merge_requests(
+    mocker: MockerFixture,
     state: Mock,
     project: Project,
     can_be_merged_merge_request: Mock,
@@ -308,6 +310,7 @@ def test_merge_merge_requests(
     expected_squash: bool,
 ) -> None:
     mocked_gl = create_autospec(GitLabApi)
+    cleanup = mocker.patch.object(gl_h, "cleanup_merged_source_branch")
     project.squash_option = project_squash_option
     mocked_gl.project = project
     mocked_gl.get_merge_request_label_events.return_value = [
@@ -339,6 +342,105 @@ def test_merge_merge_requests(
     can_be_merged_merge_request.merge.assert_called_once_with(
         squash=expected_squash, sha="head-sha"
     )
+    cleanup.assert_called_once_with(
+        mocked_gl, can_be_merged_merge_request.merge.return_value
+    )
+
+
+@pytest.fixture
+def merged_bot_mr() -> dict[str, Any]:
+    return {
+        "state": "merged",
+        "sha": "source-head",
+        "merge_commit_sha": "target-head",
+        "source_branch": "qontract-reconcile-SAPM-610a01",
+        "target_branch": "master",
+        "source_project_id": 13582,
+        "target_project_id": 13582,
+        "author": {"id": 42, "username": "AppSRE_Bot"},
+        "force_remove_source_branch": True,
+        "web_url": "https://gitlab.example/service/app-interface/-/merge_requests/1",
+    }
+
+
+@pytest.fixture
+def cleanup_gl() -> Mock:
+    gl = Mock()
+    gl.project.id = 13582
+    gl.project.path_with_namespace = "service/app-interface"
+    gl.user.id = 42
+    gl.project.default_branch = "master"
+    gl.project.branches.get.return_value = Mock(
+        protected=True, default=False, commit={"id": "source-head"}
+    )
+    return gl
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "qontract-reconcile-SAPM-610a01",
+        "qontract-reconcile-create_clusters_updates_mr-4370dc",
+        "qontract-reconcile-promote_qontract_reconcile-a47427",
+        "qontract-api-02c129cb",
+    ],
+)
+def test_cleanup_merged_branch(
+    merged_bot_mr: dict, cleanup_gl: Mock, name: str
+) -> None:
+    merged_bot_mr["source_branch"] = name
+    hk_helpers.cleanup_merged_source_branch(cleanup_gl, merged_bot_mr)
+    cleanup_gl.project.branches.get.assert_called_once_with(name)
+    cleanup_gl.delete_branch.assert_called_once_with(name)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("state", "opened"),
+        ("source_project_id", 99),
+        ("target_project_id", 99),
+        ("author", {"username": "developer", "id": 42}),
+        ("author", {"username": "AppSRE_Bot", "id": 99}),
+        ("source_branch", "master"),
+        ("source_branch", "qontract-reconcile-long-lived"),
+        ("target_branch", "release"),
+        ("force_remove_source_branch", False),
+        ("sha", None),
+    ],
+)
+def test_cleanup_ineligible_has_no_api_calls(
+    merged_bot_mr: dict, cleanup_gl: Mock, field: str, value: object
+) -> None:
+    merged_bot_mr[field] = value
+    hk_helpers.cleanup_merged_source_branch(cleanup_gl, merged_bot_mr)
+    cleanup_gl.project.branches.get.assert_not_called()
+    cleanup_gl.delete_branch.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("commit", {"id": "advanced-tip"}),
+        ("protected", False),
+        ("default", True),
+    ],
+)
+def test_cleanup_skips_changed_branch(
+    merged_bot_mr: dict, cleanup_gl: Mock, field: str, value: object
+) -> None:
+    setattr(cleanup_gl.project.branches.get.return_value, field, value)
+    hk_helpers.cleanup_merged_source_branch(cleanup_gl, merged_bot_mr)
+    cleanup_gl.delete_branch.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [403, 404])
+def test_cleanup_error_does_not_fail_merge(
+    merged_bot_mr: dict, cleanup_gl: Mock, status: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    cleanup_gl.delete_branch.side_effect = GitlabDeleteError(response_code=status)
+    hk_helpers.cleanup_merged_source_branch(cleanup_gl, merged_bot_mr)
+    assert ("Post-merge cleanup failed" in caplog.text) == (status != 404)
 
 
 @pytest.fixture
@@ -4655,6 +4757,9 @@ def test_omm_group_green_dual_source_member_merges(
 ) -> None:
     """Regression guard: dual-source all-green at the member head sha still
     merges - the worst status is SUCCESS."""
+    cleanup = mocker.patch(
+        "reconcile.gitlab_housekeeping.omm.cleanup_merged_source_branch"
+    )
     _setup_omm_group_mocks(mocker)
     mocker.patch(
         "reconcile.gitlab_housekeeping.omm.is_rebased",
@@ -4692,6 +4797,7 @@ def test_omm_group_green_dual_source_member_merges(
 
     assert merges == 1
     mr.merge.assert_called_once()
+    cleanup.assert_called_once_with(mocked_gl, mr.merge.return_value)
     mocked_gl.remove_label.assert_not_called()
     clear_mock.assert_called_once()
 
