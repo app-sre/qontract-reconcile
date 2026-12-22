@@ -1,6 +1,6 @@
 import logging
 import sys
-from typing import Self
+from typing import TYPE_CHECKING, Self
 
 from gitlab import GitlabGetError
 from gitlab.const import MAINTAINER_ACCESS
@@ -12,6 +12,11 @@ from reconcile.typed_queries.app_interface_vault_settings import (
 from reconcile.utils.gitlab_api import GitLabApi
 from reconcile.utils.mr.labels import BLOCKED_BOT_ACCESS
 from reconcile.utils.secret_reader import create_secret_reader
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+    from gitlab.v4.objects import GroupMember
 
 LOG = logging.getLogger(__name__)
 
@@ -70,8 +75,16 @@ class GitlabForkCompliance:
         # who are not
         if self.maintainers_group:
             group = self.gl_cli.gl.groups.get(self.maintainers_group)
-            maintainers = group.members.list(iterator=True)
-            project_maintainers = self.src.get_project_maintainers()
+            group_members = group.members.list(iterator=True)
+            # Keep streaming larger groups and avoid unbounded query strings.
+            maintainers: Iterable[GroupMember]
+            if group_members.total_pages == 1 and group_members.total:
+                maintainers = list(group_members)
+                query = {"user_ids[]": [member.id for member in maintainers]}
+            else:
+                maintainers = group_members
+                query = None
+            project_maintainers = self.src.get_project_maintainers(query=query)
             for member in maintainers:
                 if member.username in project_maintainers:
                     continue
@@ -105,7 +118,9 @@ class GitlabForkCompliance:
             self.handle_error("access denied for user {bot}", MSG_ACCESS)
             return self.ERR_NOT_A_MEMBER
 
-        if self.gl_cli.user.username not in self.src.get_project_maintainers():
+        if self.gl_cli.user.username not in self.src.get_project_maintainers(
+            query={"user_ids[]": [self.gl_cli.user.id]}
+        ):
             self.handle_error(
                 "{bot} is not a maintainer in the fork project", MSG_ACCESS
             )
