@@ -5,7 +5,7 @@
 # type: ignore
 
 from copy import deepcopy
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import (
     create_autospec,
     patch,
@@ -16,10 +16,49 @@ import pytest
 from reconcile import openshift_tekton_resources as otr
 from reconcile.queries import PIPELINES_PROVIDERS_QUERY
 from reconcile.utils import gql
+from reconcile.utils.jinja2.utils import Jinja2TemplateCache
 
 from .fixtures import Fixtures
 
+if TYPE_CHECKING:
+    from pytest_mock import MockerFixture
+
 MODULE = "reconcile.openshift_tekton_resources"
+
+
+def test_template_cache_is_scoped_to_desired_resources(mocker: MockerFixture) -> None:
+    fixtures = Fixtures("openshift_tekton_resources")
+    provider = fixtures.get_json("provider1.json")
+    provider.update(provider.pop("defaults"))
+    saas = fixtures.get_json("saas1.json")
+    provider["saas_files"] = [saas, {**saas, "name": "saas2"}]
+    providers = {provider["name"]: provider}
+    get_resource = mocker.patch.object(gql, "get_api").return_value.get_resource
+    get_resource.side_effect = lambda path: {"content": fixtures.get(path)}
+
+    otr.fetch_desired_resources(providers)
+    # Each run loads two task templates and one pipeline template, once each.
+    assert get_resource.call_count == 3
+    otr.fetch_desired_resources(providers)
+    assert get_resource.call_count == 6
+
+
+def test_cached_templates_isolate_variables_and_mutations(
+    mocker: MockerFixture,
+) -> None:
+    get_resource = mocker.patch.object(gql, "get_api").return_value.get_resource
+    get_resource.return_value = {"content": "metadata: {name: '{{ name }}'}"}
+    cache = Jinja2TemplateCache()
+    path = "task.yaml.j2"
+
+    first = otr.load_tkn_template(path, {"name": "first"}, cache)
+    first["metadata"]["name"] = "modified"
+    again = otr.load_tkn_template(path, {"name": "first"}, cache)
+    second = otr.load_tkn_template(path, {"name": "second"}, cache)
+
+    assert again["metadata"]["name"] == "first"
+    assert second["metadata"]["name"] == "second"
+    assert get_resource.call_count == 2
 
 
 class TstUnsupportedGqlQueryError(Exception):

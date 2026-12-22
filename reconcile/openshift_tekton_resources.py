@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import sys
+from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
 import jinja2
@@ -14,6 +15,7 @@ from reconcile.utils import gql
 from reconcile.utils.constants import DEFAULT_THREAD_POOL_SIZE
 from reconcile.utils.defer import defer
 from reconcile.utils.jinja2.sandbox import compile_sandboxed_template
+from reconcile.utils.jinja2.utils import Jinja2TemplateCache
 from reconcile.utils.openshift_resource import OpenshiftResource as OR
 from reconcile.utils.parse_dhms_duration import (
     dhms_to_seconds,
@@ -143,6 +145,7 @@ def fetch_desired_resources(
     """Create an array of dicts that will be used as args of ri.add_desired
     This will also add resourceNames inside tkn_providers['namespace']
     while we are migrating from the current system to this integration"""
+    cache = Jinja2TemplateCache()
     desired_resources = []
     for tknp in tkn_providers.values():
         if tknp["namespace"]["delete"]:
@@ -168,7 +171,7 @@ def fetch_desired_resources(
             ]
 
             if task_template_config["type"] == "onePerNamespace":
-                task = build_one_per_namespace_task(task_template_config)
+                task = build_one_per_namespace_task(task_template_config, cache)
                 desired_tasks.append(
                     build_desired_resource(
                         task, task_template_config["path"], cluster, namespace
@@ -177,7 +180,7 @@ def fetch_desired_resources(
             elif task_template_config["type"] == "onePerSaasFile":
                 for sf in tknp["saas_files"]:
                     task = build_one_per_saas_file_task(
-                        task_template_config, sf, deploy_resources
+                        task_template_config, sf, deploy_resources, cache
                     )
                     desired_tasks.append(
                         build_desired_resource(
@@ -203,7 +206,7 @@ def fetch_desired_resources(
         desired_pipelines = []
         for sf in tknp["saas_files"]:
             pipeline = build_one_per_saas_file_pipeline(
-                pipeline_template_config, sf, task_templates_types
+                pipeline_template_config, sf, task_templates_types, cache
             )
             desired_pipelines.append(
                 build_desired_resource(
@@ -218,6 +221,7 @@ def fetch_desired_resources(
 
 def build_one_per_namespace_task(
     task_template_config: dict[str, str],
+    cache: Jinja2TemplateCache,
 ) -> dict[str, Any]:
     """Builds onePerNamespace Task objects. The name of the task template
     will be used as Task name and there won't be any resource configuration"""
@@ -226,7 +230,7 @@ def build_one_per_namespace_task(
         if task_template_config.get("variables")
         else {}
     )
-    task = load_tkn_template(task_template_config["path"], variables)
+    task = load_tkn_template(task_template_config["path"], variables, cache)
     task["metadata"]["name"] = build_one_per_namespace_tkn_object_name(
         task_template_config["name"]
     )
@@ -254,6 +258,7 @@ def build_one_per_saas_file_task(
     task_template_config: dict[str, str],
     saas_file: dict[str, Any],
     deploy_resources: dict[str, dict[str, str]],
+    cache: Jinja2TemplateCache,
 ) -> dict[str, Any]:
     """Builds onePerSaasFile Task objects. The name of the Task will be set
     using the template config name and the saas file name. The step
@@ -265,7 +270,7 @@ def build_one_per_saas_file_task(
         if task_template_config.get("variables")
         else {}
     )
-    task = load_tkn_template(task_template_config["path"], variables)
+    task = load_tkn_template(task_template_config["path"], variables, cache)
     task["metadata"]["name"] = build_one_per_saas_file_tkn_task_name(
         task_template_config["name"], saas_file["name"]
     )
@@ -295,6 +300,7 @@ def build_one_per_saas_file_pipeline(
     pipeline_template_config: dict[str, str],
     saas_file: dict[str, Any],
     task_templates_types: dict[str, str],
+    cache: Jinja2TemplateCache,
 ) -> dict[str, Any]:
     """Builds onePerSaasFile Pipeline objects. The task references names will
     be set depending if the tasks are onePerNamespace or onePerSaasFile"""
@@ -303,7 +309,7 @@ def build_one_per_saas_file_pipeline(
         if pipeline_template_config.get("variables")
         else {}
     )
-    pipeline = load_tkn_template(pipeline_template_config["path"], variables)
+    pipeline = load_tkn_template(pipeline_template_config["path"], variables, cache)
     pipeline["metadata"]["name"] = build_one_per_saas_file_tkn_pipeline_name(
         pipeline_template_config["name"], saas_file["name"]
     )
@@ -336,14 +342,22 @@ def build_one_per_saas_file_pipeline(
     return pipeline
 
 
-def load_tkn_template(path: str, variables: dict[str, str]) -> dict[str, Any]:
-    """Fetches a yaml resource from qontract-server and parses it"""
-    resource = gql.get_api().get_resource(path)
-    body = compile_sandboxed_template(
-        resource["content"], undefined=jinja2.StrictUndefined
-    ).render(variables)
+def load_tkn_template(
+    path: str, variables: dict[str, str], cache: Jinja2TemplateCache
+) -> dict[str, Any]:
+    """Return an independent copy for each task or pipeline to customize."""
+    cache_key = (path, json.dumps(variables, sort_keys=True))
 
-    return yaml.safe_load(body)
+    def _render() -> dict[str, Any]:
+        resource = gql.get_api().get_resource(path)
+        body = compile_sandboxed_template(
+            resource["content"], undefined=jinja2.StrictUndefined
+        ).render(variables)
+        return yaml.safe_load(body)
+
+    return deepcopy(
+        cache.get_or_set(Jinja2TemplateCache.TEKTON_TEMPLATE, cache_key, _render)
+    )
 
 
 def build_desired_resource(
