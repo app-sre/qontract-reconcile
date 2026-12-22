@@ -551,3 +551,126 @@ class TestOpenShiftRoleBindingsIntegrationRun:
         integration.run(dry_run=True)
 
         mock_exit.assert_called_once_with(1)
+
+
+def test_rolebindings_early_exit_keeps_membership_source_configuration(
+    mocker: MockerFixture,
+) -> None:
+    """the early-exit desired state holds role configuration only - it never
+    resolves membership sources, so the comparison-bundle check decides on
+    app-interface configuration changes, not on LDAP drift"""
+    from reconcile.test.utils.membershipsources.fixtures import (
+        build_ldap_membership_source,
+    )
+    from reconcile.utils.runtime.desired_state_diff import build_desired_state_diff
+
+    integration = OpenShiftRoleBindingsIntegration(
+        OpenShiftRoleBindingsIntegrationParams()
+    )
+    role = RoleV1(
+        name="team",
+        users=[],
+        bots=[],
+        memberSources=[build_ldap_membership_source(name="ldap", group="source-team")],
+        access=[
+            AccessV1(
+                namespace=NamespaceV1(
+                    name="ns",
+                    clusterAdmin=False,
+                    managedRoles=True,
+                    cluster=ClusterV1(
+                        name="cluster", auth=[ClusterAuthV1(service="rhidp")]
+                    ),
+                    delete=False,
+                ),
+                role="ns-role",
+                clusterRole=None,
+            )
+        ],
+        expirationDate=None,
+    )
+    mocker.patch(
+        "reconcile.openshift_bindings.openshift_rolebindings.get_app_interface_roles",
+        return_value=[role],
+    )
+    resolver = mocker.patch(
+        "reconcile.openshift_bindings.openshift_rolebindings.resolve_role_members"
+    )
+
+    before = integration.get_early_exit_desired_state()
+    assert before is not None
+    assert before["state"]["cluster"]["shard"] == "cluster"
+    assert build_desired_state_diff(None, before, before).can_exit_early()
+
+    # a membership source configuration change must break early exit
+    assert role.member_sources is not None
+    role.member_sources[0].group = "another-team"
+    after = integration.get_early_exit_desired_state()
+    assert after is not None
+    assert not build_desired_state_diff(None, before, after).can_exit_early()
+
+    # membership sources were never resolved
+    resolver.assert_not_called()
+
+
+def test_rolebindings_early_exit_groups_state_by_cluster(
+    mocker: MockerFixture,
+) -> None:
+    """roles with access on several clusters produce one shard per cluster"""
+    from reconcile.utils.runtime.desired_state_diff import build_desired_state_diff
+
+    integration = OpenShiftRoleBindingsIntegration(
+        OpenShiftRoleBindingsIntegrationParams()
+    )
+    roles = [
+        RoleV1(
+            name="role",
+            users=[UserV1(org_username="u", github_username="u")],
+            bots=[],
+            memberSources=None,
+            access=[
+                AccessV1(
+                    namespace=NamespaceV1(
+                        name="ns",
+                        clusterAdmin=False,
+                        managedRoles=True,
+                        cluster=ClusterV1(
+                            name=f"cluster-{nr}", auth=[ClusterAuthV1(service="rhidp")]
+                        ),
+                        delete=False,
+                    ),
+                    role="ns-role",
+                    clusterRole=None,
+                )
+            ],
+            expirationDate=None,
+        )
+        for nr in (1, 2)
+    ]
+    mocker.patch(
+        "reconcile.openshift_bindings.openshift_rolebindings.get_app_interface_roles",
+        return_value=roles,
+    )
+
+    state = integration.get_early_exit_desired_state()
+
+    assert state is not None
+    assert set(state["state"]) == {"cluster-1", "cluster-2"}
+    # a user change in the role affects all clusters it grants access to
+    changed = integration.get_early_exit_desired_state()
+    assert build_desired_state_diff(None, state, changed).can_exit_early()
+
+
+def test_rolebindings_shard_config() -> None:
+    integration = OpenShiftRoleBindingsIntegration(
+        OpenShiftRoleBindingsIntegrationParams(cluster_name=["cluster-a"])
+    )
+
+    config = integration.get_desired_state_shard_config()
+    assert config is not None
+    assert config.shard_arg_name == "cluster_name"
+    assert config.shard_arg_is_collection
+    assert config.shard_path_selectors == {"state.*.shard"}
+
+    sharded = integration.build_integration_instance_for_shard("cluster-b")
+    assert sharded.params.cluster_name == ["cluster-b"]
