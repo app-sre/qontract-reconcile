@@ -8,6 +8,7 @@ repeated validation runs don't re-hit GitHub for the same username.
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from secrets import randbelow
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
@@ -133,12 +134,15 @@ class GithubUserWorkspaceClient:
                 )
                 return None
 
+            # Spread batch refreshes around the configured TTL (11 to 13 hours by default).
+            ttl = self._settings.github_org.user_cache_ttl
+            jitter = ttl // 12
             self._cache.set_obj(
                 cache_key,
                 CachedGithubUser(
                     found=True, login=user.login, type=user.type, id=user.id
                 ),
-                self._settings.github_org.user_cache_ttl,
+                ttl - jitter + randbelow(2 * jitter + 1),
             )
             return user
 

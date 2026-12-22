@@ -163,7 +163,7 @@ Same `POST /api/v1/external/vcs/file-sync` endpoint used by `ldap-users-api` —
 
 **Caching (GitHub validation):**
 
-- Positive lookups (account found): cached per-username, TTL `user_cache_ttl` (default 12 hours)
+- Each successful lookup is cached per username. Expiration varies randomly by up to one twelfth of `user_cache_ttl` in either direction (11 to 13 hours by default) to spread out refreshes.
 - Negative lookups (404, i.e. account doesn't exist): cached per-username with a shorter TTL, `user_not_found_cache_ttl` (default 5 minutes), so a newly-created account isn't treated as non-existent for too long
 - Rate-limit marker: on a GitHub rate-limit response, a marker is cached (TTL derived from GitHub's reset time, capped at `user_cache_ttl`) so the remainder of the batch short-circuits instead of repeating doomed calls
 
@@ -201,7 +201,7 @@ Same `POST /api/v1/external/vcs/file-sync` endpoint used by `ldap-users-api` —
 
 | Setting                          | Environment Variable                       | Default | Description                                   |
 | --------------------------------- | ------------------------------------------- | ------- | ---------------------------------------------- |
-| GitHub user lookup cache TTL       | `QAPI_GITHUB_ORG__USER_CACHE_TTL`           | `43200` | GitHub user lookup (found) cache TTL in seconds (12 hours) |
+| GitHub user lookup cache TTL       | `QAPI_GITHUB_ORG__USER_CACHE_TTL`           | `43200` | Base TTL for successful lookups in seconds (12 hours) |
 | GitHub user not-found cache TTL    | `QAPI_GITHUB_ORG__USER_NOT_FOUND_CACHE_TTL` | `300`   | GitHub user lookup (404) cache TTL in seconds (5 minutes) |
 
 ## Client Integration

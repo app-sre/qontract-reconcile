@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from qontract_utils.github_api import GithubRateLimitExceededError, GithubUser
@@ -57,7 +57,8 @@ def test_lookup_users_cache_miss_fetches_and_caches(
     assert cached_obj == CachedGithubUser(
         found=True, login="ChunxiAlexLuo", type="User", id=1
     )
-    assert ttl == mock_settings.github_org.user_cache_ttl
+    base_ttl = mock_settings.github_org.user_cache_ttl
+    assert abs(ttl - base_ttl) <= base_ttl // 12
 
 
 def test_lookup_users_cache_hit_skips_api(
@@ -119,15 +120,29 @@ def test_lookup_users_cached_not_found_skips_api(
 def test_lookup_users_processes_mixed_results(
     client: GithubUserWorkspaceClient,
     mock_github_api: MagicMock,
+    mock_cache: MagicMock,
+    mock_settings: Settings,
 ) -> None:
     """A batch with existing and non-existent usernames returns only the found ones."""
+    mock_settings.github_org.user_cache_ttl = 60
     mock_github_api.get_user.side_effect = [
         GithubUser(login="alice", type="User", id=1),
         None,
         GithubUser(login="app-sre", type="Organization", id=2),
     ]
 
-    result = client.lookup_users(["alice", "mnovak1", "app-sre"])
+    with patch(
+        "qontract_api.github.github_user_workspace_client.randbelow",
+        side_effect=[0, 10],
+    ) as jitter:
+        result = client.lookup_users(["alice", "mnovak1", "app-sre"])
+
+    jitter.assert_called_with(11)
+    assert [entry.args[2] for entry in mock_cache.set_obj.call_args_list] == [
+        55,
+        mock_settings.github_org.user_not_found_cache_ttl,
+        65,
+    ]
 
     assert result == [
         GithubUser(login="alice", type="User", id=1),

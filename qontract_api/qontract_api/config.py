@@ -256,7 +256,7 @@ class GithubOrgSettings(BaseModel):
     )
     user_cache_ttl: int = Field(
         default=12 * 60 * 60,
-        description="GitHub user lookup cache TTL in seconds (twelve hours)",
+        description="Base GitHub user cache TTL in seconds (12 hours with up to 1 hour of jitter by default)",
     )
     user_not_found_cache_ttl: int = Field(
         default=5 * 60,
