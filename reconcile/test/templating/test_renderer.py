@@ -559,6 +559,79 @@ def test_process_template_overwrite(
     assert output.content == "template"
 
 
+def test_reuse_unmodified_patch_target(
+    mocker: MockerFixture,
+    template_patch: TemplateV1,
+    ruaml_instance: yaml.YAML,
+    secret_reader: SecretReader,
+) -> None:
+    t = TemplateRendererIntegration(TemplateRendererIntegrationParams())
+    t._secret_reader = secret_reader
+    persistence = mocker.Mock(spec=LocalFilePersistence)
+    persistence.read.return_value = "patch_path: [{identifier: existing}]"
+    load = mocker.spy(ruaml_instance, "load")
+    template_patch.template = "identifier: {{ static.name }}"
+
+    def render(name: str) -> TemplateOutput | None:
+        return t.process_template(
+            template_patch, {"static": {"name": name}}, persistence, ruaml_instance
+        )
+
+    assert render("existing") is None
+    assert render("existing") is None
+    assert load.call_count == 1
+
+    # A condition can change current even when it skips the patch.
+    template_patch.condition = "{{ current.patch_path.clear() }}"
+    assert render("existing") is None
+    template_patch.condition = None
+    assert render("existing") is None
+
+    # A dry run still reads the original contents after a proposed patch.
+    output = render("new")
+    assert output is not None
+    assert render("new") == output
+    persistence.read.return_value = output.content
+    assert render("new") is None
+
+
+@pytest.mark.parametrize(
+    ("condition", "body"),
+    [
+        ("{{ vault(dynamic.path, 'flag') }}", "identifier: existing"),
+        (None, "identifier: {{ vault(dynamic.path, 'id') }}"),
+    ],
+)
+def test_skipped_patch_with_recursive_render_keeps_original_entries(
+    mocker: MockerFixture,
+    template_patch: TemplateV1,
+    ruaml_instance: yaml.YAML,
+    condition: str | None,
+    body: str,
+) -> None:
+    t = TemplateRendererIntegration(TemplateRendererIntegrationParams())
+    reader = mocker.Mock()
+    reader.read_all.return_value = {"flag": "False", "id": "existing"}
+    t._secret_reader = reader
+    persistence = mocker.Mock(spec=LocalFilePersistence)
+    persistence.read.return_value = (
+        "patch_path: [{identifier: existing}, {identifier: keep}]"
+    )
+    # Vault renders its path with access to current even when the patch is skipped.
+    variables = {"dynamic": {"path": "{{ current.patch_path.pop() and 'secret' }}"}}
+    template_patch.condition = condition
+    template_patch.template = body
+    skipped = t.process_template(template_patch, variables, persistence, ruaml_instance)
+    assert skipped is None
+
+    template_patch.condition = None
+    template_patch.template = "identifier: new"
+    output = t.process_template(template_patch, {}, persistence, ruaml_instance)
+    assert output is not None
+    entries = ruaml_instance.load(output.content)["patch_path"]
+    assert [entry["identifier"] for entry in entries] == ["existing", "keep", "new"]
+
+
 def test_process_template_patch_fail(
     template_patch: TemplateV1,
     local_file_persistence: LocalFilePersistence,
