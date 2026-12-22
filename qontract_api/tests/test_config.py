@@ -3,7 +3,7 @@
 import pytest
 from pydantic import ValidationError
 
-from qontract_api.config import OcmSettings, Secret, Settings
+from qontract_api.config import GithubOrgSettings, OcmSettings, Secret, Settings
 
 
 @pytest.mark.parametrize(
@@ -113,6 +113,15 @@ def test_slack_settings_backwards_compatible() -> None:
     assert slack.usergroup_cache_ttl == 60 * 60
     assert slack.users_cache_ttl == 60 * 60 * 12
     assert slack.channels_cache_ttl == 60 * 60 * 12
+
+
+def test_github_user_cache_ttl_rejects_negative_values() -> None:
+    with pytest.raises(ValidationError, match="greater than or equal to 0"):
+        GithubOrgSettings(user_cache_ttl=-1)
+
+
+def test_github_user_cache_ttl_accepts_zero() -> None:
+    assert GithubOrgSettings(user_cache_ttl=0).user_cache_ttl == 0
 
 
 def test_ocm_settings_machine_pools_fetch_concurrency_positive() -> None:

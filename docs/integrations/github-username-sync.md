@@ -1,6 +1,6 @@
 # github-username-sync
 
-**Last Updated:** 2026-10-29
+**Last Updated:** 2026-12-22
 
 ## Description
 
@@ -163,7 +163,8 @@ Same `POST /api/v1/external/vcs/file-sync` endpoint used by `ldap-users-api` —
 
 **Caching (GitHub validation):**
 
-- Each successful lookup is cached per username. Expiration varies randomly by up to one twelfth of `user_cache_ttl` in either direction (11 to 13 hours by default) to spread out refreshes.
+- Each successful lookup is cached per username. Expiration varies randomly by up to one twelfth of `user_cache_ttl` in either direction (11 to 13 hours by default) to spread out refreshes. Setting `user_cache_ttl` to zero stores successful lookups in Redis without expiration.
+- The in-memory cache has its own TTL (`QAPI_CACHE_MEMORY_TTL`, 60 seconds by default). Keep it shorter than the minimum GitHub user TTL so it does not mask staggered refreshes.
 - Negative lookups (404, i.e. account doesn't exist): cached per-username with a shorter TTL, `user_not_found_cache_ttl` (default 5 minutes), so a newly-created account isn't treated as non-existent for too long
 - Rate-limit marker: on a GitHub rate-limit response, a marker is cached (TTL derived from GitHub's reset time, capped at `user_cache_ttl`) so the remainder of the batch short-circuits instead of repeating doomed calls
 

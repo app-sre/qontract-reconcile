@@ -256,6 +256,7 @@ class GithubOrgSettings(BaseModel):
     )
     user_cache_ttl: int = Field(
         default=12 * 60 * 60,
+        ge=0,
         description="Base GitHub user cache TTL in seconds (12 hours with up to 1 hour of jitter by default)",
     )
     user_not_found_cache_ttl: int = Field(
@@ -609,7 +610,10 @@ class Settings(BaseSettings):
     )
     cache_memory_ttl: int = Field(
         default=60,
-        description="In-memory cache TTL in seconds (time-based expiration)",
+        description=(
+            "In-memory cache TTL in seconds. Long values can keep entries in memory "
+            "after Redis expires them, reducing the effect of per-entry TTL jitter."
+        ),
     )
 
     # Celery
