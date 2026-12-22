@@ -7,11 +7,11 @@ from dataclasses import dataclass
 from math import isnan
 from typing import TYPE_CHECKING, Any, Protocol, Self
 
-import jinja2
 import requests
 from sretoolbox.utils import threaded
 
 from reconcile.utils.constants import DEFAULT_THREAD_POOL_SIZE
+from reconcile.utils.jinja2.sandbox import compile_sandboxed_template
 from reconcile.utils.oc_connection_parameters import resolve_automation_token
 from reconcile.utils.rest_api_base import ApiBase, BearerTokenAuth
 
@@ -146,7 +146,7 @@ class PrometheusClient(ApiBase):
         Retrieve the current SLO value from Prometheus for provided SLO configuration.
         Returns an SLODetails instance if successful, or None on error.
         """
-        template = jinja2.Template(slo.expr)
+        template = compile_sandboxed_template(slo.expr)
         prom_query = template.render({"window": slo.slo_parameters.window})
         try:
             current_slo_response = self._get(

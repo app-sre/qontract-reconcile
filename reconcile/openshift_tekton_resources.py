@@ -13,6 +13,7 @@ from reconcile import queries
 from reconcile.utils import gql
 from reconcile.utils.constants import DEFAULT_THREAD_POOL_SIZE
 from reconcile.utils.defer import defer
+from reconcile.utils.jinja2.sandbox import compile_sandboxed_template
 from reconcile.utils.openshift_resource import OpenshiftResource as OR
 from reconcile.utils.parse_dhms_duration import (
     dhms_to_seconds,
@@ -338,7 +339,7 @@ def build_one_per_saas_file_pipeline(
 def load_tkn_template(path: str, variables: dict[str, str]) -> dict[str, Any]:
     """Fetches a yaml resource from qontract-server and parses it"""
     resource = gql.get_api().get_resource(path)
-    body = jinja2.Template(
+    body = compile_sandboxed_template(
         resource["content"], undefined=jinja2.StrictUndefined
     ).render(variables)
 

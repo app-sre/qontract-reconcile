@@ -22,6 +22,7 @@ from reconcile.utils import gql
 from reconcile.utils.constants import DEFAULT_THREAD_POOL_SIZE
 from reconcile.utils.defer import defer
 from reconcile.utils.disabled_integrations import integration_is_enabled
+from reconcile.utils.jinja2.sandbox import compile_sandboxed_template
 from reconcile.utils.oc_map import (
     OCMap,
     init_oc_map_from_namespaces,
@@ -56,7 +57,7 @@ def load_site_controller_template(
     """Fetches a yaml resource from qontract-server and parses it"""
     resource = gql.get_api().get_resource(path)
     try:
-        body = jinja2.Template(
+        body = compile_sandboxed_template(
             resource["content"], undefined=jinja2.StrictUndefined
         ).render(variables)
     except jinja2.exceptions.UndefinedError as e:

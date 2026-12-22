@@ -28,6 +28,7 @@ from reconcile.utils import gql, metrics
 from reconcile.utils.datetime_util import utc_now
 from reconcile.utils.defer import defer
 from reconcile.utils.disabled_integrations import integration_is_enabled
+from reconcile.utils.jinja2.sandbox import compile_sandboxed_template
 from reconcile.utils.runtime.integration import (
     PydanticRunParams,
     QontractReconcileIntegration,
@@ -96,7 +97,7 @@ class AwsAccountMgmtIntegration(
                 continue
             # render string templates with account name
             settings[k] = v.format(account_name=account_request.name)
-        tmpl = jinja2.Template(
+        tmpl = compile_sandboxed_template(
             template,
             undefined=jinja2.StrictUndefined,
             trim_blocks=True,

@@ -38,6 +38,7 @@ from reconcile.utils.jinja2.filters import (
     urlunescape,
     yaml_to_dict,
 )
+from reconcile.utils.jinja2.sandbox import compile_sandboxed_template
 from reconcile.utils.secret_reader import (
     SecretNotFoundError,
     SecretReader,
@@ -244,7 +245,7 @@ def lookup_graphql_query_results(
         resource = cache.get_or_set(
             Jinja2TemplateCache.QUERY_FILE, query, _fetch_query_file
         )
-        rendered_resource = jinja2.Template(resource).render(**kwargs)
+        rendered_resource = compile_sandboxed_template(resource).render(**kwargs)
         return next(iter(gqlapi.query(rendered_resource).values()))
 
     return deepcopy(cache.get_or_set(Jinja2TemplateCache.QUERY, cache_key, _fetch))
