@@ -117,8 +117,9 @@ homepage = "https://github.com/app-sre/qontract-reconcile"
 repository = "https://github.com/app-sre/qontract-reconcile"
 documentation = "https://github.com/app-sre/qontract-reconcile"
 
+# required-version must stay compatible with mintmaker's bundled uv (APPSRE-15996)
 [tool.uv]
-required-version = ">=0.14.0"
+required-version = ">=0.13.0"
 
 [tool.uv.sources]
 qontract-api = { workspace = true }
