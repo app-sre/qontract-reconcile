@@ -277,5 +277,5 @@ No dedicated settings were added to `qontract_api/qontract_api/config.py` for th
 
 **External:**
 
-- [Keycloak Dynamic Client Registration](https://www.keycloak.org/docs/latest/securing_apps/#_client_registration)
+- [Keycloak Dynamic Client Registration](https://www.keycloak.org/securing-apps/overview)
 - [OpenShift Cluster Manager (OCM) API](https://api.openshift.com/)
