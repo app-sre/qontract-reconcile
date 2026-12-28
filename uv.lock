@@ -2476,15 +2476,15 @@ wheels = [
 
 [[package]]
 name = "python-gitlab"
-version = "6.5.0"
+version = "9.1.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "requests" },
     { name = "requests-toolbelt" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/9a/bd/b30f1d3b303cb5d3c72e2d57a847d699e8573cbdfd67ece5f1795e49da1c/python_gitlab-6.5.0.tar.gz", hash = "sha256:97553652d94b02de343e9ca92782239aa2b5f6594c5482331a9490d9d5e8737d", size = 400591, upload-time = "2025-10-17T21:40:02.89Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ec/0b/03a4495c2c5884e4a314f16c7dbfe22007e779606c275569bbac33b67b84/python_gitlab-9.1.0.tar.gz", hash = "sha256:1042639bd1422bff8231472bfb708166ce4f7252bf7c78efe1e5f6033267bffa", size = 431903, upload-time = "2026-12-23T07:29:03.152Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/34/bd/b0d440685fbcafee462bed793a74aea88541887c4c30556a55ac64914b8d/python_gitlab-6.5.0-py3-none-any.whl", hash = "sha256:494e1e8e5edd15286eaf7c286f3a06652688f1ee20a49e2a0218ddc5cc475e32", size = 144419, upload-time = "2025-10-17T21:40:01.233Z" },
+    { url = "https://files.pythonhosted.org/packages/86/8a/77653770c5f08fd546ad51a3abb57a0c14a2831cdb4ff7b77a3444913b34/python_gitlab-9.1.0-py3-none-any.whl", hash = "sha256:70facb651aa05adc344cb4ea7b27868853f766c67bfbd4e4742dba9440a0f2b4", size = 161616, upload-time = "2026-12-23T07:29:01.41Z" },
 ]
 
 [[package]]
@@ -2819,7 +2819,7 @@ requires-dist = [
     { name = "pygithub", specifier = "==1.59.1" },
     { name = "pyjwt", specifier = "~=2.7" },
     { name = "pyopenssl", specifier = "~=26.2" },
-    { name = "python-gitlab", specifier = "==6.5.0" },
+    { name = "python-gitlab", specifier = "==9.1.0" },
     { name = "python-hcl2", specifier = "==8.2.0" },
     { name = "qontract-api-client", editable = "qontract_api_client" },
     { name = "qontract-utils", editable = "qontract_utils" },
@@ -2930,7 +2930,7 @@ requires-dist = [
     { name = "prometheus-client", specifier = "==0.26.0" },
     { name = "pydantic", specifier = "==2.14.3" },
     { name = "pygithub", specifier = "==1.59.1" },
-    { name = "python-gitlab", specifier = "==6.5.0" },
+    { name = "python-gitlab", specifier = "==9.1.0" },
     { name = "redis", specifier = "==8.1.0" },
     { name = "requests", specifier = "==2.34.2" },
     { name = "ruamel-yaml", specifier = "==0.19.1" },
