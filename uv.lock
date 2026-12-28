@@ -628,7 +628,7 @@ wheels = [
 
 [[package]]
 name = "clientele"
-version = "2.3.0"
+version = "3.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx2" },
@@ -636,9 +636,9 @@ dependencies = [
     { name = "pydantic-settings" },
     { name = "stamina" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/fc/cb/1583c290311caa5e06cfd97e71ce0464e9c913b98ceed8e9080be90a2bcc/clientele-2.3.0.tar.gz", hash = "sha256:39453b8505d8469500c723843968ad4d175a8a918c9dc1987fe51b60512f0899", size = 1336841, upload-time = "2026-07-24T10:02:13.527Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/3e/7f/f2625adc834b57785f4653d0ee3cd26b210d1dd804ec549bb3e78b1255a8/clientele-3.0.0.tar.gz", hash = "sha256:472230aa6bd4ec50c3b5d5d2fd3cbdd08acf398cb266ebe5929d36af0a668e33", size = 1414230, upload-time = "2026-11-09T14:48:36.979Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e5/3f/e1ca7f8a46fcb5c1af1c5d85d112242f978938b4f1f988339bfc9f756e9e/clientele-2.3.0-py3-none-any.whl", hash = "sha256:83948d365358f920b666090c6a358f12cbf921357c391d6a27c50307bdf74cd1", size = 76800, upload-time = "2026-07-24T10:02:12.097Z" },
+    { url = "https://files.pythonhosted.org/packages/a9/e8/578fa5e6be909b40eb34693f40556ada0ea9d3949684f0cef638837c797c/clientele-3.0.0-py3-none-any.whl", hash = "sha256:c146bf74bf05eae6e0933b909f0e6fb4f3286627eda76f82915c528b9707a103", size = 82742, upload-time = "2026-11-09T14:48:35.582Z" },
 ]
 
 [package.optional-dependencies]
@@ -2691,11 +2691,11 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "clientele", extras = ["core"], specifier = "==2.3.0" }]
+requires-dist = [{ name = "clientele", extras = ["core"], specifier = "==3.0.0" }]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "clientele", extras = ["cli"], specifier = "==2.3.0" },
+    { name = "clientele", extras = ["cli"], specifier = "==3.0.0" },
     { name = "import-linter", specifier = "==2.15" },
     { name = "mypy", specifier = "==2.4.1" },
     { name = "pytest", specifier = "==9.2.0" },
