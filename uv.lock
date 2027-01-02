@@ -864,14 +864,14 @@ wheels = [
 
 [[package]]
 name = "dt"
-version = "1.1.73"
+version = "2.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "requests" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/46/51/5437b988896088c6df8a4a1ab788c4a0e2770e43820bf51ae46cb04e9743/dt-1.1.73.tar.gz", hash = "sha256:16852a636b4b2c484f99728c34b852ccb654ae00bfec3a2fc7cb6d587d07be4f", size = 68884, upload-time = "2025-05-06T16:01:31.839Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/6a/2a/9017ee08801d7581fedb00faf1fdd80ca430ad2e8e844e6a2fe9c57eec44/dt-2.0.0.tar.gz", hash = "sha256:50526ab1ab4f83362e9aff55440aa654cb0f6826725ff6da82c05f8b7ca20598", size = 72697, upload-time = "2026-12-29T17:04:17.977Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a1/d5/a178e5dc8cce0cea36d3c594bd93aade1cea607306a7daa6b593974079a8/dt-1.1.73-py3-none-any.whl", hash = "sha256:558c82c0aec0351c95529deccc48f103ca334c6d64326c437341b6a8e89585f0", size = 110766, upload-time = "2025-05-06T16:01:30.325Z" },
+    { url = "https://files.pythonhosted.org/packages/20/c7/ebd0dbd5a94293d55f529b9102c9fef746d14f4bba72d7b76a0fb7b5594f/dt-2.0.0-py3-none-any.whl", hash = "sha256:1a1f12c7933b9b5a85ea3d8ea92cc744e371faedd7b610f3106538a2d4c8aa79", size = 114391, upload-time = "2026-12-29T17:04:19.125Z" },
 ]
 
 [[package]]
@@ -2800,7 +2800,7 @@ requires-dist = [
     { name = "dateparser", specifier = "==1.5.0" },
     { name = "deepdiff", specifier = "==9.1.0" },
     { name = "dnspython", specifier = "~=2.1" },
-    { name = "dt", specifier = "==1.1.73" },
+    { name = "dt", specifier = "==2.0.0" },
     { name = "filetype", specifier = "~=1.2.0" },
     { name = "gql", specifier = "==4.4.0" },
     { name = "hvac", specifier = "==2.4.0" },
